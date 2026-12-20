@@ -1,0 +1,148 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 560" width="1120" height="560" role="img" aria-labelledby="hot-dark-title hot-dark-desc">
+  <title id="hot-dark-title">Hot-Path Comparison: Rust Axum vs Rattle epoll</title>
+  <desc id="hot-dark-desc">Side-by-side comparison of a cached GET short-key redirect showing seven layers in the Rust Axum/Hyper/Tower/Tokio/moka baseline collapsed into four direct, allocation-free verified layers in rattle-short.</desc>
+  <defs>
+    <clipPath id="hot-dark-clip"><rect x="0.5" y="0.5" width="1119" height="559" rx="10"/></clipPath>
+    <pattern id="hot-dark-dots" width="22" height="22" patternUnits="userSpaceOnUse">
+      <circle cx="1" cy="1" r="0.85" fill="rgba(249,250,251,0.08)"/>
+    </pattern>
+    <marker id="hot-dark-arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+      <polygon points="0 0, 8 3, 0 6" fill="#d8d8dd"/>
+    </marker>
+    <marker id="hot-dark-arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+      <polygon points="0 0, 8 3, 0 6" fill="#7e8cf1"/>
+    </marker>
+    <marker id="hot-dark-arrow-link" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+      <polygon points="0 0, 8 3, 0 6" fill="#60a5fa"/>
+    </marker>
+    <marker id="hot-dark-arrow-slate" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+      <polygon points="0 0, 8 3, 0 6" fill="#94a3b8"/>
+    </marker>
+  </defs>
+  <g clip-path="url(#hot-dark-clip)">
+    <rect width="1120" height="560" fill="#19191a"/>
+    <rect x="0" y="76" width="1120" height="420" fill="url(#hot-dark-dots)" opacity="0.50"/>
+
+    <!-- Header -->
+    <text x="28" y="29" fill="#7e8cf1" font-size="9" font-weight="600" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" letter-spacing="0.16em">HOT-PATH FLOW · GET /&#123;short_key&#125; CACHE HIT</text>
+    <text x="28" y="52" fill="#f9fafb" font-size="20" font-weight="700" font-family="'Asta Sans', 'Inter', -apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Segoe UI', sans-serif" letter-spacing="-0.02em">Rust (Axum 0.8) vs. Rattle (Direct epoll)</text>
+    <text x="28" y="68" fill="#d8d8dd" font-size="11" font-family="'Asta Sans', 'Inter', -apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Segoe UI', sans-serif">Every eliminated layer removes heap allocation, middleware indirection, atomic refcount contention, or header cloning.</text>
+    <line x1="0" y1="76" x2="1120" y2="76" stroke="rgba(249,250,251,0.12)" stroke-width="1"/>
+
+    <!-- Lane 1: Rust Baseline -->
+    <rect x="28" y="108" width="1064" height="156" rx="8" fill="rgba(249,250,251,0.025)" stroke="rgba(249,250,251,0.14)" stroke-width="0.9"/>
+    <rect x="44" y="101" width="320" height="14" rx="2" fill="#19191a"/>
+    <text x="204" y="111" text-anchor="middle" fill="#d8d8dd" font-size="8" font-weight="600" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" letter-spacing="0.14em">RUST BASELINE · URL-SHORTENER (7 STAGES)</text>
+    <text x="1068" y="136" text-anchor="end" fill="#d8d8dd" font-size="9" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">allocs + Arc refcount + Tower layers + Date header</text>
+  <line x1="176" y1="196" x2="194" y2="196" stroke="#94a3b8" stroke-width="1.2" marker-end="url(#hot-dark-arrow-slate)"/>
+  <line x1="326" y1="196" x2="344" y2="196" stroke="#94a3b8" stroke-width="1.2" marker-end="url(#hot-dark-arrow-slate)"/>
+  <line x1="476" y1="196" x2="494" y2="196" stroke="#94a3b8" stroke-width="1.2" marker-end="url(#hot-dark-arrow-slate)"/>
+  <line x1="626" y1="196" x2="644" y2="196" stroke="#94a3b8" stroke-width="1.2" marker-end="url(#hot-dark-arrow-slate)"/>
+  <line x1="776" y1="196" x2="794" y2="196" stroke="#94a3b8" stroke-width="1.2" marker-end="url(#hot-dark-arrow-slate)"/>
+  <line x1="926" y1="196" x2="944" y2="196" stroke="#94a3b8" stroke-width="1.2" marker-end="url(#hot-dark-arrow-slate)"/>
+
+  <rect x="44" y="152" width="132" height="88" rx="6" fill="#19191a"/>
+  <rect x="44" y="152" width="132" height="88" rx="6" fill="rgba(148,163,184,0.10)" stroke="#94a3b8" stroke-width="1"/>
+  <text x="54" y="170" fill="#d8d8dd" font-size="8" font-weight="600" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" letter-spacing="0.08em">STAGE 1</text>
+  <text x="110.0" y="194" text-anchor="middle" fill="#f9fafb" font-size="11.5" font-weight="700" font-family="'Asta Sans', 'Inter', -apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Segoe UI', sans-serif">Tokio Reactor</text>
+  <text x="110.0" y="212" text-anchor="middle" fill="#d8d8dd" font-size="8.5" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">work-stealing</text>
+  <text x="110.0" y="226" text-anchor="middle" fill="#d8d8dd" font-size="8.5" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">poll / waker</text>
+  <rect x="194" y="152" width="132" height="88" rx="6" fill="#19191a"/>
+  <rect x="194" y="152" width="132" height="88" rx="6" fill="rgba(148,163,184,0.10)" stroke="#94a3b8" stroke-width="1"/>
+  <text x="204" y="170" fill="#d8d8dd" font-size="8" font-weight="600" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" letter-spacing="0.08em">STAGE 2</text>
+  <text x="260.0" y="194" text-anchor="middle" fill="#f9fafb" font-size="11.5" font-weight="700" font-family="'Asta Sans', 'Inter', -apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Segoe UI', sans-serif">Hyper HTTP/1.1</text>
+  <text x="260.0" y="212" text-anchor="middle" fill="#d8d8dd" font-size="8.5" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">URI + Headers</text>
+  <text x="260.0" y="226" text-anchor="middle" fill="#d8d8dd" font-size="8.5" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">alloc per req</text>
+  <rect x="344" y="152" width="132" height="88" rx="6" fill="#19191a"/>
+  <rect x="344" y="152" width="132" height="88" rx="6" fill="rgba(148,163,184,0.10)" stroke="#94a3b8" stroke-width="1"/>
+  <text x="354" y="170" fill="#d8d8dd" font-size="8" font-weight="600" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" letter-spacing="0.08em">STAGE 3</text>
+  <text x="410.0" y="194" text-anchor="middle" fill="#f9fafb" font-size="11.5" font-weight="700" font-family="'Asta Sans', 'Inter', -apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Segoe UI', sans-serif">Tower Layers</text>
+  <text x="410.0" y="212" text-anchor="middle" fill="#d8d8dd" font-size="8.5" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">Timeout + Trace</text>
+  <text x="410.0" y="226" text-anchor="middle" fill="#d8d8dd" font-size="8.5" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">span + timer</text>
+  <rect x="494" y="152" width="132" height="88" rx="6" fill="#19191a"/>
+  <rect x="494" y="152" width="132" height="88" rx="6" fill="rgba(148,163,184,0.10)" stroke="#94a3b8" stroke-width="1"/>
+  <text x="504" y="170" fill="#d8d8dd" font-size="8" font-weight="600" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" letter-spacing="0.08em">STAGE 4</text>
+  <text x="560.0" y="194" text-anchor="middle" fill="#f9fafb" font-size="11.5" font-weight="700" font-family="'Asta Sans', 'Inter', -apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Segoe UI', sans-serif">Axum Router</text>
+  <text x="560.0" y="212" text-anchor="middle" fill="#d8d8dd" font-size="8.5" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">Path&lt;String&gt;</text>
+  <text x="560.0" y="226" text-anchor="middle" fill="#d8d8dd" font-size="8.5" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">UTF-8 extract</text>
+  <rect x="644" y="152" width="132" height="88" rx="6" fill="#19191a"/>
+  <rect x="644" y="152" width="132" height="88" rx="6" fill="rgba(148,163,184,0.10)" stroke="#94a3b8" stroke-width="1"/>
+  <text x="654" y="170" fill="#d8d8dd" font-size="8" font-weight="600" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" letter-spacing="0.08em">STAGE 5</text>
+  <text x="710.0" y="194" text-anchor="middle" fill="#f9fafb" font-size="11.5" font-weight="700" font-family="'Asta Sans', 'Inter', -apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Segoe UI', sans-serif">moka TinyLFU</text>
+  <text x="710.0" y="212" text-anchor="middle" fill="#d8d8dd" font-size="8.5" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">global Arc&lt;T&gt;</text>
+  <text x="710.0" y="226" text-anchor="middle" fill="#d8d8dd" font-size="8.5" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">xadd bounce</text>
+  <rect x="794" y="152" width="132" height="88" rx="6" fill="#19191a"/>
+  <rect x="794" y="152" width="132" height="88" rx="6" fill="rgba(148,163,184,0.10)" stroke="#94a3b8" stroke-width="1"/>
+  <text x="804" y="170" fill="#d8d8dd" font-size="8" font-weight="600" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" letter-spacing="0.08em">STAGE 6</text>
+  <text x="860.0" y="194" text-anchor="middle" fill="#f9fafb" font-size="11.5" font-weight="700" font-family="'Asta Sans', 'Inter', -apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Segoe UI', sans-serif">Response Build</text>
+  <text x="860.0" y="212" text-anchor="middle" fill="#d8d8dd" font-size="8.5" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">HeaderMap clone</text>
+  <text x="860.0" y="226" text-anchor="middle" fill="#d8d8dd" font-size="8.5" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">Askama / meta</text>
+  <rect x="944" y="152" width="132" height="88" rx="6" fill="#19191a"/>
+  <rect x="944" y="152" width="132" height="88" rx="6" fill="rgba(148,163,184,0.10)" stroke="#94a3b8" stroke-width="1"/>
+  <text x="954" y="170" fill="#d8d8dd" font-size="8" font-weight="600" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" letter-spacing="0.08em">STAGE 7</text>
+  <text x="1010.0" y="194" text-anchor="middle" fill="#f9fafb" font-size="11.5" font-weight="700" font-family="'Asta Sans', 'Inter', -apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Segoe UI', sans-serif">Hyper Writev</text>
+  <text x="1010.0" y="212" text-anchor="middle" fill="#d8d8dd" font-size="8.5" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">chunk + Date</text>
+  <text x="1010.0" y="226" text-anchor="middle" fill="#d8d8dd" font-size="8.5" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">socket flush</text>
+
+
+    <!-- Lane 2: Rattle Verified -->
+    <rect x="28" y="284" width="1064" height="184" rx="8" fill="rgba(126,140,241,0.11)" stroke="rgba(126,140,241,0.55)" stroke-width="1"/>
+    <rect x="44" y="277" width="340" height="14" rx="2" fill="#19191a"/>
+    <text x="214" y="287" text-anchor="middle" fill="#7e8cf1" font-size="8" font-weight="600" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" letter-spacing="0.14em">RATTLE VERIFIED · RATTLE-SHORT (4 LAYERS)</text>
+    <text x="1068" y="304" text-anchor="end" fill="#7e8cf1" font-size="9" font-weight="600" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">0 heap alloc · 0 Arc xadd · 1s-cached Date parity</text>
+  <line x1="284" y1="364" x2="308" y2="364" stroke="#7e8cf1" stroke-width="1.5" marker-end="url(#hot-dark-arrow-accent)"/>
+  <line x1="548" y1="364" x2="572" y2="364" stroke="#7e8cf1" stroke-width="1.5" marker-end="url(#hot-dark-arrow-accent)"/>
+  <line x1="812" y1="364" x2="836" y2="364" stroke="#7e8cf1" stroke-width="1.5" marker-end="url(#hot-dark-arrow-accent)"/>
+
+  <rect x="44" y="316" width="240" height="96" rx="6" fill="#19191a"/>
+  <rect x="44" y="316" width="240" height="96" rx="6" fill="#1e1e21" stroke="#f9fafb" stroke-width="1.0"/>
+  <text x="56" y="336" fill="#d8d8dd" font-size="8" font-weight="600" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" letter-spacing="0.10em">STEP 01</text>
+  <text x="164.0" y="361" text-anchor="middle" fill="#f9fafb" font-size="13" font-weight="700" font-family="'Asta Sans', 'Inter', -apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Segoe UI', sans-serif">SO_REUSEPORT + epoll</text>
+  <text x="164.0" y="381" text-anchor="middle" fill="#d8d8dd" font-size="9" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">accept4 · per-core slab</text>
+  <text x="164.0" y="397" text-anchor="middle" fill="#d8d8dd" font-size="9" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">Zero cross-core accept lock</text>
+  <rect x="308" y="316" width="240" height="96" rx="6" fill="#19191a"/>
+  <rect x="308" y="316" width="240" height="96" rx="6" fill="#1e1e21" stroke="#f9fafb" stroke-width="1.0"/>
+  <text x="320" y="336" fill="#d8d8dd" font-size="8" font-weight="600" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" letter-spacing="0.10em">STEP 02</text>
+  <text x="428.0" y="361" text-anchor="middle" fill="#f9fafb" font-size="13" font-weight="700" font-family="'Asta Sans', 'Inter', -apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Segoe UI', sans-serif">Zero-Copy Parser</text>
+  <text x="428.0" y="381" text-anchor="middle" fill="#d8d8dd" font-size="9" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">Bounded HTTP/1.1 · #[total]</text>
+  <text x="428.0" y="397" text-anchor="middle" fill="#d8d8dd" font-size="9" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">Smuggling &amp; CRLF proven off</text>
+  <rect x="572" y="316" width="240" height="96" rx="6" fill="#19191a"/>
+  <rect x="572" y="316" width="240" height="96" rx="6" fill="rgba(126,140,241,0.11)" stroke="#7e8cf1" stroke-width="1.4"/>
+  <text x="584" y="336" fill="#7e8cf1" font-size="8" font-weight="600" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" letter-spacing="0.10em">STEP 03</text>
+  <text x="692.0" y="361" text-anchor="middle" fill="#f9fafb" font-size="13" font-weight="700" font-family="'Asta Sans', 'Inter', -apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Segoe UI', sans-serif">Base62 + L0/L1 Cache</text>
+  <text x="692.0" y="381" text-anchor="middle" fill="#d8d8dd" font-size="9" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">Branchless LUT · L0 1024</text>
+  <text x="692.0" y="397" text-anchor="middle" fill="#d8d8dd" font-size="9" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">128-shard wire · 0 Arc xadd</text>
+  <rect x="836" y="316" width="240" height="96" rx="6" fill="#19191a"/>
+  <rect x="836" y="316" width="240" height="96" rx="6" fill="rgba(126,140,241,0.11)" stroke="#7e8cf1" stroke-width="1.4"/>
+  <text x="848" y="336" fill="#7e8cf1" font-size="8" font-weight="600" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" letter-spacing="0.10em">STEP 04</text>
+  <text x="956.0" y="361" text-anchor="middle" fill="#f9fafb" font-size="13" font-weight="700" font-family="'Asta Sans', 'Inter', -apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Segoe UI', sans-serif">send_message()</text>
+  <text x="956.0" y="381" text-anchor="middle" fill="#d8d8dd" font-size="9" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">MSG_NOSIGNAL · single call</text>
+  <text x="956.0" y="397" text-anchor="middle" fill="#d8d8dd" font-size="9" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">Pre-baked wire + 1s Date</text>
+
+
+    <!-- Eliminated overhead chips (clean bottom bar aligned to 4 layers) -->
+    <rect x="44" y="428" width="240" height="24" rx="4" fill="#19191a" stroke="rgba(249,250,251,0.12)" stroke-width="0.8"/>
+    <text x="164" y="444" text-anchor="middle" fill="#d8d8dd" font-size="8.5" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">No Tokio work-stealing queue</text>
+
+    <rect x="308" y="428" width="240" height="24" rx="4" fill="#19191a" stroke="rgba(249,250,251,0.12)" stroke-width="0.8"/>
+    <text x="428" y="444" text-anchor="middle" fill="#d8d8dd" font-size="8.5" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">No Tower / Trace / UTF-8 alloc</text>
+
+    <rect x="572" y="428" width="240" height="24" rx="4" fill="#19191a" stroke="rgba(249,250,251,0.12)" stroke-width="0.8"/>
+    <text x="692" y="444" text-anchor="middle" fill="#d8d8dd" font-size="8.5" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">No TinyLFU lock / Arc bounce</text>
+
+    <rect x="836" y="428" width="240" height="24" rx="4" fill="#19191a" stroke="rgba(249,250,251,0.12)" stroke-width="0.8"/>
+    <text x="956" y="444" text-anchor="middle" fill="#d8d8dd" font-size="8.5" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">No HeaderMap clone / SIGPIPE</text>
+
+    <!-- Legend / fairness note -->
+    <line x1="0" y1="496" x2="1120" y2="496" stroke="rgba(249,250,251,0.12)" stroke-width="1"/>
+    <rect x="28" y="520" width="12" height="12" rx="2" fill="rgba(148,163,184,0.10)" stroke="#94a3b8" stroke-width="1"/>
+    <text x="48" y="530" fill="#d8d8dd" font-size="9.5" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">Rust baseline stage</text>
+    <rect x="216" y="520" width="12" height="12" rx="2" fill="#1e1e21" stroke="#f9fafb" stroke-width="1"/>
+    <text x="236" y="530" fill="#d8d8dd" font-size="9.5" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">Rattle direct step</text>
+    <rect x="396" y="520" width="12" height="12" rx="2" fill="rgba(126,140,241,0.11)" stroke="#7e8cf1" stroke-width="1.3"/>
+    <text x="416" y="530" fill="#d8d8dd" font-size="9.5" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">Focal zero-copy step</text>
+    <text x="1092" y="530" text-anchor="end" fill="#d8d8dd" font-size="9" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">Measured RPS &amp; p99: see benchmarks-dark.svg (real data only)</text>
+  </g>
+  <rect x="0.5" y="0.5" width="1119" height="559" rx="10" fill="none" stroke="rgba(249,250,251,0.14)" stroke-width="1"/>
+</svg>

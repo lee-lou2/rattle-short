@@ -1,0 +1,692 @@
+//! Strict, iterative (stack-safe, `#[total]`) RFC 8259 JSON parser for `POST /v1/urls`
+//! and escaping JSON response serializer.
+//!
+//! Exact error mapping matching `url-shortener/src/error.rs::ApiJson`:
+//!   - `body.len() > 32768`         -> `413 {"error":"Request body too large"}`
+//!   - non-`application/json` CT    -> `415 {"error":"Expected application/json"}`
+//!   - bad UTF-8 / syntax / depth>64-> `400 {"error":"Invalid JSON request"}`
+//!   - non-object root / bad type   -> `422 {"error":"Invalid JSON fields"}`
+
+use common::model::LinkFields;
+
+pub const MAX_BODY_BYTES: usize = 32_768;
+pub const MAX_JSON_DEPTH: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JsonErrorKind {
+    PayloadTooLarge,
+    UnsupportedMediaType,
+    UnprocessableEntity,
+    BadRequest,
+}
+
+impl JsonErrorKind {
+    #[inline]
+    pub fn status_code(self) -> u16 {
+        match self {
+            JsonErrorKind::PayloadTooLarge => 413,
+            JsonErrorKind::UnsupportedMediaType => 415,
+            JsonErrorKind::UnprocessableEntity => 422,
+            JsonErrorKind::BadRequest => 400,
+        }
+    }
+
+    #[inline]
+    pub fn message(self) -> &'static str {
+        match self {
+            JsonErrorKind::PayloadTooLarge => "Request body too large",
+            JsonErrorKind::UnsupportedMediaType => "Expected application/json",
+            JsonErrorKind::UnprocessableEntity => "Invalid JSON fields",
+            JsonErrorKind::BadRequest => "Invalid JSON request",
+        }
+    }
+}
+
+fn empty_link_fields() -> LinkFields {
+    LinkFields {
+        default_fallback_url: None,
+        ios_deep_link: None,
+        ios_fallback_url: None,
+        android_deep_link: None,
+        android_fallback_url: None,
+        og_title: None,
+        og_description: None,
+        og_image_url: None,
+        webhook_url: None,
+    }
+}
+
+fn trim_ows(bytes: &[u8]) -> &[u8] {
+    let mut start = 0usize;
+    let mut end = bytes.len();
+    while start < end && (bytes[start] == b' ' || bytes[start] == b'\t') {
+        start += 1;
+    }
+    while end > start && (bytes[end - 1] == b' ' || bytes[end - 1] == b'\t') {
+        end -= 1;
+    }
+    bytes.split_at(end).0.split_at(start).1
+}
+
+fn eq_ci(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if !a[i].eq_ignore_ascii_case(&b[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Checks whether `Content-Type` essence equals `application/json` (ASCII case-insensitive;
+/// allows `; charset=utf-8` parameters; rejects missing header or other media types).
+pub fn is_json_content_type(content_type: Option<&[u8]>) -> bool {
+    let Some(raw) = content_type else {
+        return false;
+    };
+    let mut semi = raw.len();
+    let mut i = 0usize;
+    while i < raw.len() {
+        if raw[i] == b';' {
+            semi = i;
+            break;
+        }
+        i += 1;
+    }
+    let essence = trim_ows(raw.split_at(semi).0);
+    eq_ci(essence, b"application/json")
+}
+
+// --- Iterative RFC 8259 Cursor ---
+
+const FRAME_OBJ: u8 = 1;
+const FRAME_ARR: u8 = 2;
+
+const STATE_VALUE: u8 = 0;
+const STATE_OBJ_START: u8 = 1;
+const STATE_OBJ_KEY: u8 = 2;
+const STATE_OBJ_COLON: u8 = 3;
+const STATE_AFTER_VALUE: u8 = 4;
+const STATE_ARR_START: u8 = 5;
+
+#[derive(Clone, Copy)]
+struct Cursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    ghost pos_in_bounds: { pos ≤ length bytes.now },
+}
+
+impl<'a> Cursor<'a> {
+    fn skip_ws(&mut self)
+        ensures { (self.new.bytes.now ≡ self.old.bytes.now) × (self.old.pos ≤ self.new.pos) }
+    {
+        while self.pos < self.bytes.len() {
+            match self.bytes[self.pos] {
+                b' ' | b'\t' | b'\n' | b'\r' => self.pos += 1,
+                _ => break,
+            }
+        }
+    }
+
+    fn peek(&self) -> Option<u8>
+        ensures {
+            elim result [
+              | Some _ ↦ self.now.pos < length self.now.bytes.now
+              | None ↦ self.now.pos ≡ length self.now.bytes.now
+            ]
+        }
+    {
+        if self.pos < self.bytes.len() {
+            Some(self.bytes[self.pos])
+        } else {
+            None
+        }
+    }
+
+    fn parse_hex4(&mut self) -> Option<u32>
+        ensures { (self.new.bytes.now ≡ self.old.bytes.now) × (self.old.pos ≤ self.new.pos) }
+    {
+        if self.bytes.len() - self.pos < 4 {
+            return None;
+        }
+        let mut val: u32 = 0;
+        let mut k = 0usize;
+        while k < 4 {
+            let b = self.bytes[self.pos + k];
+            let d = if b >= b'0' && b <= b'9' {
+                (b - b'0') as u32
+            } else if b >= b'a' && b <= b'f' {
+                (b - b'a' + 10) as u32
+            } else if b >= b'A' && b <= b'F' {
+                (b - b'A' + 10) as u32
+            } else {
+                return None;
+            };
+            val = (val << 4) | d;
+            k += 1;
+        }
+        self.pos += 4;
+        Some(val)
+    }
+
+    fn push_scalar_utf8(out: &mut Vec<u8>, code: u32) -> bool {
+        if code <= 0x7f {
+            out.push(code as u8);
+            true
+        } else if code <= 0x7ff {
+            out.push((0xc0 | (code >> 6)) as u8);
+            out.push((0x80 | (code & 0x3f)) as u8);
+            true
+        } else if code >= 0xd800 && code <= 0xdfff {
+            false // lone UTF-16 surrogate forbidden
+        } else if code <= 0xffff {
+            out.push((0xe0 | (code >> 12)) as u8);
+            out.push((0x80 | ((code >> 6) & 0x3f)) as u8);
+            out.push((0x80 | (code & 0x3f)) as u8);
+            true
+        } else if code <= 0x10ffff {
+            out.push((0xf0 | (code >> 18)) as u8);
+            out.push((0x80 | ((code >> 12) & 0x3f)) as u8);
+            out.push((0x80 | ((code >> 6) & 0x3f)) as u8);
+            out.push((0x80 | (code & 0x3f)) as u8);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Parses a JSON string into `String` (decodes escapes, UTF-16 surrogate pairs, and `\u0000`).
+    /// Rejects unescaped control bytes `0x00..=0x1F`, invalid escapes, lone surrogates, EOF.
+    fn parse_string(&mut self) -> Option<String>
+        ensures {
+            (self.new.bytes.now ≡ self.old.bytes.now)
+            × elim result [
+                | Some _ ↦ self.old.pos < self.new.pos
+                | None ↦ self.old.pos ≤ self.new.pos
+              ]
+        }
+    {
+        if self.peek() != Some(b'"') {
+            return None;
+        }
+        self.pos += 1;
+        let mut out: Vec<u8> = Vec::new();
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            self.pos += 1;
+            if b == b'"' {
+                return String::from_utf8(out).ok();
+            }
+            if b < 0x20 {
+                return None; // unescaped control character forbidden by RFC 8259
+            }
+            if b == b'\\' {
+                let esc = self.peek()?;
+                self.pos += 1;
+                match esc {
+                    b'"' => out.push(b'"'),
+                    b'\\' => out.push(b'\\'),
+                    b'/' => out.push(b'/'),
+                    b'b' => out.push(0x08),
+                    b'f' => out.push(0x0c),
+                    b'n' => out.push(b'\n'),
+                    b'r' => out.push(b'\r'),
+                    b't' => out.push(b'\t'),
+                    b'u' => {
+                        let hi = self.parse_hex4()?;
+                        if hi >= 0xd800 && hi <= 0xdbff {
+                            // Require low surrogate `\uDC00..\uDFFF`.
+                            if self.bytes.len() - self.pos < 2
+                                || self.bytes[self.pos] != b'\\'
+                                || self.bytes[self.pos + 1] != b'u'
+                            {
+                                return None;
+                            }
+                            self.pos += 2;
+                            let lo = self.parse_hex4()?;
+                            if lo < 0xdc00 || lo > 0xdfff {
+                                return None;
+                            }
+                            let code = 0x10000 + ((hi - 0xd800) * 1024) + (lo - 0xdc00);
+                            if !Cursor::push_scalar_utf8(&mut out, code) {
+                                return None;
+                            }
+                        } else if !Cursor::push_scalar_utf8(&mut out, hi) {
+                            return None;
+                        }
+                    }
+                    _ => return None,
+                }
+            } else {
+                out.push(b);
+            }
+        }
+        None // unterminated string
+    }
+
+    fn consume_literal(&mut self, lit: &[u8]) -> bool
+        requires { 1 ≤ length lit.now }
+        ensures {
+            (self.new.bytes.now ≡ self.old.bytes.now)
+            × cond result (self.old.pos < self.new.pos) (self.old.pos ≤ self.new.pos)
+        }
+    {
+        if self.bytes.len() - self.pos < lit.len() {
+            return false;
+        }
+        let sub = self.bytes.split_at(self.pos).1.split_at(lit.len()).0;
+        if sub == lit {
+            self.pos += lit.len();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Strict RFC 8259 number grammar (rejects leading zeros like `01`, `+1`, trailing `.`, `1e`).
+    fn skip_number(&mut self) -> bool
+        ensures {
+            (self.new.bytes.now ≡ self.old.bytes.now)
+            × cond result (self.old.pos < self.new.pos) (self.old.pos ≤ self.new.pos)
+        }
+    {
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        let first = match self.peek() {
+            Some(b) => b,
+            None => return false,
+        };
+        if first == b'0' {
+            self.pos += 1;
+            // Leading zero followed by digit (e.g. `01`) is illegal in RFC 8259.
+            if let Some(next) = self.peek() {
+                if next.is_ascii_digit() {
+                    return false;
+                }
+            }
+        } else if first >= b'1' && first <= b'9' {
+            self.pos += 1;
+            while let Some(d) = self.peek() {
+                if d.is_ascii_digit() {
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            }
+        } else {
+            return false;
+        }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            let mut frac_digits = 0usize;
+            while let Some(d) = self.peek() {
+                if d.is_ascii_digit() {
+                    self.pos += 1;
+                    frac_digits += 1;
+                } else {
+                    break;
+                }
+            }
+            if frac_digits == 0 {
+                return false;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            let mut exp_digits = 0usize;
+            while let Some(d) = self.peek() {
+                if d.is_ascii_digit() {
+                    self.pos += 1;
+                    exp_digits += 1;
+                } else {
+                    break;
+                }
+            }
+            if exp_digits == 0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Iterative RFC 8259 value skipper with hard depth limit `MAX_JSON_DEPTH`.
+    /// Zero recursion -> immune to Rattle `SIGTRAP` stack overflow!
+    fn skip_value(&mut self, initial_depth: usize) -> bool
+        requires { initial_depth ≤ 64 }
+        ensures { (self.new.bytes.now ≡ self.old.bytes.now) × (self.old.pos ≤ self.new.pos) }
+    {
+        let mut stack: Vec<u8> = Vec::new();
+        let mut state: u8 = STATE_VALUE;
+        loop {
+            self.skip_ws();
+            match state {
+                STATE_VALUE => {
+                    let Some(b) = self.peek() else { return false };
+                    match b {
+                        b'"' => {
+                            if self.parse_string().is_none() {
+                                return false;
+                            }
+                            state = STATE_AFTER_VALUE;
+                        }
+                        b'{' => {
+                            if initial_depth + stack.len() + 1 > MAX_JSON_DEPTH {
+                                return false;
+                            }
+                            self.pos += 1;
+                            stack.push(FRAME_OBJ);
+                            state = STATE_OBJ_START;
+                        }
+                        b'[' => {
+                            if initial_depth + stack.len() + 1 > MAX_JSON_DEPTH {
+                                return false;
+                            }
+                            self.pos += 1;
+                            stack.push(FRAME_ARR);
+                            state = STATE_ARR_START;
+                        }
+                        b't' => {
+                            if !self.consume_literal(b"true") {
+                                return false;
+                            }
+                            state = STATE_AFTER_VALUE;
+                        }
+                        b'f' => {
+                            if !self.consume_literal(b"false") {
+                                return false;
+                            }
+                            state = STATE_AFTER_VALUE;
+                        }
+                        b'n' => {
+                            if !self.consume_literal(b"null") {
+                                return false;
+                            }
+                            state = STATE_AFTER_VALUE;
+                        }
+                        b'-' | b'0'..=b'9' => {
+                            if !self.skip_number() {
+                                return false;
+                            }
+                            state = STATE_AFTER_VALUE;
+                        }
+                        _ => return false,
+                    }
+                }
+                STATE_OBJ_START => {
+                    let Some(b) = self.peek() else { return false };
+                    if b == b'}' {
+                        self.pos += 1;
+                        let _ = stack.pop();
+                        state = STATE_AFTER_VALUE;
+                    } else if b == b'"' {
+                        if self.parse_string().is_none() {
+                            return false;
+                        }
+                        state = STATE_OBJ_COLON;
+                    } else {
+                        return false;
+                    }
+                }
+                STATE_OBJ_KEY => {
+                    if self.peek() != Some(b'"') {
+                        return false;
+                    }
+                    if self.parse_string().is_none() {
+                        return false;
+                    }
+                    state = STATE_OBJ_COLON;
+                }
+                STATE_OBJ_COLON => {
+                    if self.peek() != Some(b':') {
+                        return false;
+                    }
+                    self.pos += 1;
+                    state = STATE_VALUE;
+                }
+                STATE_ARR_START => {
+                    let Some(b) = self.peek() else { return false };
+                    if b == b']' {
+                        self.pos += 1;
+                        let _ = stack.pop();
+                        state = STATE_AFTER_VALUE;
+                    } else {
+                        state = STATE_VALUE;
+                    }
+                }
+                _ => {
+                    // STATE_AFTER_VALUE
+                    let Some(&top) = stack.last() else {
+                        return true;
+                    };
+                    let Some(b) = self.peek() else { return false };
+                    if top == FRAME_OBJ {
+                        if b == b',' {
+                            self.pos += 1;
+                            state = STATE_OBJ_KEY;
+                        } else if b == b'}' {
+                            self.pos += 1;
+                            let _ = stack.pop();
+                            state = STATE_AFTER_VALUE;
+                        } else {
+                            return false;
+                        }
+                    } else if b == b',' {
+                        self.pos += 1;
+                        state = STATE_VALUE;
+                    } else if b == b']' {
+                        self.pos += 1;
+                        let _ = stack.pop();
+                        state = STATE_AFTER_VALUE;
+                    } else {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn set_field(fields: &mut LinkFields, key: &[u8], val: Option<String>) {
+    match key {
+        b"defaultFallbackUrl" => fields.default_fallback_url = val,
+        b"iosDeepLink" => fields.ios_deep_link = val,
+        b"iosFallbackUrl" => fields.ios_fallback_url = val,
+        b"androidDeepLink" => fields.android_deep_link = val,
+        b"androidFallbackUrl" => fields.android_fallback_url = val,
+        b"ogTitle" => fields.og_title = val,
+        b"ogDescription" => fields.og_description = val,
+        b"ogImageUrl" => fields.og_image_url = val,
+        b"webhookUrl" => fields.webhook_url = val,
+        _ => {}
+    }
+}
+
+fn is_known_field(key: &[u8]) -> bool {
+    matches!(
+        key,
+        b"defaultFallbackUrl"
+            | b"iosDeepLink"
+            | b"iosFallbackUrl"
+            | b"androidDeepLink"
+            | b"androidFallbackUrl"
+            | b"ogTitle"
+            | b"ogDescription"
+            | b"ogImageUrl"
+            | b"webhookUrl"
+    )
+}
+
+/// Strict `ApiJson<LinkFields>` parser for `POST /v1/urls`.
+/// Order: `413` body > 32 KiB -> `415` Content-Type -> `400` UTF-8/syntax/depth>64 -> `422` field types.
+pub fn parse_create_request(
+    content_type: Option<&[u8]>,
+    body: &[u8],
+) -> Result<LinkFields, JsonErrorKind> {
+    if body.len() > MAX_BODY_BYTES {
+        return Err(JsonErrorKind::PayloadTooLarge);
+    }
+    if !is_json_content_type(content_type) {
+        return Err(JsonErrorKind::UnsupportedMediaType);
+    }
+    if core::str::from_utf8(body).is_err() {
+        return Err(JsonErrorKind::BadRequest);
+    }
+
+    let mut cur = Cursor { bytes: body, pos: 0 };
+    cur.skip_ws();
+    let Some(first) = cur.peek() else {
+        return Err(JsonErrorKind::BadRequest);
+    };
+    if first != b'{' {
+        // Validate syntax first so malformed tokens still return 400 (matches serde_json).
+        if !cur.skip_value(0) {
+            return Err(JsonErrorKind::BadRequest);
+        }
+        cur.skip_ws();
+        if cur.pos != cur.bytes.len() {
+            return Err(JsonErrorKind::BadRequest);
+        }
+        return Err(JsonErrorKind::UnprocessableEntity);
+    }
+
+    cur.pos += 1;
+    cur.skip_ws();
+    let mut fields = empty_link_fields();
+    let mut saw_type_error = false;
+
+    if cur.peek() == Some(b'}') {
+        cur.pos += 1;
+    } else {
+        loop {
+            cur.skip_ws();
+            let Some(key_str) = cur.parse_string() else {
+                return Err(JsonErrorKind::BadRequest);
+            };
+            cur.skip_ws();
+            if cur.peek() != Some(b':') {
+                return Err(JsonErrorKind::BadRequest);
+            }
+            cur.pos += 1;
+            cur.skip_ws();
+
+            let key_bytes = key_str.as_bytes();
+            if is_known_field(key_bytes) {
+                match cur.peek() {
+                    Some(b'"') => {
+                        let Some(val) = cur.parse_string() else {
+                            return Err(JsonErrorKind::BadRequest);
+                        };
+                        set_field(&mut fields, key_bytes, Some(val));
+                    }
+                    Some(b'n') => {
+                        if !cur.consume_literal(b"null") {
+                            return Err(JsonErrorKind::BadRequest);
+                        }
+                        set_field(&mut fields, key_bytes, None);
+                    }
+                    _ => {
+                        // Must validate full JSON value syntax so `{ "defaultFallbackUrl": [ }` -> 400.
+                        if !cur.skip_value(1) {
+                            return Err(JsonErrorKind::BadRequest);
+                        }
+                        saw_type_error = true;
+                    }
+                }
+            } else if !cur.skip_value(1) {
+                return Err(JsonErrorKind::BadRequest);
+            }
+
+            cur.skip_ws();
+            match cur.peek() {
+                Some(b',') => {
+                    cur.pos += 1;
+                }
+                Some(b'}') => {
+                    cur.pos += 1;
+                    break;
+                }
+                _ => return Err(JsonErrorKind::BadRequest),
+            }
+        }
+    }
+
+    cur.skip_ws();
+    if cur.pos != cur.bytes.len() {
+        return Err(JsonErrorKind::BadRequest);
+    }
+    if saw_type_error {
+        return Err(JsonErrorKind::UnprocessableEntity);
+    }
+    Ok(fields)
+}
+
+// --- Escaping JSON response serializers ---
+
+/// Writes a quoted RFC 8259 JSON string escaping `"`, `\`, `\b`, `\f`, `\n`, `\r`, `\t`,
+/// and all other control bytes `0x00..=0x1F` as `\u00xx`.
+pub fn write_json_string(out: &mut Vec<u8>, s: &str) {
+    let hex = b"0123456789abcdef";
+    out.push(b'"');
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match b {
+            b'"' => out.extend_from_slice(b"\\\""),
+            b'\\' => out.extend_from_slice(b"\\\\"),
+            0x08 => out.extend_from_slice(b"\\b"),
+            0x0c => out.extend_from_slice(b"\\f"),
+            b'\n' => out.extend_from_slice(b"\\n"),
+            b'\r' => out.extend_from_slice(b"\\r"),
+            b'\t' => out.extend_from_slice(b"\\t"),
+            0x00..=0x1f => {
+                out.extend_from_slice(b"\\u00");
+                out.push(hex[((b >> 4) & 0x0f) as usize]);
+                out.push(hex[(b & 0x0f) as usize]);
+            }
+            _ => out.push(b),
+        }
+        i += 1;
+    }
+    out.push(b'"');
+}
+
+pub fn write_json_error(out: &mut Vec<u8>, message: &str) {
+    out.extend_from_slice(b"{\"error\":");
+    write_json_string(out, message);
+    out.push(b'}');
+}
+
+pub fn write_json_created(out: &mut Vec<u8>, short_key: &str, created: bool) {
+    if created {
+        out.extend_from_slice(b"{\"message\":\"URL shortened successfully\",\"short_key\":");
+        write_json_string(out, short_key);
+        out.extend_from_slice(b",\"created\":true}");
+    } else {
+        out.extend_from_slice(b"{\"message\":\"URL already exists\",\"short_key\":");
+        write_json_string(out, short_key);
+        out.extend_from_slice(b",\"created\":false}");
+    }
+}
+
+pub fn write_json_health(out: &mut Vec<u8>, version: &str) {
+    out.extend_from_slice(b"{\"status\":\"ok\",\"version\":");
+    write_json_string(out, version);
+    out.extend_from_slice(b",\"engine\":\"rattle\"}");
+}
+
+pub fn write_json_ready(out: &mut Vec<u8>, connected: bool) {
+    if connected {
+        out.extend_from_slice(b"{\"status\":\"ok\",\"database\":\"connected\"}");
+    } else {
+        out.extend_from_slice(b"{\"status\":\"error\",\"database\":\"disconnected\"}");
+    }
+}

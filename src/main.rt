@@ -1,0 +1,139 @@
+// Copyright 2026 url-shortener-rattle
+// SPDX-License-Identifier: Apache-2.0
+
+//! Zero-FFI, pure-Rattle `url-shortener-rattle` entrypoint.
+//!
+//! - `--verify-summary`: prints the static verification manifest JSON and exits `0`
+//!   before opening sockets, DB connections, or threads.
+//! - Startup order: parse `Config` -> build `PagePolicies` / `OriginGuard` / CSPRNG-seeded
+//!   `RateLimiter` / `CoarseClock` / `LinkCache` / `WebhookDispatcher` -> connect `PgPool`
+//!   -> optional `run_migrations` -> `http_engine::run_server` (`Signals::new` pre-spawn!).
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+use std::env;
+use std::io::{self, Write};
+use std::sync::Arc;
+
+use cache::{CoarseClock, LinkCache};
+use codec::csprng::try_fill_random;
+use common::Config;
+use http_engine::{RATTLE_PROOFS_JSON, run_server};
+use pg_wire::PgPool;
+use security::gcra::RateLimiter;
+use security::origin_guard::OriginGuard;
+use security::webhook::WebhookDispatcher;
+use views::csp::PagePolicies;
+
+#[partial]
+#[never_panics]
+#[unconfined]
+fn has_verify_summary_flag() -> bool {
+    let mut args = env::args();
+    while let Some(arg) = args.next_bytes() {
+        if arg == b"--verify-summary" {
+            return true;
+        }
+    }
+    false
+}
+
+#[partial]
+#[never_panics]
+#[unconfined]
+fn write_stderr_line(msg: &[u8]) {
+    let mut err = io::stderr();
+    let _ = err.write_all(msg);
+    let _ = err.write_all(b"\n");
+}
+
+#[partial]
+#[never_panics]
+#[unconfined]
+fn read_csprng_seed_pair() -> Option<(u64, u64)> {
+    let mut buf = [0u8; 16];
+    if !try_fill_random(&mut buf) {
+        return None;
+    }
+    let k0 = u64::from_le_bytes([buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7]]);
+    let k1 = u64::from_le_bytes([buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15]]);
+    Some((k0, k1))
+}
+
+#[partial]
+#[never_panics]
+#[unconfined]
+fn main() -> u8 {
+    if has_verify_summary_flag() {
+        let mut out = io::stdout();
+        let _ = out.write_all(RATTLE_PROOFS_JSON.as_bytes());
+        let _ = out.write_all(b"\n");
+        return 0;
+    }
+
+    let config = match Config::from_env() {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            write_stderr_line(b"Invalid configuration:");
+            write_stderr_line(err.field_name().as_bytes());
+            return 1;
+        }
+    };
+
+    let Some(policies) = PagePolicies::new() else {
+        write_stderr_line(b"Failed to initialize view CSP policies");
+        return 1;
+    };
+    let origin_guard = Arc::new(OriginGuard::new(config.cors_origins.as_slice()));
+
+    let Some((rl_k0, rl_k1)) = read_csprng_seed_pair() else {
+        write_stderr_line(b"Failed to seed rate limiter from getrandom");
+        return 1;
+    };
+    let Some(rate_limiter) = RateLimiter::new_seeded(
+        config.rate_limit_per_second,
+        config.rate_limit_burst_size,
+        rl_k0,
+        rl_k1,
+    ) else {
+        write_stderr_line(b"Invalid rate limiter configuration");
+        return 1;
+    };
+
+    let Some(clock) = CoarseClock::try_new() else {
+        write_stderr_line(b"Failed to initialize monotonic coarse clock");
+        return 1;
+    };
+    let cache = LinkCache::new(config.cache_max_capacity_bytes, Arc::new(clock.clone()));
+    let webhooks = WebhookDispatcher::new(config.webhook_egress_proxy);
+
+    let pg = match PgPool::connect(&config.db) {
+        Ok(pool) => pool,
+        Err(err) => {
+            write_stderr_line(b"Failed to connect to PostgreSQL:");
+            write_stderr_line(err.message().as_bytes());
+            return 1;
+        }
+    };
+
+    if config.run_migrations {
+        if let Err(err) = pg.run_migrations() {
+            write_stderr_line(b"Database migration failed:");
+            write_stderr_line(err.message().as_bytes());
+            pg.shutdown();
+            return 1;
+        }
+    }
+
+    run_server(
+        &config,
+        pg,
+        Arc::new(policies),
+        origin_guard,
+        Arc::new(rate_limiter),
+        webhooks,
+        cache,
+        clock,
+    )
+}

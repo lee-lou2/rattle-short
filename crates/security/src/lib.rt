@@ -1,0 +1,38 @@
+//! Verified security primitives for `url-shortener-rattle`.
+//!
+//! Pure, total, zero-FFI modules:
+//! - `ssrf`: RFC 1918/6598/5737/3927/loopback/multicast/IPv4-mapped SSRF filter & domain policy
+//! - `url_validate`: RFC 3986/WHATWG-normalized `web_url`, `deep_link`, `webhook_url`, `text`
+//! - `origin_guard`: W3C Fetch Metadata (`Sec-Fetch-Site` / `Origin` / `Host` / `X-Forwarded-Proto`)
+//! - `gcra`: IPv6 `/64` masking, `CF-Connecting-IP` extraction, overflow-free `u128` GCRA limiter
+//!
+//! Only `webhook` performs network/DNS/thread/clock I/O (isolated via `specs/Allows.antt`).
+
+#![targets("x86_64-linux")]
+#![total]
+
+pub mod gcra;
+pub mod origin_guard;
+pub mod ssrf;
+pub mod url_validate;
+pub mod webhook;
+
+#[cfg(test)]
+mod tests;
+
+pub use gcra::{
+    GcraDecision, RateKey, RateLimiter, extract_client_key, gcra_step, limit_key,
+};
+pub use origin_guard::{OriginGuard, is_trusted_peer};
+pub use ssrf::{
+    all_global_addrs, is_allowed_domain, is_global_ip, is_global_ipv4, is_global_ipv6,
+    is_global_v4_octets,
+};
+pub use url_validate::{
+    MAX_OG_DESC_CHARS, MAX_OG_TITLE_CHARS, MAX_URL_BYTES, as_dedupe_fields, validate_deep_link,
+    validate_link_fields, validate_text, validate_web_url, validate_webhook_url,
+};
+pub use webhook::{
+    WEBHOOK_DRAIN_MS, WEBHOOK_MAX_IN_FLIGHT, WEBHOOK_MAX_UA_CHARS, WEBHOOK_TIMEOUT_MS,
+    WebhookDispatcher, WebhookStats,
+};

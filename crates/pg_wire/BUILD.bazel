@@ -1,0 +1,17 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "pg_wire",
+    const_eval = True,
+    deps = [
+        "//crates/codec",
+        "//crates/common",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "pg_wire_test",
+    size = "small",
+    crate = ":pg_wire",
+)

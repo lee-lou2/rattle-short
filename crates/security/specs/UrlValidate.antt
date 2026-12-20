@@ -1,0 +1,99 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], eqb, false, leb, length, ltb, not, take, true, ⊤, ◌&&◌,
+    ◌||◌, ◌∷◌, ◌≡◌, ◌≢◌
+from Rattle.core.specs.Text.Char use eq_ignore_ascii_case, is_ascii_control
+from Rattle.security.specs.Ssrf use list_eq_ci
+from std.Bool use cond
+
+abbrev pub MAX_URL_BYTES : ℕ
+MAX_URL_BYTES = 2048
+
+-- True iff every byte in `bs` is NOT an ASCII control byte (`0x00..=0x1F` or `0x7F`).
+abbrev pub no_ctrl_bytes : List ℕ → Bool
+no_ctrl_bytes [] = true
+no_ctrl_bytes (b ∷ rest) = not (is_ascii_control b) && no_ctrl_bytes rest
+
+-- True iff `bs` contains at least one ASCII control byte.
+abbrev pub has_ctrl_bytes : List ℕ → Bool
+has_ctrl_bytes bs = not (no_ctrl_bytes bs)
+
+-- True iff no byte in `bs` is NUL (`0x00`).
+abbrev pub no_nul_bytes : List ℕ → Bool
+no_nul_bytes [] = true
+no_nul_bytes (b ∷ rest) = not (eqb b 0) && no_nul_bytes rest
+
+-- Count of Unicode scalar values in valid UTF-8 (non-continuation bytes: `b / 64 != 2`).
+abbrev pub count_scalars : List ℕ → ℕ
+count_scalars [] = 0
+count_scalars (b ∷ rest) = cond (eqb (b / 64) 2) (count_scalars rest) (suc (count_scalars rest))
+
+abbrev pub starts_with_ci : List ℕ → List ℕ → Bool
+starts_with_ci haystack needle =
+    cond (ltb (length haystack) (length needle))
+      false
+      (list_eq_ci (take (length needle) haystack) needle)
+
+abbrev pub http_scheme_prefix : List ℕ
+http_scheme_prefix = [ 104, 116, 116, 112, 58, 47, 47 ] -- "http://"
+
+abbrev pub https_scheme_prefix : List ℕ
+https_scheme_prefix = [ 104, 116, 116, 112, 115, 58, 47, 47 ] -- "https://"
+
+abbrev pub is_http_or_https : List ℕ → Bool
+is_http_or_https bs =
+    starts_with_ci bs http_scheme_prefix || starts_with_ci bs https_scheme_prefix
+
+-- Six forbidden deep-link schemes (exact parity with `url-shortener/src/links.rs`).
+abbrev pub scheme_javascript : List ℕ
+scheme_javascript = [ 106, 97, 118, 97, 115, 99, 114, 105, 112, 116, 58 ] -- "javascript:"
+
+abbrev pub scheme_data : List ℕ
+scheme_data = [ 100, 97, 116, 97, 58 ] -- "data:"
+
+abbrev pub scheme_vbscript : List ℕ
+scheme_vbscript = [ 118, 98, 115, 99, 114, 105, 112, 116, 58 ] -- "vbscript:"
+
+abbrev pub scheme_file : List ℕ
+scheme_file = [ 102, 105, 108, 101, 58 ] -- "file:"
+
+abbrev pub scheme_blob : List ℕ
+scheme_blob = [ 98, 108, 111, 98, 58 ] -- "blob:"
+
+abbrev pub scheme_about : List ℕ
+scheme_about = [ 97, 98, 111, 117, 116, 58 ] -- "about:"
+
+abbrev pub has_forbidden_scheme : List ℕ → Bool
+has_forbidden_scheme bs =
+    starts_with_ci bs scheme_javascript
+    || starts_with_ci bs scheme_data
+    || starts_with_ci bs scheme_vbscript
+    || starts_with_ci bs scheme_file
+    || starts_with_ci bs scheme_blob
+    || starts_with_ci bs scheme_about
+
+-- Exact safety postconditions promised by the URL/deep-link/text validators.
+abbrev pub is_safe_web_url : List ℕ → Bool
+is_safe_web_url bs =
+    leb 1 (length bs)
+    && leb (length bs) MAX_URL_BYTES
+    && no_ctrl_bytes bs
+    && is_http_or_https bs
+
+abbrev pub is_safe_deep_link : List ℕ → Bool
+is_safe_deep_link bs =
+    leb 1 (length bs)
+    && leb (length bs) MAX_URL_BYTES
+    && no_ctrl_bytes bs
+    && not (has_forbidden_scheme bs)
+
+abbrev pub is_safe_text : ℕ → List ℕ → Bool
+is_safe_text max_chars bs =
+    leb 1 (length bs)
+    && leb (count_scalars bs) max_chars
+    && no_nul_bytes bs
+
+-- Bounds invariant for `(start, end)` segment index slices in `normalize_path`.
+abbrev pub AllSegBounds : List (ℕ × ℕ) → ℕ → Type 0
+AllSegBounds [] _ = ⊤
+AllSegBounds (p ∷ rest) lim = (p.0 ≤ p.1) × (p.1 ≤ lim) × AllSegBounds rest lim

@@ -1,0 +1,79 @@
+//! Exact Askama-compatible HTML escaping (`&`, `<`, `>`, `"`, `'`) with AnTT safety proof.
+//!
+//! Output contains zero unescaped `<`, `>`, `"`, `'`, every `&` begins one of
+//! `&amp;`, `&lt;`, `&gt;`, `&quot;`, `&#x27;`, and `out.len() <= 6 * input.len()`.
+
+#[inline]
+fn push_escaped_byte(out: &mut Vec<u8>, b: u8)
+    ensures { out.new ≡ out.old ++ specs.html.escape_byte b }
+{
+    if b == b'&' {
+        out.push(b'&');
+        out.push(b'a');
+        out.push(b'm');
+        out.push(b'p');
+        out.push(b';');
+    } else if b == b'<' {
+        out.push(b'&');
+        out.push(b'l');
+        out.push(b't');
+        out.push(b';');
+    } else if b == b'>' {
+        out.push(b'&');
+        out.push(b'g');
+        out.push(b't');
+        out.push(b';');
+    } else if b == b'"' {
+        out.push(b'&');
+        out.push(b'q');
+        out.push(b'u');
+        out.push(b'o');
+        out.push(b't');
+        out.push(b';');
+    } else if b == b'\'' {
+        out.push(b'&');
+        out.push(b'#');
+        out.push(b'x');
+        out.push(b'2');
+        out.push(b'7');
+        out.push(b';');
+    } else {
+        out.push(b);
+    }
+}
+
+/// Appends the HTML-escaped bytes of `input` to `out`.
+pub fn write_html_escaped(out: &mut Vec<u8>, input: &str)
+    ensures {
+        (out.new ≡ out.old ++ specs.html.escape_bytes input.now)
+        × (specs.html.no_unescaped_specials (specs.html.escape_bytes input.now) ≡ true)
+        × (specs.html.valid_amp_entities (specs.html.escape_bytes input.now) ≡ true)
+        × (length (specs.html.escape_bytes input.now) ≤ 6 * length input.now)
+        × (specs.utf8.IsUtf8 (specs.html.escape_bytes input.now))
+    }
+{
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        push_escaped_byte(out, bytes[i]);
+        i += 1;
+    }
+}
+
+/// Returns a new HTML-escaped `String` with zero unescaped `<`, `>`, `"`, `'`.
+pub fn html_escape(input: &str) -> String
+    ensures {
+        (result ≡ specs.html.escape_bytes input.now)
+        × (specs.html.no_unescaped_specials result ≡ true)
+        × (specs.html.valid_amp_entities result ≡ true)
+        × (length result ≤ 6 * length input.now)
+    }
+{
+    let mut out: Vec<u8> = Vec::with_capacity(input.len());
+    write_html_escaped(&mut out, input);
+    // Escaping replaces ASCII bytes with ASCII entities; valid UTF-8 input stays valid UTF-8.
+    match String::from_utf8(out) {
+        Ok(s) => s,
+        Err(_) => String::new(),
+    }
+}

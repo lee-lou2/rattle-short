@@ -1,0 +1,21 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod Ssrf
+pub mod UrlValidate
+pub mod OriginGuard
+pub mod Gcra
+
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next, take_next
+from Ssrf use all-global-addrs-nonempty, drop-all, drop-ge, list-eq-ci-diff-len
+from UrlValidate use
+    all-seg-bounds-get, all-seg-bounds-push, all-seg-bounds-take,
+    count-scalars-append-one, take-all, take-ge
+from std.List use append-nil, append_assoc
+
+pub ruleset default_tactic = (
+    auto, append-nil, append_assoc, drop_next, take_next, drop-all, drop-ge,
+    all-global-addrs-nonempty, take-all, take-ge,
+    list-eq-ci-diff-len, count-scalars-append-one,
+    all-seg-bounds-push, all-seg-bounds-take, all-seg-bounds-get)

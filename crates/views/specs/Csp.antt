@@ -1,0 +1,23 @@
+from Prim.Native.Nat use ℕ
+from RattleGenerated.Prelude use
+    Bool, List, [], eqb, false, length, not, true, ◌&&◌, ◌||◌, ◌∷◌, ◌≡◌
+from std.Bool use cond
+
+-- True iff `bs` contains zero CR (13) or LF (10) or NUL (0) bytes (safe for HTTP headers).
+abbrev pub no_crlf_or_nul : List ℕ → Bool
+no_crlf_or_nul [] = true
+no_crlf_or_nul (b ∷ rest) =
+    not (eqb b 0 || eqb b 10 || eqb b 13) && no_crlf_or_nul rest
+
+-- True iff `needle` equals a fixed byte sequence prefix of `haystack`.
+abbrev pub starts_with : List ℕ → List ℕ → Bool
+starts_with _ [] = true
+starts_with [] (_ ∷ _) = false
+starts_with (a ∷ xs) (b ∷ bs) = eqb a b && starts_with xs bs
+
+-- Prefix of every CSP header emitted by `PagePolicies`.
+abbrev pub csp_prefix : List ℕ
+csp_prefix = [
+  100, 101, 102, 97, 117, 108, 116, 45, 115, 114, 99, 32, 39, 110, 111, 110, 101, 39, 59, 32,
+  115, 99, 114, 105, 112, 116, 45, 115, 114, 99, 32, 39, 115, 104, 97, 50, 53, 54, 45
+] -- "default-src 'none'; script-src 'sha256-"

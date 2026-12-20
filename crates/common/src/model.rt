@@ -1,0 +1,52 @@
+//! Canonical shared domain types across `common`, `security`, `views`, `pg_wire`, `cache`, and `http_engine`.
+//!
+//! Matches `.collab/INTERFACE_CONTRACT.md` §3.1 verbatim.
+
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct LinkFields {
+    pub default_fallback_url: Option<String>,
+    pub ios_deep_link: Option<String>,
+    pub ios_fallback_url: Option<String>,
+    pub android_deep_link: Option<String>,
+    pub android_fallback_url: Option<String>,
+    pub og_title: Option<String>,
+    pub og_description: Option<String>,
+    pub og_image_url: Option<String>,
+    pub webhook_url: Option<String>,
+}
+
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct ValidatedLinkFields {
+    pub default_fallback_url: String,
+    pub ios_deep_link: Option<String>,
+    pub ios_fallback_url: Option<String>,
+    pub android_deep_link: Option<String>,
+    pub android_fallback_url: Option<String>,
+    pub og_title: Option<String>,
+    pub og_description: Option<String>,
+    pub og_image_url: Option<String>,
+    pub webhook_url: Option<String>,
+}
+
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct LinkRecord {
+    pub id: i64,
+    pub random_key: String,
+    pub fields: LinkFields,
+}
+
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct LinkIdentity {
+    pub id: i64,
+    pub random_key: String,
+}
+
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct DbConfig {
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub password: String,
+    pub database: String,
+    pub max_connections: u32,
+}

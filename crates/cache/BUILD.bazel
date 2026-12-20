@@ -1,0 +1,15 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "cache",
+    deps = [
+        "//crates/codec",
+        "//crates/common",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "cache_test",
+    crate = ":cache",
+)

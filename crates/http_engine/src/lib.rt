@@ -1,0 +1,35 @@
+// Copyright 2026 url-shortener-rattle
+// SPDX-License-Identifier: Apache-2.0
+
+//! Thread-per-core Linux `SO_REUSEPORT` + `epoll` HTTP/1.1 engine for `url-shortener-rattle`.
+//!
+//! Pure `#[total]` protocol core:
+//! - `addr`: kernel `sockaddr_in` / `sockaddr_in6` decoder
+//! - `date`: RFC 7231 HTTP-date formatter (37 B / 39 B)
+//! - `parser`: zero-copy HTTP/1.1 parser & `GET /` fast path (smuggling/CRLF/Host-safe)
+//! - `router`: exact Axum route-parity classifier (+ `/.well-known/rattle-proofs.json`)
+//! - `response`: pre-baked static responses (`nosniff` + exact `Content-Length`)
+//! - `conn`: slab metadata, ABA `conn_gen`, pipelining compaction
+//!
+//! Thin `#[partial] #[never_panics] #[unconfined]` Linux runtime:
+//! - `sys`: verified `std::os::linux` + `std::io::send_message` wrappers (`MSG_NOSIGNAL`)
+//! - `db_pool`: bounded DB offload pool (`min(db_max_connections, 32)`) + `eventfd2` mailbox
+//! - `worker`: per-core `SO_REUSEPORT` + `epoll` loop (`WorkerCache` L0 + 1s `Date:` splice)
+//! - `server`: `WORKER_THREADS` / cgroup v2 detection, pre-spawn `Signals`, graceful drain
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+pub mod addr;
+pub mod conn;
+pub mod date;
+pub mod db_pool;
+pub mod parser;
+pub mod response;
+pub mod router;
+pub mod server;
+pub mod sys;
+pub mod worker;
+
+pub use response::RATTLE_PROOFS_JSON;
+pub use server::{parse_cgroup_cpu_max, resolve_worker_threads, run_server};

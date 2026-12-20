@@ -1,0 +1,52 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleGenerated.Prelude use
+    Bool, cond, eqb, false, inl, inr, leb, ltb, max, true, ◌&&◌, ◌≡◌, ◌⊎◌
+from Rattle.std.specs.System.NetRanges use canonical
+
+-- IPv6 `/64` masking & IPv4-mapped canonicalization:
+--   `::ffff:a.b.c.d` -> `inl v4`
+--   non-mapped IPv6  -> `inr (v6 / 2^64 * 2^64)` (low 64 bits provably 0)
+abbrev pub mask_v6_64 : ℕ → ℕ
+mask_v6_64 v6 = v6 / 2 ^ 64 * 2 ^ 64
+
+abbrev pub limit_key_canon : ℕ ⊎ ℕ → ℕ ⊎ ℕ
+limit_key_canon (inl v4) = inl v4
+limit_key_canon (inr v6) = inr (mask_v6_64 v6)
+
+abbrev pub limit_key : ℕ ⊎ ℕ → ℕ ⊎ ℕ
+limit_key ip = limit_key_canon (canonical ip)
+
+-- Pure GCRA transition in monotonic nanoseconds (`u128` domain):
+--   burst_offset = burst * emission
+--   new_tat      = max tat now + emission
+--   allow_at     = new_tat - burst_offset  (saturating at 0)
+--   Allowed iff now >= allow_at (equivalently new_tat <= now + burst_offset)
+--   On Deny: wait_ns = allow_at - now >= 1, retry_after_secs = max 1 ((wait_ns + 999999999) / 1000000000)
+abbrev pub burst_offset : (emission burst : ℕ) → ℕ
+burst_offset emission burst = burst * emission
+
+abbrev pub new_tat_of : (tat now emission : ℕ) → ℕ
+new_tat_of tat now emission = max tat now + emission
+
+abbrev pub allow_at_of : (tat now emission burst : ℕ) → ℕ
+allow_at_of tat now emission burst = new_tat_of tat now emission - burst_offset emission burst
+
+abbrev pub is_allowed : (tat now emission burst : ℕ) → Bool
+is_allowed tat now emission burst = leb (allow_at_of tat now emission burst) now
+
+abbrev pub wait_ns_of : (tat now emission burst : ℕ) → ℕ
+wait_ns_of tat now emission burst = allow_at_of tat now emission burst - now
+
+abbrev pub retry_after_of : (wait_ns : ℕ) → ℕ
+retry_after_of wait_ns = max 1 ((wait_ns + 999999999) / 1000000000)
+
+-- State after applying one GCRA check: allowed stores `new_tat`, denied preserves `tat`.
+abbrev pub next_tat : (tat now emission burst : ℕ) → ℕ
+next_tat tat now emission burst =
+    cond (is_allowed tat now emission burst) (new_tat_of tat now emission) tat
+
+-- Run `n` consecutive requests at fixed `now`.
+abbrev pub apply_n : (n tat now emission burst : ℕ) → ℕ
+apply_n zero tat _ _ _ = tat
+apply_n (suc k) tat now emission burst =
+    apply_n k (next_tat tat now emission burst) now emission burst

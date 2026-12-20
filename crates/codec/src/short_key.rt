@@ -1,0 +1,377 @@
+//! Zero-allocation Base62 short-key codec (`0-9A-Za-z`).
+//!
+//! - **v1 (`5..=15` bytes):** `prefix(2) + base62(id) + suffix(2)` (`1 <= id <= i64::MAX`)
+//! - **Legacy (`3..=4` bytes):** `prefix(1) + base62(id) + suffix(1)` (`1 <= id <= 3843`)
+//!
+//! Note on soundness vs reference Rust:
+//! `encode_short_key` rejects `Legacy` with `id > 3843` (`62^2 - 1`), fixing a subtle
+//! production edge case where `encode_short_key(3844, "AZ")` emitted `"A100Z"` (5 chars),
+//! which `parse_short_key` parses as `V1("A10Z")` with a leading `'0'` and rejects.
+//! Enforcing `id <= 3843` makes `encode_short_key` and `parse_short_key` an exact bijection.
+
+ghost { from Rattle.codec.types use short_key-RandomKey as RkType, V1, Legacy };
+ghost { from Rattle.core.specs.Numbers.Int use magnitude };
+ghost { from RattleIntegers.Integer use ltb_ℤ };
+ghost { from native.List use get_or };
+
+pub const I64_MAX_U64: u64 = 9_223_372_036_854_775_807;
+const I64_MAX_DIV_62: u64 = 148_764_065_110_560_900;
+const I64_MAX_MOD_62: u8 = 7;
+pub const LEGACY_ID_MAX: u64 = 3843;
+const BASE62_ACCEPT_LIMIT: u8 = 248;
+
+/// `.rodata` Base62 alphabet (`0-9A-Za-z`).
+pub static BASE62_ALPHABET: [u8; 62] = *b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+
+/// `.rodata` 256-byte branchless decode lookup table (`0..=61` valid, `0x80` invalid sentinel).
+/// Valid entries have bit 7 clear, so `(d0 | d1 | d2 | d3) & 0x80 == 0` checks all 4 at once.
+pub static BASE62_LUT: [u8; 256] = [
+    0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+    0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+    0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+    0x80, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18,
+    0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x20, 0x21, 0x22, 0x23, 0x80, 0x80, 0x80, 0x80, 0x80,
+    0x80, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f, 0x30, 0x31, 0x32,
+    0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x80, 0x80, 0x80, 0x80, 0x80,
+    0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+    0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+    0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+    0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+    0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+    0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+    0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+    0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RandomKey {
+    V1([u8; 4]),
+    Legacy([u8; 2]),
+}
+
+impl RandomKey {
+    /// Parses a stored 2-byte (legacy) or 4-byte (v1) ASCII alphanumeric random key.
+    #[inline]
+    pub fn from_stored(raw: &[u8]) -> Option<RandomKey>
+        ensures {
+            elim result [
+              | Some rk ↦
+                  specs.ValidRandomKey raw.now
+                  × (raw.now ≡ elim rk [ V1 bs ↦ bs | Legacy bs ↦ bs ])
+              | None ↦ ¬ (specs.ValidRandomKey raw.now)
+            ]
+        }
+    {
+        let len = raw.len();
+        if len == 4 {
+            let b0 = raw[0];
+            let b1 = raw[1];
+            let b2 = raw[2];
+            let b3 = raw[3];
+            let ok = (BASE62_LUT[b0 as usize]
+                | BASE62_LUT[b1 as usize]
+                | BASE62_LUT[b2 as usize]
+                | BASE62_LUT[b3 as usize])
+                & 0x80
+                == 0;
+            if ok {
+                Some(RandomKey::V1([b0, b1, b2, b3]))
+            } else {
+                None
+            }
+        } else if len == 2 {
+            let b0 = raw[0];
+            let b1 = raw[1];
+            let ok = (BASE62_LUT[b0 as usize] | BASE62_LUT[b1 as usize]) & 0x80 == 0;
+            if ok {
+                Some(RandomKey::Legacy([b0, b1]))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+
+    /// Borrows the inner 4-byte (v1) or 2-byte (legacy) key slice without allocation.
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8]
+        ensures { result.now ≡ elim self.now [ V1 bs ↦ bs | Legacy bs ↦ bs ] }
+    {
+        match self {
+            RandomKey::V1(bytes) => bytes.as_slice(),
+            RandomKey::Legacy(bytes) => bytes.as_slice(),
+        }
+    }
+
+    /// Packs `V1([a,b,c,d])` as LE `[a,b,c,d]` and `Legacy([a,b])` as LE `[a,b,0,0]`.
+    /// For valid ASCII alphanumeric keys (every byte >= 0x30 != 0), this is provably injective,
+    /// allowing `crates/cache` to verify `random_key` equality in a single `u32` compare.
+    #[inline]
+    pub fn pack_u32(&self) -> u32
+        ensures { result ≡ specs.rk_pack_u32 (elim self.now [ V1 bs ↦ bs | Legacy bs ↦ bs ]) }
+    {
+        match self {
+            RandomKey::V1(bytes) => u32::from_le_bytes(*bytes),
+            RandomKey::Legacy(bytes) => u32::from_le_bytes([bytes[0], bytes[1], 0, 0]),
+        }
+    }
+}
+
+/// Zero-allocation stack buffer holding a canonical encoded short key (`3..=15` ASCII alnum bytes).
+/// Trailing bytes `buf[len..15]` are always zero so derived `PartialEq`/`Eq` matches `as_bytes()`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct EncodedKey {
+    buf: [u8; 15],
+    len: u8,
+    ghost valid_len: { 3 ≤ len × len ≤ 15 },
+    ghost trailing_zero: { (i : ℕ) → len ≤ i → i < 15 → get_or buf i 0 ≡ 0 },
+}
+
+impl EncodedKey {
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8]
+        ensures { result.now ≡ take self.now.len self.now.buf }
+    {
+        self.buf.as_slice().split_at(self.len as usize).0
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize
+        ensures { (result ≡ self.now.len) × (3 ≤ result) × (result ≤ 15) }
+    {
+        self.len as usize
+    }
+}
+
+/// Decodes a Base62 short key straight from raw request bytes (zero UTF-8 scan, zero allocation).
+///
+/// Fast path: keys with `middle.len() <= 10` (`id < 62^10 = 8.39e17 < i64::MAX`) skip all
+/// overflow checks completely. Only `middle.len() == 11` checks the final digit against `i64::MAX`.
+#[inline]
+pub fn parse_short_key(key: &[u8]) -> Option<(i64, RandomKey)>
+    ensures {
+        elim (specs.parse_short_key_spec key.now) [
+          | Some pair ↦
+              elim result [
+                | Some out ↦
+                    (out.0 ≡ pos pair.0)
+                    × (elim out.1 [ V1 bs ↦ bs | Legacy bs ↦ bs ] ≡ pair.1)
+                    × specs.ValidRandomKey pair.1
+                    × (1 ≤ pair.0)
+                    × (pair.0 ≤ specs.I64_MAX)
+                    × ((length pair.1 ≡ 2) → pair.0 ≤ specs.LEGACY_ID_MAX)
+                | None ↦ ⊥
+              ]
+          | None ↦ result ≡ None
+        ]
+    }
+{
+    let len = key.len();
+    if len < 3 || len > 15 {
+        return None;
+    }
+
+    let (mid_start, mid_len, rk) = if len >= 5 {
+        let end = len - 2;
+        let b0 = key[0];
+        let b1 = key[1];
+        let b2 = key[end];
+        let b3 = key[end + 1];
+        let ok = (BASE62_LUT[b0 as usize]
+            | BASE62_LUT[b1 as usize]
+            | BASE62_LUT[b2 as usize]
+            | BASE62_LUT[b3 as usize])
+            & 0x80
+            == 0;
+        if !ok {
+            return None;
+        }
+        (2, len - 4, RandomKey::V1([b0, b1, b2, b3]))
+    } else {
+        let end = len - 1;
+        let b0 = key[0];
+        let b1 = key[end];
+        let ok = (BASE62_LUT[b0 as usize] | BASE62_LUT[b1 as usize]) & 0x80 == 0;
+        if !ok {
+            return None;
+        }
+        (1, len - 2, RandomKey::Legacy([b0, b1]))
+    };
+
+    // First digit must be strictly in 1..=61 (rejects leading '0' and non-Base62 bytes).
+    let first = BASE62_LUT[key[mid_start] as usize];
+    if first == 0 || first >= 62 {
+        return None;
+    }
+
+    let mut id: u64 = first as u64;
+    if mid_len <= 10 {
+        // Provably < 62^10 = 839_299_365_868_340_224 < i64::MAX: zero overflow checks!
+        let mut i: usize = 1;
+        'scan_short: while i < mid_len {
+            let d = BASE62_LUT[key[mid_start + i] as usize];
+            if d >= 62 {
+                return None;
+            }
+            id = id * 62 + (d as u64);
+            i += 1;
+        }
+    } else {
+        // mid_len == 11: first 10 digits cannot overflow; check only the 11th digit against i64::MAX.
+        let mut i: usize = 1;
+        'scan_long: while i < 10 {
+            let d = BASE62_LUT[key[mid_start + i] as usize];
+            if d >= 62 {
+                return None;
+            }
+            id = id * 62 + (d as u64);
+            i += 1;
+        }
+        let last = BASE62_LUT[key[mid_start + 10] as usize];
+        if last >= 62 {
+            return None;
+        }
+        if id > I64_MAX_DIV_62 || (id == I64_MAX_DIV_62 && last > I64_MAX_MOD_62) {
+            return None;
+        }
+        id = id * 62 + (last as u64);
+    }
+
+    Some((id as i64, rk))
+}
+
+/// Encodes `(id, rk)` into a zero-allocated 15-byte stack buffer.
+/// Returns `None` if `id <= 0`, `rk` contains non-ASCII-alphanumeric bytes,
+/// or `rk` is `Legacy` and `id > 3843`.
+pub fn encode_short_key(id: i64, rk: RandomKey) -> Option<EncodedKey>
+    ensures {
+        cond (ltb_ℤ (pos 0) id)
+          (elim (specs.encode_short_key_spec (magnitude id) (elim rk [ V1 bs ↦ bs | Legacy bs ↦ bs ])) [
+            | Some expected ↦
+                elim result [
+                  | Some k ↦ take k.len k.buf ≡ expected
+                  | None ↦ ⊥
+                ]
+            | None ↦ result ≡ None
+          ])
+          (result ≡ None)
+    }
+{
+    let mut buf = [0u8; 15];
+    let len = encode_short_key_into(id, rk, &mut buf)?;
+    Some(EncodedKey { buf, len: len as u8 })
+}
+
+/// Convenience wrapper accepting raw 2-byte or 4-byte stored `random_key` bytes.
+#[inline]
+pub fn encode_short_key_raw(id: i64, random_key: &[u8]) -> Option<EncodedKey> {
+    let rk = RandomKey::from_stored(random_key)?;
+    encode_short_key(id, rk)
+}
+
+/// Encodes `(id, rk)` into caller-provided `out` (zero-initializing `out[len..15]`).
+/// Returns `Some(len)` (`3 <= len <= 15`) on success, or `None` on invalid input.
+pub fn encode_short_key_into(id: i64, rk: RandomKey, out: &mut [u8; 15]) -> Option<usize>
+    ensures {
+        cond (ltb_ℤ (pos 0) id)
+          (elim (specs.encode_short_key_spec (magnitude id) (elim rk [ V1 bs ↦ bs | Legacy bs ↦ bs ])) [
+            | Some expected ↦
+                elim result [
+                  | Some len ↦
+                      (3 ≤ len)
+                      × (len ≤ 15)
+                      × (take len out.new ≡ expected)
+                      × ((i : ℕ) → len ≤ i → i < 15 → get_or out.new i 0 ≡ 0)
+                  | None ↦ ⊥
+                ]
+            | None ↦ result ≡ None
+          ])
+          (result ≡ None)
+    }
+{
+    if id <= 0 {
+        return None;
+    }
+    let id_u64 = id as u64;
+
+    let (is_v1, p0, p1, s0, s1) = match rk {
+        RandomKey::V1(b) => {
+            let ok = (BASE62_LUT[b[0] as usize]
+                | BASE62_LUT[b[1] as usize]
+                | BASE62_LUT[b[2] as usize]
+                | BASE62_LUT[b[3] as usize])
+                & 0x80
+                == 0;
+            if !ok {
+                return None;
+            }
+            (true, b[0], b[1], b[2], b[3])
+        }
+        RandomKey::Legacy(b) => {
+            if id_u64 > LEGACY_ID_MAX {
+                return None;
+            }
+            let ok = (BASE62_LUT[b[0] as usize] | BASE62_LUT[b[1] as usize]) & 0x80 == 0;
+            if !ok {
+                return None;
+            }
+            (false, b[0], 0, b[1], 0)
+        }
+    };
+
+    let mut digits = [0u8; 11];
+    let mut start: usize = 11;
+    let mut val = id_u64;
+    'div_digits: while val > 0 && start > 0 {
+        start -= 1;
+        let rem = (val % 62) as usize;
+        digits[start] = BASE62_ALPHABET[rem];
+        val /= 62;
+    }
+    let dlen = 11 - start;
+
+    *out = [0u8; 15];
+    let mut cursor: usize = 0;
+    if is_v1 {
+        out[0] = p0;
+        out[1] = p1;
+        cursor = 2;
+    } else {
+        out[0] = p0;
+        cursor = 1;
+    }
+
+    let mut i: usize = 0;
+    'copy_digits: while i < dlen {
+        out[cursor] = digits[start + i];
+        cursor += 1;
+        i += 1;
+    }
+
+    if is_v1 {
+        out[cursor] = s0;
+        out[cursor + 1] = s1;
+        cursor += 2;
+    } else {
+        out[cursor] = s0;
+        cursor += 1;
+    }
+
+    Some(cursor)
+}
+
+/// Pure rejection-sampling mapping for CSPRNG `random_key` generation.
+/// Accepts iff `b < 248` (`62 * 4`), giving exact uniform preimage count `4` per digit (zero modulo bias).
+#[inline]
+pub fn select_base62_byte(b: u8) -> Option<u8>
+    ensures { result ≡ specs.select_base62_byte_spec b }
+{
+    if b < BASE62_ACCEPT_LIMIT {
+        let idx = (b % 62) as usize;
+        Some(BASE62_ALPHABET[idx])
+    } else {
+        None
+    }
+}

@@ -1,0 +1,17 @@
+-- Pure mathematical specification for lowercase hexadecimal encoding.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌
+from native.Bool use ltb
+from std.Bool use cond
+from std.List use List, [], ◌∷◌
+
+abbrev pub hex_nibble : ℕ → ℕ
+hex_nibble n = cond (ltb n 10) (0x30 + n) (0x61 + (n - 10))
+
+abbrev pub hex_byte : ℕ → List ℕ
+hex_byte b = [ hex_nibble (b / 16 % 16), hex_nibble (b % 16) ]
+
+abbrev pub hex_encode_spec : List ℕ → List ℕ
+hex_encode_spec [] = []
+hex_encode_spec (b ∷ rest) =
+    hex_nibble (b / 16 % 16) ∷ hex_nibble (b % 16) ∷ hex_encode_spec rest

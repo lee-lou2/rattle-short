@@ -1,0 +1,924 @@
+//! Pure-Rattle RFC 3986 / WHATWG-compatible URL, deep-link, webhook, and OG text validator.
+//!
+//! Guarantees:
+//! - `web_url`: `http`/`https` only, non-empty host, `<= 2048` bytes pre- and post-normalization,
+//!   ZERO ASCII control bytes (`0x00..=0x1F`, `0x7F`) — checked BEFORE trimming.
+//! - `deep_link`: valid RFC 3986 scheme, rejects `javascript`, `data`, `vbscript`, `file`,
+//!   `blob`, `about` (ASCII case-insensitive), ZERO ASCII control bytes, `<= 2048` bytes.
+//! - `webhook_url`: `web_url` + no userinfo + canonicalized IPv4/IPv6 checked against
+//!   `is_global_ip` (defeats octal/hex/decimal/shorthand IPv4 SSRF bypasses!) + domain policy.
+//! - `og_title` (<= 200 Unicode scalar chars, no `\0`) / `og_description` (<= 500, no `\0`).
+
+use std::net::{Ipv4Addr, Ipv6Addr};
+
+use codec::sha256::DedupeFields;
+use common::constants::{MAX_OG_DESCRIPTION_LEN, MAX_OG_TITLE_LEN};
+use common::model::{LinkFields, ValidatedLinkFields};
+
+use crate::ssrf::{is_allowed_domain, is_global_ipv4, is_global_ipv6, parse_ipv6_strict};
+
+pub const MAX_URL_BYTES: usize = 2048;
+pub const MAX_OG_TITLE_CHARS: usize = MAX_OG_TITLE_LEN;
+pub const MAX_OG_DESC_CHARS: usize = MAX_OG_DESCRIPTION_LEN;
+
+/// Parsed host representation returned by `parse_web_url_parts` so `webhook` shares the exact
+/// same parser as `validate_webhook_url` (zero parser-differential SSRF risk).
+#[derive(Clone, Debug, Drop)]
+pub enum ParsedHost {
+    V4(Ipv4Addr),
+    V6(Ipv6Addr),
+    Domain(String),
+}
+
+#[derive(Clone, Debug, Drop)]
+pub struct ParsedWebUrl {
+    pub normalized: String,
+    pub is_https: bool,
+    pub has_userinfo: bool,
+    pub host: ParsedHost,
+    pub host_header: String,
+    pub port: u16,
+    pub path_and_query: String,
+}
+
+/// Returns `true` iff any byte in `bytes` is ASCII control (`0x00..=0x1F` or `0x7F`).
+#[inline]
+pub fn has_ascii_control(bytes: &[u8]) -> bool
+    ensures { result ≡ specs.url_validate.has_ctrl_bytes bytes.now }
+{
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_control() {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Returns `true` iff `bytes` contains any NUL (`0x00`) byte.
+#[inline]
+pub fn has_nul(bytes: &[u8]) -> bool
+    ensures { result ≡ not (specs.url_validate.no_nul_bytes bytes.now) }
+{
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0 {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Counts Unicode scalar values in a valid UTF-8 byte slice (non-continuation bytes: `(b & 0xc0) != 0x80`).
+#[inline]
+pub fn count_utf8_scalars(bytes: &[u8]) -> usize
+    ensures { result ≡ specs.url_validate.count_scalars bytes.now }
+{
+    let mut count = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if (bytes[i] / 64) != 2 {
+            count += 1;
+        }
+        i += 1;
+    }
+    count
+}
+
+fn eq_ci(a: &[u8], b: &[u8]) -> bool
+    ensures { result ≡ specs.ssrf.list_eq_ci a.now b.now }
+{
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if !a[i].eq_ignore_ascii_case(&b[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn starts_with_ci(haystack: &[u8], needle: &[u8]) -> bool
+    ensures { result ≡ specs.url_validate.starts_with_ci haystack.now needle.now }
+{
+    if haystack.len() < needle.len() {
+        return false;
+    }
+    eq_ci(haystack.split_at(needle.len()).0, needle)
+}
+
+fn is_http_or_https_bytes(bs: &[u8]) -> bool
+    ensures { result ≡ specs.url_validate.is_http_or_https bs.now }
+{
+    starts_with_ci(bs, b"http://") || starts_with_ci(bs, b"https://")
+}
+
+fn has_forbidden_scheme_bytes(bs: &[u8]) -> bool
+    ensures { result ≡ specs.url_validate.has_forbidden_scheme bs.now }
+{
+    starts_with_ci(bs, b"javascript:")
+        || starts_with_ci(bs, b"data:")
+        || starts_with_ci(bs, b"vbscript:")
+        || starts_with_ci(bs, b"file:")
+        || starts_with_ci(bs, b"blob:")
+        || starts_with_ci(bs, b"about:")
+}
+
+fn is_valid_scheme_bytes(scheme: &[u8]) -> bool {
+    if scheme.is_empty() || !scheme[0].is_ascii_alphabetic() {
+        return false;
+    }
+    let mut i = 1;
+    while i < scheme.len() {
+        let b = scheme[i];
+        if !b.is_ascii_alphanumeric() && b != b'+' && b != b'-' && b != b'.' {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn find_byte(bytes: &[u8], target: u8) -> Option<usize>
+    ensures { elim result [ Some idx ↦ idx < length bytes.now | None ↦ ⊤ ] }
+{
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == target {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn rfind_byte(bytes: &[u8], target: u8) -> Option<usize>
+    ensures { elim result [ Some idx ↦ idx < length bytes.now | None ↦ ⊤ ] }
+{
+    let mut i = bytes.len();
+    while i > 0 {
+        i -= 1;
+        if bytes[i] == target {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn find_authority_end(rest: &[u8]) -> usize
+    ensures { result ≤ length rest.now }
+{
+    let mut i = 0;
+    while i < rest.len() {
+        let b = rest[i];
+        if b == b'/' || b == b'\\' || b == b'?' || b == b'#' {
+            return i;
+        }
+        i += 1;
+    }
+    rest.len()
+}
+
+fn find_path_end(after_auth: &[u8]) -> usize
+    ensures { result ≤ length after_auth.now }
+{
+    let mut i = 0;
+    while i < after_auth.len() {
+        let b = after_auth[i];
+        if b == b'?' || b == b'#' {
+            return i;
+        }
+        i += 1;
+    }
+    after_auth.len()
+}
+
+fn push_u32_decimal(out: &mut Vec<u8>, mut val: u32) {
+    let mut tmp = [0u8; 10];
+    let mut len = 0;
+    if val == 0 {
+        out.push(b'0');
+        return;
+    }
+    while val > 0 && len < 10 {
+        tmp[len] = b'0' + (val % 10) as u8;
+        val /= 10;
+        len += 1;
+    }
+    while len > 0 {
+        len -= 1;
+        out.push(tmp[len]);
+    }
+}
+
+fn push_u16_hex_lower(out: &mut Vec<u8>, val: u16) {
+    let digits = b"0123456789abcdef";
+    let mut started = false;
+    let mut shift = 12u32;
+    loop {
+        let nibble = ((val >> shift) & 0xf) as usize;
+        if nibble != 0 || started || shift == 0 {
+            out.push(digits[nibble]);
+            started = true;
+        }
+        if shift == 0 {
+            break;
+        }
+        shift -= 4;
+    }
+}
+
+/// Formats an `Ipv6Addr` canonically per RFC 5952 (compresses longest run of >= 2 zero segments).
+fn write_ipv6_canonical(out: &mut Vec<u8>, ip: Ipv6Addr) {
+    let segs = ip.segments();
+    let mut best_start: usize = 8;
+    let mut best_len: usize = 0;
+    let mut cur_start: usize = 0;
+    let mut cur_len: usize = 0;
+    let mut i = 0;
+    while i < 8 {
+        if segs[i] == 0 {
+            if cur_len == 0 {
+                cur_start = i;
+            }
+            cur_len += 1;
+            if cur_len > best_len {
+                best_start = cur_start;
+                best_len = cur_len;
+            }
+        } else {
+            cur_len = 0;
+        }
+        i += 1;
+    }
+    if best_len < 2 {
+        best_start = 8;
+        best_len = 0;
+    }
+    let mut j = 0;
+    while j < 8 {
+        if j == best_start {
+            out.push(b':');
+            out.push(b':');
+            j += best_len;
+            continue;
+        }
+        if j > 0 && !(best_len > 0 && j == best_start + best_len) {
+            out.push(b':');
+        }
+        push_u16_hex_lower(out, segs[j]);
+        j += 1;
+    }
+}
+
+fn write_ipv4_canonical(out: &mut Vec<u8>, ip: Ipv4Addr) {
+    let [a, b, c, d] = ip.octets();
+    push_u32_decimal(out, a as u32);
+    out.push(b'.');
+    push_u32_decimal(out, b as u32);
+    out.push(b'.');
+    push_u32_decimal(out, c as u32);
+    out.push(b'.');
+    push_u32_decimal(out, d as u32);
+}
+
+/// Parses one WHATWG IPv4 number component (decimal, `0x`/`0X` hex, or `0...` octal).
+/// Returns `None` on invalid syntax or overflow beyond `u32::MAX`.
+fn parse_ipv4_number(part: &[u8]) -> Option<u32> {
+    if part.is_empty() {
+        return None;
+    }
+    let (radix, digits) = if part.len() >= 2 && part[0] == b'0' && (part[1] == b'x' || part[1] == b'X') {
+        (16u64, part.split_at(2).1)
+    } else if part.len() >= 2 && part[0] == b'0' {
+        (8u64, part.split_at(1).1)
+    } else {
+        (10u64, part)
+    };
+    if digits.is_empty() {
+        // Standalone "0x" evaluates to 0 in WHATWG; reject here? No, matching WHATWG: "0x" -> 0
+        // causes SSRF parser to treat it as 0.0.0.0 and block it cleanly!
+        return Some(0);
+    }
+    let mut acc: u64 = 0;
+    let mut i = 0;
+    while i < digits.len() {
+        let b = digits[i];
+        let d = if b >= b'0' && b <= b'9' {
+            (b - b'0') as u64
+        } else if radix == 16 && b >= b'a' && b <= b'f' {
+            (b - b'a' + 10) as u64
+        } else if radix == 16 && b >= b'A' && b <= b'F' {
+            (b - b'A' + 10) as u64
+        } else {
+            return None;
+        };
+        if d >= radix {
+            return None;
+        }
+        acc = acc.checked_mul(radix)?.checked_add(d)?;
+        if acc > 0xffff_ffff {
+            return None;
+        }
+        i += 1;
+    }
+    Some(acc as u32)
+}
+
+/// Returns `true` iff `host` ends in a WHATWG IPv4 number label (after stripping optional single trailing dot).
+fn ends_in_number(host: &[u8]) -> bool {
+    let trimmed = if !host.is_empty() && host[host.len() - 1] == b'.' {
+        host.split_at(host.len() - 1).0
+    } else {
+        host
+    };
+    if trimmed.is_empty() {
+        return false;
+    }
+    let last = match rfind_byte(trimmed, b'.') {
+        Some(idx) => trimmed.split_at(idx + 1).1,
+        None => trimmed,
+    };
+    if last.is_empty() {
+        return false;
+    }
+    let mut all_digits = true;
+    let mut i = 0;
+    while i < last.len() {
+        if !last[i].is_ascii_digit() {
+            all_digits = false;
+            break;
+        }
+        i += 1;
+    }
+    if all_digits {
+        return true;
+    }
+    if last.len() >= 2 && last[0] == b'0' && (last[1] == b'x' || last[1] == b'X') {
+        let mut j = 2;
+        while j < last.len() {
+            if !last[j].is_ascii_hexdigit() {
+                return false;
+            }
+            j += 1;
+        }
+        return true;
+    }
+    false
+}
+
+/// Parses WHATWG IPv4 host syntax (`0177.0.0.1`, `2130706433`, `0x7f000001`, `127.1`, `127.0.0.1.`).
+/// Returns `Ok(Some(ipv4))` for valid IPv4, `Ok(None)` for non-IPv4 domain, `Err(())` for invalid numeric host.
+fn parse_whatwg_ipv4(host: &[u8]) -> Result<Option<Ipv4Addr>, ()> {
+    if !ends_in_number(host) {
+        return Ok(None);
+    }
+    let trimmed = if !host.is_empty() && host[host.len() - 1] == b'.' {
+        host.split_at(host.len() - 1).0
+    } else {
+        host
+    };
+    let mut parts: [u32; 4] = [0, 0, 0, 0];
+    let mut count: usize = 0;
+    let mut start: usize = 0;
+    let mut i: usize = 0;
+    while i <= trimmed.len() {
+        if i == trimmed.len() || trimmed[i] == b'.' {
+            if count >= 4 {
+                return Err(());
+            }
+            let part = trimmed.split_at(i).0.split_at(start).1;
+            let Some(num) = parse_ipv4_number(part) else {
+                return Err(());
+            };
+            parts[count] = num;
+            count += 1;
+            start = i + 1;
+        }
+        i += 1;
+    }
+    if count == 0 {
+        return Err(());
+    }
+    // Check all preceding parts < 256.
+    let mut k: usize = 0;
+    while k + 1 < count {
+        if parts[k] > 255 {
+            return Err(());
+        }
+        k += 1;
+    }
+    let last = parts[count - 1];
+    let max_last: u64 = match count {
+        1 => 0xffff_ffff,
+        2 => 0x00ff_ffff,
+        3 => 0x0000_ffff,
+        _ => 0xff,
+    };
+    if (last as u64) > max_last {
+        return Err(());
+    }
+    let ip: u32 = match count {
+        1 => last,
+        2 => (parts[0] << 24) | last,
+        3 => (parts[0] << 24) | (parts[1] << 16) | last,
+        _ => (parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | last,
+    };
+    Ok(Some(Ipv4Addr::from_bits(ip)))
+}
+
+fn is_forbidden_domain_byte(b: u8) -> bool {
+    matches!(
+        b,
+        0x00..=0x20
+            | 0x7f
+            | b'#'
+            | b'/'
+            | b':'
+            | b'<'
+            | b'>'
+            | b'?'
+            | b'@'
+            | b'['
+            | b'\\'
+            | b']'
+            | b'^'
+            | b'|'
+    )
+}
+
+fn parse_port(bytes: &[u8]) -> Option<u16> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut val: u32 = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        val = val.checked_mul(10)?.checked_add((b - b'0') as u32)?;
+        if val > 65535 {
+            return None;
+        }
+        i += 1;
+    }
+    Some(val as u16)
+}
+
+/// Normalizes a path starting with `/` (or empty -> `/`), converting `\` -> `/` and removing `.`/`..`.
+fn normalize_path(out: &mut Vec<u8>, raw_path: &[u8]) {
+    if raw_path.is_empty() {
+        out.push(b'/');
+        return;
+    }
+    let mut segments: Vec<(usize, usize)> = Vec::new();
+    let mut buf: Vec<u8> = Vec::with_capacity(raw_path.len() + 1);
+    let mut i = 0;
+    // Copy path translating '\' -> '/'.
+    while i < raw_path.len() {
+        let b = raw_path[i];
+        buf.push(if b == b'\\' { b'/' } else { b });
+        i += 1;
+    }
+    let slice = buf.as_slice();
+    let mut pos = 0;
+    if pos < slice.len() && slice[pos] == b'/' {
+        pos = 1;
+    }
+    let mut seg_start = pos;
+    let mut force_trailing_slash = false;
+    while pos <= slice.len() {
+        if pos == slice.len() || slice[pos] == b'/' {
+            let seg = slice.split_at(pos).0.split_at(seg_start).1;
+            if seg == b".." {
+                let _ = segments.pop();
+                if pos == slice.len() {
+                    force_trailing_slash = true;
+                }
+            } else if seg == b"." {
+                if pos == slice.len() {
+                    force_trailing_slash = true;
+                }
+            } else {
+                segments.push((seg_start, pos));
+                force_trailing_slash = false;
+            }
+            seg_start = pos + 1;
+        }
+        pos += 1;
+    }
+    if segments.is_empty() {
+        out.push(b'/');
+        return;
+    }
+    let mut idx = 0;
+    while idx < segments.len() {
+        out.push(b'/');
+        let (s, e) = segments[idx];
+        let seg = slice.split_at(e).0.split_at(s).1;
+        out.extend_from_slice(seg);
+        idx += 1;
+    }
+    if force_trailing_slash {
+        let last = segments[segments.len() - 1];
+        if last.0 != last.1 {
+            out.push(b'/');
+        }
+    }
+}
+
+/// Parses and canonicalizes an `http://` or `https://` URL.
+/// Shared by `validate_web_url`, `validate_webhook_url`, and `webhook::dispatch`.
+pub fn parse_web_url_parts(raw: &str) -> Option<ParsedWebUrl> {
+    if has_ascii_control(raw.as_bytes()) {
+        return None;
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_URL_BYTES {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    let is_https = if starts_with_ci(bytes, b"https://") {
+        true
+    } else if starts_with_ci(bytes, b"http://") {
+        false
+    } else {
+        return None;
+    };
+    let scheme_len: usize = if is_https { 8 } else { 7 };
+    let default_port: u16 = if is_https { 443 } else { 80 };
+    let rest = bytes.split_at(scheme_len).1;
+    let auth_end = find_authority_end(rest);
+    let authority = rest.split_at(auth_end).0;
+    let after_auth = rest.split_at(auth_end).1;
+    if authority.is_empty() {
+        return None;
+    }
+
+    let (has_userinfo, hostport) = match rfind_byte(authority, b'@') {
+        Some(at_idx) => (true, authority.split_at(at_idx + 1).1),
+        None => (false, authority),
+    };
+    if hostport.is_empty() {
+        return None;
+    }
+
+    let mut host_header_buf: Vec<u8> = Vec::with_capacity(hostport.len() + 8);
+    let (host_kind, port): (ParsedHost, u16) = if hostport[0] == b'[' {
+        let close = find_byte(hostport, b']')?;
+        if close == 0 {
+            return None;
+        }
+        let inner = hostport.split_at(close).0.split_at(1).1;
+        let Some(v6) = parse_ipv6_strict(inner) else {
+            return None;
+        };
+        let after_bracket = hostport.split_at(close + 1).1;
+        let port = if after_bracket.is_empty() {
+            default_port
+        } else if after_bracket[0] == b':' {
+            let p_bytes = after_bracket.split_at(1).1;
+            if p_bytes.is_empty() {
+                default_port
+            } else {
+                parse_port(p_bytes)?
+            }
+        } else {
+            return None;
+        };
+        host_header_buf.push(b'[');
+        write_ipv6_canonical(&mut host_header_buf, v6);
+        host_header_buf.push(b']');
+        (ParsedHost::V6(v6), port)
+    } else {
+        let (host_bytes, port) = match rfind_byte(hostport, b':') {
+            Some(colon) => {
+                let h = hostport.split_at(colon).0;
+                let p_bytes = hostport.split_at(colon + 1).1;
+                let p = if p_bytes.is_empty() {
+                    default_port
+                } else {
+                    parse_port(p_bytes)?
+                };
+                (h, p)
+            }
+            None => (hostport, default_port),
+        };
+        if host_bytes.is_empty() {
+            return None;
+        }
+        let mut j = 0;
+        while j < host_bytes.len() {
+            if is_forbidden_domain_byte(host_bytes[j]) {
+                return None;
+            }
+            j += 1;
+        }
+        match parse_whatwg_ipv4(host_bytes) {
+            Ok(Some(v4)) => {
+                write_ipv4_canonical(&mut host_header_buf, v4);
+                (ParsedHost::V4(v4), port)
+            }
+            Err(()) => return None,
+            Ok(None) => {
+                let mut lower: Vec<u8> = Vec::with_capacity(host_bytes.len());
+                let mut k = 0;
+                while k < host_bytes.len() {
+                    lower.push(host_bytes[k].to_ascii_lowercase());
+                    k += 1;
+                }
+                host_header_buf.extend_from_slice(lower.as_slice());
+                let dom_str = String::from_utf8(lower).ok()?;
+                (ParsedHost::Domain(dom_str), port)
+            }
+        }
+    };
+
+    if port != default_port {
+        host_header_buf.push(b':');
+        push_u32_decimal(&mut host_header_buf, port as u32);
+    }
+
+    // Build path + query (for HTTP request line) and full normalized URL.
+    let path_end = find_path_end(after_auth);
+    let raw_path = after_auth.split_at(path_end).0;
+    let query_and_frag = after_auth.split_at(path_end).1;
+    let query_len = find_byte(query_and_frag, b'#').unwrap_or(query_and_frag.len());
+    let query = query_and_frag.split_at(query_len).0;
+    let fragment = query_and_frag.split_at(query_len).1;
+
+    let mut path_and_query_buf: Vec<u8> = Vec::with_capacity(raw_path.len() + query.len() + 2);
+    normalize_path(&mut path_and_query_buf, raw_path);
+    path_and_query_buf.extend_from_slice(query);
+
+    let mut out: Vec<u8> = Vec::with_capacity(
+        scheme_len
+            .saturating_add(host_header_buf.len())
+            .saturating_add(path_and_query_buf.len())
+            .saturating_add(fragment.len())
+            .saturating_add(16),
+    );
+    if is_https {
+        out.extend_from_slice(b"https://");
+    } else {
+        out.extend_from_slice(b"http://");
+    }
+    if has_userinfo {
+        let at_idx = rfind_byte(authority, b'@')?;
+        out.extend_from_slice(authority.split_at(at_idx + 1).0);
+    }
+    out.extend_from_slice(host_header_buf.as_slice());
+    out.extend_from_slice(path_and_query_buf.as_slice());
+    out.extend_from_slice(fragment);
+
+    if out.len() > MAX_URL_BYTES || has_ascii_control(out.as_slice()) || !is_http_or_https_bytes(out.as_slice()) {
+        return None;
+    }
+    let normalized = String::from_utf8(out).ok()?;
+    let host_header = String::from_utf8(host_header_buf).ok()?;
+    let path_and_query = String::from_utf8(path_and_query_buf).ok()?;
+    Some(ParsedWebUrl {
+        normalized,
+        is_https,
+        has_userinfo,
+        host: host_kind,
+        host_header,
+        port,
+        path_and_query,
+    })
+}
+
+/// Validates and canonicalizes an `http`/`https` URL (`<= 2048` bytes, zero ASCII control bytes).
+pub fn validate_web_url(raw: &str) -> Option<String>
+    ensures {
+        elim result [
+          | Some out ↦ specs.url_validate.is_safe_web_url out ≡ true
+          | None ↦ ⊤
+        ]
+    }
+{
+    let parsed = parse_web_url_parts(raw)?;
+    let s = parsed.normalized;
+    if s.is_empty()
+        || s.len() > MAX_URL_BYTES
+        || has_ascii_control(s.as_bytes())
+        || !is_http_or_https_bytes(s.as_bytes())
+    {
+        return None;
+    }
+    Some(s)
+}
+
+/// Validates a deep link: valid RFC 3986 scheme, rejects `javascript`, `data`, `vbscript`,
+/// `file`, `blob`, `about` (ASCII case-insensitive), zero ASCII control bytes, `<= 2048` bytes.
+pub fn validate_deep_link(raw: &str) -> Option<String>
+    ensures {
+        elim result [
+          | Some out ↦ specs.url_validate.is_safe_deep_link out ≡ true
+          | None ↦ ⊤
+        ]
+    }
+{
+    if has_ascii_control(raw.as_bytes()) {
+        return None;
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_URL_BYTES {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    let colon = find_byte(bytes, b':')?;
+    let scheme = bytes.split_at(colon).0;
+    if !is_valid_scheme_bytes(scheme) {
+        return None;
+    }
+    if has_forbidden_scheme_bytes(bytes) {
+        return None;
+    }
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < colon {
+        out.push(bytes[i].to_ascii_lowercase());
+        i += 1;
+    }
+    out.extend_from_slice(bytes.split_at(colon).1);
+    if out.is_empty()
+        || out.len() > MAX_URL_BYTES
+        || has_ascii_control(out.as_slice())
+        || has_forbidden_scheme_bytes(out.as_slice())
+    {
+        return None;
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Validates a webhook URL: must pass `web_url`, carry zero userinfo (`@`), and resolve
+/// to a globally routable IP literal or allowed non-localhost multi-label domain.
+pub fn validate_webhook_url(raw: &str) -> Option<String>
+    ensures {
+        elim result [
+          | Some out ↦ specs.url_validate.is_safe_web_url out ≡ true
+          | None ↦ ⊤
+        ]
+    }
+{
+    let parsed = parse_web_url_parts(raw)?;
+    if parsed.has_userinfo {
+        return None;
+    }
+    let host_ok = match &parsed.host {
+        ParsedHost::V4(v4) => is_global_ipv4(*v4),
+        ParsedHost::V6(v6) => is_global_ipv6(*v6),
+        ParsedHost::Domain(dom) => is_allowed_domain(dom.as_bytes()),
+    };
+    if !host_ok {
+        return None;
+    }
+    let s = parsed.normalized;
+    if s.is_empty()
+        || s.len() > MAX_URL_BYTES
+        || has_ascii_control(s.as_bytes())
+        || !is_http_or_https_bytes(s.as_bytes())
+    {
+        return None;
+    }
+    Some(s)
+}
+
+/// Normalizes OG text fields (`ogTitle`, `ogDescription`): trims whitespace, drops empty,
+/// rejects `\0`, and enforces Unicode scalar count `<= max_chars`.
+pub fn validate_text(raw: &str, max_chars: usize) -> Option<String>
+    ensures {
+        elim result [
+          | Some out ↦ specs.url_validate.is_safe_text max_chars out ≡ true
+          | None ↦ ⊤
+        ]
+    }
+{
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let bs = trimmed.as_bytes();
+    if has_nul(bs) {
+        return None;
+    }
+    if count_utf8_scalars(bs) > max_chars {
+        return None;
+    }
+    Some(String::from(trimmed))
+}
+
+fn normalize_opt_web_url(opt: &Option<String>, err_msg: &'static str) -> Result<Option<String>, &'static str> {
+    match opt {
+        None => Ok(None),
+        Some(s) if s.trim().is_empty() => Ok(None),
+        Some(s) => match validate_web_url(s.as_str()) {
+            Some(v) => Ok(Some(v)),
+            None => Err(err_msg),
+        },
+    }
+}
+
+fn normalize_opt_deep_link(opt: &Option<String>, err_msg: &'static str) -> Result<Option<String>, &'static str> {
+    match opt {
+        None => Ok(None),
+        Some(s) if s.trim().is_empty() => Ok(None),
+        Some(s) => match validate_deep_link(s.as_str()) {
+            Some(v) => Ok(Some(v)),
+            None => Err(err_msg),
+        },
+    }
+}
+
+fn normalize_opt_text(
+    opt: &Option<String>,
+    max_chars: usize,
+    err_msg: &'static str,
+) -> Result<Option<String>, &'static str> {
+    match opt {
+        None => Ok(None),
+        Some(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            match validate_text(trimmed, max_chars) {
+                Some(v) => Ok(Some(v)),
+                None => Err(err_msg),
+            }
+        }
+    }
+}
+
+/// Normalizes and validates all 9 `POST /v1/urls` fields with exact parity to `links.rs`.
+/// Error strings contain the exact camelCase field name (`tests/api.rs` #3).
+pub fn validate_link_fields(raw: &LinkFields) -> Result<ValidatedLinkFields, &'static str> {
+    let default_fallback_url = match &raw.default_fallback_url {
+        None => return Err("defaultFallbackUrl is required"),
+        Some(s) if s.trim().is_empty() => return Err("defaultFallbackUrl is required"),
+        Some(s) => match validate_web_url(s.as_str()) {
+            Some(v) => v,
+            None => return Err("Invalid defaultFallbackUrl"),
+        },
+    };
+    let ios_fallback_url = normalize_opt_web_url(&raw.ios_fallback_url, "Invalid iosFallbackUrl")?;
+    let android_fallback_url =
+        normalize_opt_web_url(&raw.android_fallback_url, "Invalid androidFallbackUrl")?;
+    let og_image_url = normalize_opt_web_url(&raw.og_image_url, "Invalid ogImageUrl")?;
+    let ios_deep_link = normalize_opt_deep_link(&raw.ios_deep_link, "Invalid iosDeepLink")?;
+    let android_deep_link =
+        normalize_opt_deep_link(&raw.android_deep_link, "Invalid androidDeepLink")?;
+    let webhook_url = match &raw.webhook_url {
+        None => None,
+        Some(s) if s.trim().is_empty() => None,
+        Some(s) => match validate_webhook_url(s.as_str()) {
+            Some(v) => Some(v),
+            None => return Err("Invalid webhookUrl"),
+        },
+    };
+    let og_title = normalize_opt_text(&raw.og_title, MAX_OG_TITLE_CHARS, "Invalid ogTitle")?;
+    let og_description =
+        normalize_opt_text(&raw.og_description, MAX_OG_DESC_CHARS, "Invalid ogDescription")?;
+
+    Ok(ValidatedLinkFields {
+        default_fallback_url,
+        ios_deep_link,
+        ios_fallback_url,
+        android_deep_link,
+        android_fallback_url,
+        og_title,
+        og_description,
+        og_image_url,
+        webhook_url,
+    })
+}
+
+fn opt_str_bytes(opt: &Option<String>) -> Option<&[u8]> {
+    match opt {
+        Some(s) => Some(s.as_bytes()),
+        None => None,
+    }
+}
+
+/// Zero-copy bridge to `codec::sha256::DedupeFields` (exact 9-field order).
+pub fn as_dedupe_fields<'a>(fields: &'a ValidatedLinkFields) -> DedupeFields<'a> {
+    DedupeFields {
+        default_fallback_url: Some(fields.default_fallback_url.as_bytes()),
+        ios_deep_link: opt_str_bytes(&fields.ios_deep_link),
+        ios_fallback_url: opt_str_bytes(&fields.ios_fallback_url),
+        android_deep_link: opt_str_bytes(&fields.android_deep_link),
+        android_fallback_url: opt_str_bytes(&fields.android_fallback_url),
+        og_title: opt_str_bytes(&fields.og_title),
+        og_description: opt_str_bytes(&fields.og_description),
+        og_image_url: opt_str_bytes(&fields.og_image_url),
+        webhook_url: opt_str_bytes(&fields.webhook_url),
+    }
+}

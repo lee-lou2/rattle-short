@@ -1,0 +1,182 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Ssrf ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from Rattle.security.specs.Ssrf use
+    all_global_addrs, all_global_list, is_global_ip, is_global_v4, is_global_v4_octets,
+    is_global_v6, is_global_v6_head, list_eq_ci
+from Rattle.std.specs.System.Net use of_octets, of_segments
+from RattleGenerated.Prelude use
+    Bool, List, [], drop, false, inl, inr, length, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌,
+    ◌≤◌, ◌≢◌, ◌⊎◌
+from std.Path use refl
+
+-- === Generic list helpers used by `default_tactic` ===
+
+pub drop-all : {A : Type 0} (xs : List A) → drop (length xs) xs ≡ []
+drop-all [] = refl
+drop-all (_ ∷ xs) = drop-all xs
+
+pub drop-ge : {A : Type 0} (xs : List A) (n : ℕ) → length xs ≤ n → drop n xs ≡ []
+drop-ge [] zero _ = refl
+drop-ge (_ ∷ _) zero h = absurd (grind only h)
+drop-ge [] (suc _) _ = refl
+drop-ge (_ ∷ xs) (suc n) h = drop-ge xs n (grind only h)
+
+pub all-global-addrs-nonempty :
+    (xs : List (ℕ ⊎ ℕ)) → 1 ≤ length xs → all_global_addrs xs ≡ all_global_list xs
+all-global-addrs-nonempty [] h = absurd (grind only h)
+all-global-addrs-nonempty (_ ∷ _) _ = refl
+
+pub list-eq-ci-diff-len :
+    (a b : List ℕ) → length a ≢ length b → list_eq_ci a b ≡ false
+list-eq-ci-diff-len [] [] hne = absurd (hne refl)
+list-eq-ci-diff-len [] (_ ∷ _) _ = refl
+list-eq-ci-diff-len (_ ∷ _) [] _ = refl
+list-eq-ci-diff-len (x ∷ xs) (y ∷ ys) hne =
+    let htail : length xs ≢ length ys = λ e. hne (omega only e) in
+    grind only (list-eq-ci-diff-len xs ys htail)
+
+-- === Blocked IPv4 CIDRs (formal proof for EVERY address in each range) ===
+
+pub v4-blocks-unspecified : (b c : ℕ) → is_global_v4_octets 0 b c ≡ false
+v4-blocks-unspecified _ _ = grind_qf
+
+pub v4-blocks-rfc1918-10 : (b c : ℕ) → is_global_v4_octets 10 b c ≡ false
+v4-blocks-rfc1918-10 _ _ = grind_qf
+
+pub v4-blocks-cgnat-100-64 : (b c : ℕ) → 64 ≤ b → b ≤ 127 → is_global_v4_octets 100 b c ≡ false
+v4-blocks-cgnat-100-64 b c hb1 hb2 = grind_qf (hb1, hb2)
+
+pub v4-blocks-loopback-127 : (b c : ℕ) → is_global_v4_octets 127 b c ≡ false
+v4-blocks-loopback-127 _ _ = grind_qf
+
+pub v4-blocks-link-local-169-254 : (c : ℕ) → is_global_v4_octets 169 254 c ≡ false
+v4-blocks-link-local-169-254 _ = grind_qf
+
+pub v4-blocks-cloud-metadata : is_global_v4 (of_octets [ 169, 254, 169, 254 ]) ≡ false
+v4-blocks-cloud-metadata = refl
+
+pub v4-blocks-rfc1918-172-16 : (b c : ℕ) → 16 ≤ b → b ≤ 31 → is_global_v4_octets 172 b c ≡ false
+v4-blocks-rfc1918-172-16 b c hb1 hb2 = grind_qf (hb1, hb2)
+
+pub v4-blocks-192-0-0 : is_global_v4_octets 192 0 0 ≡ false
+v4-blocks-192-0-0 = refl
+
+pub v4-blocks-test-net-1 : is_global_v4_octets 192 0 2 ≡ false
+v4-blocks-test-net-1 = refl
+
+pub v4-blocks-6to4-relay : is_global_v4_octets 192 88 99 ≡ false
+v4-blocks-6to4-relay = refl
+
+pub v4-blocks-rfc1918-192-168 : (c : ℕ) → is_global_v4_octets 192 168 c ≡ false
+v4-blocks-rfc1918-192-168 _ = grind_qf
+
+pub v4-blocks-benchmark-198-18 : (c : ℕ) → is_global_v4_octets 198 18 c ≡ false
+v4-blocks-benchmark-198-18 _ = grind_qf
+
+pub v4-blocks-benchmark-198-19 : (c : ℕ) → is_global_v4_octets 198 19 c ≡ false
+v4-blocks-benchmark-198-19 _ = grind_qf
+
+pub v4-blocks-test-net-2 : is_global_v4_octets 198 51 100 ≡ false
+v4-blocks-test-net-2 = refl
+
+pub v4-blocks-test-net-3 : is_global_v4_octets 203 0 113 ≡ false
+v4-blocks-test-net-3 = refl
+
+pub v4-blocks-multicast-reserved : (a b c : ℕ) → 224 ≤ a → is_global_v4_octets a b c ≡ false
+v4-blocks-multicast-reserved a b c ha = grind_qf ha
+
+-- === Blocked IPv6 & IPv4-mapped IPv6 ===
+
+pub v6-blocks-outside-global-unicast :
+    (first second : ℕ) → (first < 0x2000) → is_global_v6_head first second ≡ false
+v6-blocks-outside-global-unicast first second hf = grind_qf hf
+
+pub v6-blocks-above-global-unicast :
+    (first second : ℕ) → 0x4000 ≤ first → is_global_v6_head first second ≡ false
+v6-blocks-above-global-unicast first second hf = grind_qf hf
+
+pub v6-blocks-ula-range :
+    (first second : ℕ) → 0xfc00 ≤ first → first ≤ 0xfdff → is_global_v6_head first second ≡ false
+v6-blocks-ula-range first second hf1 hf2 = grind_qf (hf1, hf2)
+
+pub v6-blocks-link-local-range :
+    (first second : ℕ) → 0xfe80 ≤ first → first ≤ 0xfebf → is_global_v6_head first second ≡ false
+v6-blocks-link-local-range first second hf1 hf2 = grind_qf (hf1, hf2)
+
+pub v6-blocks-multicast-range :
+    (first second : ℕ) → 0xff00 ≤ first → is_global_v6_head first second ≡ false
+v6-blocks-multicast-range first second hf = grind_qf hf
+
+pub v6-blocks-2001-0-range :
+    (second : ℕ) → second ≤ 0x01ff → is_global_v6_head 0x2001 second ≡ false
+v6-blocks-2001-0-range second hs = grind_qf hs
+
+pub v6-blocks-doc-2001-db8-range : is_global_v6_head 0x2001 0x0db8 ≡ false
+v6-blocks-doc-2001-db8-range = refl
+
+pub v6-blocks-6to4-2002-range : (second : ℕ) → is_global_v6_head 0x2002 second ≡ false
+v6-blocks-6to4-2002-range _ = grind_qf
+
+pub v6-blocks-3fff-range : (second : ℕ) → is_global_v6_head 0x3fff second ≡ false
+v6-blocks-3fff-range _ = grind_qf
+
+pub v6-blocks-unspecified : is_global_v6 0 ≡ false
+v6-blocks-unspecified = refl
+
+pub v6-blocks-loopback : is_global_v6 1 ≡ false
+v6-blocks-loopback = refl
+
+pub v6-blocks-ula : is_global_v6 (of_segments [ 0xfc00, 0, 0, 0, 0, 0, 0, 1 ]) ≡ false
+v6-blocks-ula = refl
+
+pub v6-blocks-link-local : is_global_v6 (of_segments [ 0xfe80, 0, 0, 0, 0, 0, 0, 1 ]) ≡ false
+v6-blocks-link-local = refl
+
+pub v6-blocks-multicast : is_global_v6 (of_segments [ 0xff00, 0, 0, 0, 0, 0, 0, 1 ]) ≡ false
+v6-blocks-multicast = refl
+
+pub v6-blocks-2001-0 : is_global_v6 (of_segments [ 0x2001, 0x01ff, 0, 0, 0, 0, 0, 1 ]) ≡ false
+v6-blocks-2001-0 = refl
+
+pub v6-blocks-doc-2001-db8 : is_global_v6 (of_segments [ 0x2001, 0x0db8, 0, 0, 0, 0, 0, 1 ]) ≡ false
+v6-blocks-doc-2001-db8 = refl
+
+pub v6-blocks-6to4-2002 : is_global_v6 (of_segments [ 0x2002, 0, 0, 0, 0, 0, 0, 1 ]) ≡ false
+v6-blocks-6to4-2002 = refl
+
+pub v6-blocks-3fff : is_global_v6 (of_segments [ 0x3fff, 0, 0, 0, 0, 0, 0, 1 ]) ≡ false
+v6-blocks-3fff = refl
+
+-- Every IPv4-mapped IPv6 address `::ffff:a.b.c.d` inherits exact IPv4 filtering.
+pub v6-mapped-iff-v4 : (v4 : ℕ) → v4 < 2 ^ 32 → is_global_v6 (0xffff * 2 ^ 32 + v4) ≡ is_global_v4 v4
+v6-mapped-iff-v4 v4 hlt = grind hlt
+
+pub v6-mapped-blocks-loopback :
+    is_global_ip (inr (0xffff * 2 ^ 32 + of_octets [ 127, 0, 0, 1 ])) ≡ false
+v6-mapped-blocks-loopback = refl
+
+pub v6-mapped-blocks-metadata :
+    is_global_ip (inr (0xffff * 2 ^ 32 + of_octets [ 169, 254, 169, 254 ])) ≡ false
+v6-mapped-blocks-metadata = refl
+
+pub v6-mapped-blocks-rfc1918-10 :
+    is_global_ip (inr (0xffff * 2 ^ 32 + of_octets [ 10, 0, 0, 1 ])) ≡ false
+v6-mapped-blocks-rfc1918-10 = refl
+
+-- === Anti-vacuity positive witnesses (global public addresses accepted) ===
+
+pub v4-allows-cloudflare : is_global_ip (inl (of_octets [ 1, 1, 1, 1 ])) ≡ true
+v4-allows-cloudflare = refl
+
+pub v4-allows-google : is_global_ip (inl (of_octets [ 8, 8, 8, 8 ])) ≡ true
+v4-allows-google = refl
+
+pub v6-allows-cloudflare :
+    is_global_ip (inr (of_segments [ 0x2606, 0x4700, 0, 0, 0, 0, 0, 0x1111 ])) ≡ true
+v6-allows-cloudflare = refl
+
+pub v6-mapped-allows-google :
+    is_global_ip (inr (0xffff * 2 ^ 32 + of_octets [ 8, 8, 8, 8 ])) ≡ true
+v6-mapped-allows-google = refl

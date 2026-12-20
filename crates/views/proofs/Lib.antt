@@ -1,0 +1,20 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod Html
+pub mod Json
+pub mod Csp
+
+from Html use
+    escape-bytes-append, escape-bytes-append-one, escape-bytes-is-utf8, escape-bytes-len-bound,
+    escape-bytes-no-specials, escape-bytes-valid-amps, push-entity-4, push-entity-5, push-entity-6,
+    take-all
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Lemmas.Unsafe.Elements use take_next
+from std.List use append-nil, append_assoc
+
+pub ruleset default_tactic = (
+    auto, append-nil, append_assoc, take_next, take-all,
+    escape-bytes-append, escape-bytes-append-one, push-entity-4, push-entity-5, push-entity-6,
+    escape-bytes-no-specials, escape-bytes-valid-amps, escape-bytes-len-bound,
+    escape-bytes-is-utf8)

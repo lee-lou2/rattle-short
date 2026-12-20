@@ -1,0 +1,485 @@
+//! Domain queries over PostgreSQL Extended Query Protocol with per-connection
+//! prepared-statement caching (`s_ping`, `s_find_id`, `s_find_hash`, `s_ins_url`).
+//!
+//! Zero SQL string interpolation — every caller value flows through typed `Bind` parameters.
+//! All SQL literals use `static` for single `.rodata` placement.
+
+use std::time::Instant;
+
+use common::{LinkFields, LinkIdentity, LinkRecord, ValidatedLinkFields};
+
+use crate::conn::{DEFAULT_IO_TIMEOUT, PgConn, PgError, READY_TIMEOUT};
+use crate::pool::PgPool;
+use crate::protocol::{
+    OID_INT8, OID_TEXT, decode_row_id_key, parse_data_row_spans,
+};
+
+// Per-connection `prepared_mask` bit assignments.
+pub const BIT_PING: u8 = 0;
+pub const BIT_FIND_ACTIVE: u8 = 1;
+pub const BIT_FIND_BY_HASH: u8 = 2;
+pub const BIT_INSERT_URL: u8 = 3;
+
+static NAME_PING: &[u8] = b"s_ping";
+static NAME_FIND_ACTIVE: &[u8] = b"s_find_id";
+static NAME_FIND_BY_HASH: &[u8] = b"s_find_hash";
+static NAME_INSERT_URL: &[u8] = b"s_ins_url";
+
+static SQL_PING: &str = "SELECT 1";
+static SQL_FIND_ACTIVE: &str = "SELECT id, random_key, default_fallback_url, ios_deep_link, ios_fallback_url, android_deep_link, android_fallback_url, og_title, og_description, og_image_url, webhook_url FROM urls WHERE id = $1 AND deleted_at IS NULL AND is_active = true";
+static SQL_FIND_BY_HASH: &str = "SELECT id, random_key FROM urls WHERE hashed_value = $1 AND deleted_at IS NULL AND is_active = true";
+static SQL_INSERT_URL: &str = "INSERT INTO urls (random_key, hashed_value, default_fallback_url, ios_deep_link, ios_fallback_url, android_deep_link, android_fallback_url, og_title, og_description, og_image_url, webhook_url) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) ON CONFLICT (hashed_value) WHERE deleted_at IS NULL AND is_active = true DO NOTHING RETURNING id, random_key";
+
+static OIDS_EMPTY: [u32; 0] = [];
+static OIDS_FIND_ACTIVE: [u32; 1] = [OID_INT8];
+static OIDS_FIND_BY_HASH: [u32; 1] = [OID_TEXT];
+static OIDS_INSERT_URL: [u32; 11] = [
+    OID_TEXT, OID_TEXT, OID_TEXT, OID_TEXT, OID_TEXT, OID_TEXT,
+    OID_TEXT, OID_TEXT, OID_TEXT, OID_TEXT, OID_TEXT,
+];
+
+static FMTS_EMPTY: [u16; 0] = [];
+static FMTS_ID_KEY: [u16; 2] = [1, 0]; // id binary INT8, random_key text
+static FMTS_FIND_ACTIVE: [u16; 11] = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+const CREATE_OR_FIND_RETRIES: usize = 3;
+
+#[total]
+#[inline]
+fn opt_bytes<'a>(v: &'a Option<String>) -> Option<&'a [u8]> {
+    match v {
+        Some(s) => Some(s.as_bytes()),
+        None => None,
+    }
+}
+
+#[total]
+fn decode_required_text(payload: &[u8], span: Option<(usize, usize)>) -> Result<String, PgError> {
+    let (s, e) = match span {
+        Some(pair) => pair,
+        None => return Err(PgError::Protocol("unexpected NULL in NOT NULL column")),
+    };
+    if s > e || e > payload.len() {
+        return Err(PgError::Protocol("column span out of bounds"));
+    }
+    match String::from_utf8(payload[s..e].to_vec()) {
+        Ok(text) => Ok(text),
+        Err(_) => Err(PgError::Protocol("non-UTF8 column value")),
+    }
+}
+
+#[total]
+fn decode_optional_text(
+    payload: &[u8],
+    span: Option<(usize, usize)>,
+) -> Result<Option<String>, PgError> {
+    match span {
+        None => Ok(None),
+        Some((s, e)) => {
+            if s > e || e > payload.len() {
+                return Err(PgError::Protocol("column span out of bounds"));
+            }
+            match String::from_utf8(payload[s..e].to_vec()) {
+                Ok(text) => Ok(Some(text)),
+                Err(_) => Err(PgError::Protocol("non-UTF8 column value")),
+            }
+        }
+    }
+}
+
+#[total]
+pub fn decode_link_record(payload: &[u8]) -> Result<LinkRecord, PgError> {
+    let mut cols: [Option<(usize, usize)>; 11] = [None; 11];
+    let n = match parse_data_row_spans(payload, &mut cols) {
+        Some(count) => count,
+        None => return Err(PgError::Protocol("malformed LinkRecord DataRow")),
+    };
+    if n != 11 {
+        return Err(PgError::Protocol("unexpected column count for find_active"));
+    }
+    let (id_s, id_e) = match cols[0] {
+        Some(pair) => pair,
+        None => return Err(PgError::Protocol("NULL id in find_active")),
+    };
+    if id_e - id_s != 8 {
+        return Err(PgError::Protocol("invalid INT8 width for id"));
+    }
+    let id = match crate::protocol::read_i64_be_at(payload, id_s) {
+        Some(v) => v,
+        None => return Err(PgError::Protocol("failed to decode id")),
+    };
+    let random_key = decode_required_text(payload, cols[1])?;
+    let default_fallback_url = decode_required_text(payload, cols[2])?;
+    let ios_deep_link = decode_optional_text(payload, cols[3])?;
+    let ios_fallback_url = decode_optional_text(payload, cols[4])?;
+    let android_deep_link = decode_optional_text(payload, cols[5])?;
+    let android_fallback_url = decode_optional_text(payload, cols[6])?;
+    let og_title = decode_optional_text(payload, cols[7])?;
+    let og_description = decode_optional_text(payload, cols[8])?;
+    let og_image_url = decode_optional_text(payload, cols[9])?;
+    let webhook_url = decode_optional_text(payload, cols[10])?;
+
+    Ok(LinkRecord {
+        id,
+        random_key,
+        fields: LinkFields {
+            default_fallback_url: Some(default_fallback_url),
+            ios_deep_link,
+            ios_fallback_url,
+            android_deep_link,
+            android_fallback_url,
+            og_title,
+            og_description,
+            og_image_url,
+            webhook_url,
+        },
+    })
+}
+
+#[total]
+pub fn decode_link_identity(payload: &[u8]) -> Result<LinkIdentity, PgError> {
+    let (id, (rk_s, rk_e)) = match decode_row_id_key(payload) {
+        Some(pair) => pair,
+        None => return Err(PgError::Protocol("malformed LinkIdentity DataRow")),
+    };
+    let random_key = decode_required_text(payload, Some((rk_s, rk_e)))?;
+    Ok(LinkIdentity { id, random_key })
+}
+
+#[total]
+fn is_invalid_stmt_err(err: &PgError) -> bool {
+    match *err {
+        PgError::Server(ref f) => f.is_invalid_statement(),
+        _ => false,
+    }
+}
+
+// ---- Single-Connection Operations (usable directly by dedicated DB worker threads) ----
+
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn conn_ready_ping(conn: &mut PgConn) -> Result<(), PgError> {
+    conn_ready_ping_with_timeout(conn, READY_TIMEOUT)
+}
+
+#[partial]
+#[never_panics]
+#[unconfined]
+fn conn_ready_ping_with_timeout(
+    conn: &mut PgConn,
+    timeout: core::time::Duration,
+) -> Result<(), PgError> {
+    if let Err(e) = conn.set_io_timeout(timeout) {
+        conn.mark_unhealthy();
+        return Err(e);
+    }
+    let res = match conn.pipeline_empty(
+        BIT_PING,
+        NAME_PING,
+        SQL_PING.as_bytes(),
+        &OIDS_EMPTY,
+        &FMTS_EMPTY,
+    ) {
+        Ok(()) => match conn.read_optional_row(BIT_PING) {
+            Ok(Some(_)) => Ok(()),
+            Ok(None) => Err(PgError::Protocol("SELECT 1 returned zero rows")),
+            Err(e) if is_invalid_stmt_err(&e) => {
+                match conn.pipeline_empty(
+                    BIT_PING,
+                    NAME_PING,
+                    SQL_PING.as_bytes(),
+                    &OIDS_EMPTY,
+                    &FMTS_EMPTY,
+                ) {
+                    Ok(()) => match conn.read_optional_row(BIT_PING) {
+                        Ok(Some(_)) => Ok(()),
+                        Ok(None) => Err(PgError::Protocol("SELECT 1 returned zero rows")),
+                        Err(e2) => Err(e2),
+                    },
+                    Err(e2) => Err(e2),
+                }
+            }
+            Err(e) => Err(e),
+        },
+        Err(e) => Err(e),
+    };
+
+    if res.is_err() || !conn.is_healthy() {
+        conn.mark_unhealthy();
+    } else if conn.set_io_timeout(DEFAULT_IO_TIMEOUT).is_err() {
+        conn.mark_unhealthy();
+    }
+    res
+}
+
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn conn_find_active(conn: &mut PgConn, id: i64) -> Result<Option<LinkRecord>, PgError> {
+    conn.pipeline_i64(
+        BIT_FIND_ACTIVE,
+        NAME_FIND_ACTIVE,
+        SQL_FIND_ACTIVE.as_bytes(),
+        &OIDS_FIND_ACTIVE,
+        id,
+        &FMTS_FIND_ACTIVE,
+    )?;
+    let row = match conn.read_optional_row(BIT_FIND_ACTIVE) {
+        Ok(r) => r,
+        Err(e) if is_invalid_stmt_err(&e) => {
+            conn.pipeline_i64(
+                BIT_FIND_ACTIVE,
+                NAME_FIND_ACTIVE,
+                SQL_FIND_ACTIVE.as_bytes(),
+                &OIDS_FIND_ACTIVE,
+                id,
+                &FMTS_FIND_ACTIVE,
+            )?;
+            conn.read_optional_row(BIT_FIND_ACTIVE)?
+        }
+        Err(e) => return Err(e),
+    };
+    match row {
+        None => Ok(None),
+        Some(bytes) => Ok(Some(decode_link_record(bytes.as_slice())?)),
+    }
+}
+
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn conn_find_by_hash(
+    conn: &mut PgConn,
+    hash_hex: &[u8; 64],
+) -> Result<Option<LinkIdentity>, PgError> {
+    conn.pipeline_text1(
+        BIT_FIND_BY_HASH,
+        NAME_FIND_BY_HASH,
+        SQL_FIND_BY_HASH.as_bytes(),
+        &OIDS_FIND_BY_HASH,
+        hash_hex,
+        &FMTS_ID_KEY,
+    )?;
+    let row = match conn.read_optional_row(BIT_FIND_BY_HASH) {
+        Ok(r) => r,
+        Err(e) if is_invalid_stmt_err(&e) => {
+            conn.pipeline_text1(
+                BIT_FIND_BY_HASH,
+                NAME_FIND_BY_HASH,
+                SQL_FIND_BY_HASH.as_bytes(),
+                &OIDS_FIND_BY_HASH,
+                hash_hex,
+                &FMTS_ID_KEY,
+            )?;
+            conn.read_optional_row(BIT_FIND_BY_HASH)?
+        }
+        Err(e) => return Err(e),
+    };
+    match row {
+        None => Ok(None),
+        Some(bytes) => Ok(Some(decode_link_identity(bytes.as_slice())?)),
+    }
+}
+
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn conn_insert_url(
+    conn: &mut PgConn,
+    fields: &ValidatedLinkFields,
+    hash_hex: &[u8; 64],
+    random_key: &[u8; 4],
+) -> Result<Option<LinkIdentity>, PgError> {
+    conn.pipeline_insert(
+        BIT_INSERT_URL,
+        NAME_INSERT_URL,
+        SQL_INSERT_URL.as_bytes(),
+        &OIDS_INSERT_URL,
+        random_key,
+        hash_hex,
+        fields.default_fallback_url.as_bytes(),
+        opt_bytes(&fields.ios_deep_link),
+        opt_bytes(&fields.ios_fallback_url),
+        opt_bytes(&fields.android_deep_link),
+        opt_bytes(&fields.android_fallback_url),
+        opt_bytes(&fields.og_title),
+        opt_bytes(&fields.og_description),
+        opt_bytes(&fields.og_image_url),
+        opt_bytes(&fields.webhook_url),
+        &FMTS_ID_KEY,
+    )?;
+    let row = match conn.read_optional_row(BIT_INSERT_URL) {
+        Ok(r) => r,
+        Err(e) if is_invalid_stmt_err(&e) => {
+            conn.pipeline_insert(
+                BIT_INSERT_URL,
+                NAME_INSERT_URL,
+                SQL_INSERT_URL.as_bytes(),
+                &OIDS_INSERT_URL,
+                random_key,
+                hash_hex,
+                fields.default_fallback_url.as_bytes(),
+                opt_bytes(&fields.ios_deep_link),
+                opt_bytes(&fields.ios_fallback_url),
+                opt_bytes(&fields.android_deep_link),
+                opt_bytes(&fields.android_fallback_url),
+                opt_bytes(&fields.og_title),
+                opt_bytes(&fields.og_description),
+                opt_bytes(&fields.og_image_url),
+                opt_bytes(&fields.webhook_url),
+                &FMTS_ID_KEY,
+            )?;
+            conn.read_optional_row(BIT_INSERT_URL)?
+        }
+        Err(e) => return Err(e),
+    };
+    match row {
+        None => Ok(None),
+        Some(bytes) => Ok(Some(decode_link_identity(bytes.as_slice())?)),
+    }
+}
+
+/// Race-safe `SELECT` -> `INSERT ... ON CONFLICT DO NOTHING` (0 sequence burn on duplicates).
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn conn_create_or_find(
+    conn: &mut PgConn,
+    fields: &ValidatedLinkFields,
+    hash_hex: &[u8; 64],
+    random_key: &[u8; 4],
+) -> Result<(LinkIdentity, bool), PgError> {
+    let mut attempt: usize = 0;
+    while attempt < CREATE_OR_FIND_RETRIES {
+        if let Some(existing) = conn_find_by_hash(conn, hash_hex)? {
+            return Ok((existing, false));
+        }
+        if let Some(inserted) = conn_insert_url(conn, fields, hash_hex, random_key)? {
+            return Ok((inserted, true));
+        }
+        attempt += 1;
+    }
+    Err(PgError::RetryExhausted)
+}
+
+// ---- Pooled Operations (auto-retry once on broken/stale connection) ----
+
+impl PgPool {
+    /// Readiness probe (`SELECT 1`) with strict 2-second deadline.
+    /// Marks connection unhealthy on timeout or error so dead sockets never return to the pool.
+    /// Only retries once on immediate `PgError::Io` (e.g. stale idle socket) when time remains;
+    /// NEVER retries on `PgError::Timeout` (prevents doubling 2s into 4s).
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn ready_ping(&self) -> Result<(), PgError> {
+        let start = match Instant::try_now() {
+            Ok(t) => t,
+            Err(_) => return Err(PgError::Io),
+        };
+        let mut conn = self.acquire_with_timeout(READY_TIMEOUT)?;
+        let elapsed_acq = match Instant::try_now() {
+            Ok(now) => now.saturating_duration_since(start),
+            Err(_) => {
+                conn.mark_unhealthy();
+                self.release(conn);
+                return Err(PgError::Io);
+            }
+        };
+        let first_left = match READY_TIMEOUT.checked_sub(elapsed_acq) {
+            Some(d) if !d.is_zero() => d,
+            _ => {
+                self.release(conn);
+                return Err(PgError::Timeout);
+            }
+        };
+        let res = conn_ready_ping_with_timeout(&mut conn, first_left);
+        let healthy = conn.is_healthy();
+        self.release(conn);
+        match res {
+            Ok(()) => Ok(()),
+            Err(PgError::Io) if !healthy => {
+                let elapsed = match Instant::try_now() {
+                    Ok(now) => now.saturating_duration_since(start),
+                    Err(_) => return Err(PgError::Io),
+                };
+                match READY_TIMEOUT.checked_sub(elapsed) {
+                    Some(left) if !left.is_zero() => {
+                        let mut retry_conn = self.acquire_with_timeout(left)?;
+                        let retry_elapsed = match Instant::try_now() {
+                            Ok(now) => now.saturating_duration_since(start),
+                            Err(_) => {
+                                retry_conn.mark_unhealthy();
+                                self.release(retry_conn);
+                                return Err(PgError::Io);
+                            }
+                        };
+                        let retry_left = match READY_TIMEOUT.checked_sub(retry_elapsed) {
+                            Some(d) if !d.is_zero() => d,
+                            _ => {
+                                self.release(retry_conn);
+                                return Err(PgError::Timeout);
+                            }
+                        };
+                        let retry_res = conn_ready_ping_with_timeout(&mut retry_conn, retry_left);
+                        self.release(retry_conn);
+                        retry_res
+                    }
+                    _ => Err(PgError::Timeout),
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn ping_ready(&self) -> bool {
+        self.ready_ping().is_ok()
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn find_active(&self, id: i64) -> Result<Option<LinkRecord>, PgError> {
+        let mut attempt: usize = 0;
+        loop {
+            let mut conn = self.acquire()?;
+            let res = conn_find_active(&mut conn, id);
+            self.release(conn);
+            match res {
+                Err(e) if attempt == 0 && e.is_retryable_connection_error() => {
+                    attempt += 1;
+                }
+                other => return other,
+            }
+        }
+    }
+
+    /// 3-attempt race-safe `SELECT` -> `INSERT ... ON CONFLICT DO NOTHING RETURNING id, random_key`.
+    /// Duplicate submissions burn zero `urls_id_seq` values.
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn create_or_find(
+        &self,
+        fields: &ValidatedLinkFields,
+        hash_hex: &[u8; 64],
+        random_key: &[u8; 4],
+    ) -> Result<(LinkIdentity, bool), PgError> {
+        let mut attempt: usize = 0;
+        loop {
+            let mut conn = self.acquire()?;
+            let res = conn_create_or_find(&mut conn, fields, hash_hex, random_key);
+            self.release(conn);
+            match res {
+                Err(e) if attempt == 0 && e.is_retryable_connection_error() => {
+                    attempt += 1;
+                }
+                other => return other,
+            }
+        }
+    }
+}

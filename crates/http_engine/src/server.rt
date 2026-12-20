@@ -1,0 +1,217 @@
+// Copyright 2026 url-shortener-rattle
+// SPDX-License-Identifier: Apache-2.0
+
+//! Multi-core server supervisor:
+//! - Detects available worker count (`WORKER_THREADS` env or `min(available_parallelism, cgroup v2 cpu.max)`).
+//! - Installs `std::signal::Signals::new(&[Interrupt, Terminate])` **BEFORE** spawning any thread
+//!   (including `CoarseClockTicker`, `DbExecutor`, and epoll workers).
+//! - Coordinates clean immediate wakeup via shared `eventfd2`, drains in-flight writes,
+//!   stops DB pool + clock ticker, drains webhooks (<= 5s), and shuts down PostgreSQL pool.
+
+use std::fs;
+use std::signal::{Signal, Signals};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+
+use cache::{CoarseClock, CoarseClockTicker, DEFAULT_TICK_MS, LinkCache};
+use common::Config;
+use pg_wire::PgPool;
+use security::gcra::RateLimiter;
+use security::origin_guard::OriginGuard;
+use security::webhook::WebhookDispatcher;
+use views::csp::PagePolicies;
+
+use crate::db_pool::{DbDoneChannel, DbExecutor};
+use crate::sys;
+use crate::worker::{WorkerShared, run_worker};
+
+/// Parses Linux cgroup v2 `/sys/fs/cgroup/cpu.max` (`"<quota> <period>"` or `"max <period>"`).
+#[total]
+pub fn parse_cgroup_cpu_max(content: &[u8]) -> Option<usize> {
+    let mut i = 0;
+    let n = content.len();
+    while i < n && (content[i] == b' ' || content[i] == b'\t') {
+        i += 1;
+    }
+    if i >= n || content[i] < b'0' || content[i] > b'9' {
+        // "max ..." or empty -> unlimited.
+        return None;
+    }
+    let mut quota: u64 = 0;
+    while i < n && content[i] >= b'0' && content[i] <= b'9' {
+        let d = (content[i] - b'0') as u64;
+        quota = quota.checked_mul(10)?.checked_add(d)?;
+        i += 1;
+    }
+    while i < n && (content[i] == b' ' || content[i] == b'\t') {
+        i += 1;
+    }
+    let mut period: u64 = 0;
+    let mut saw_p = false;
+    while i < n && content[i] >= b'0' && content[i] <= b'9' {
+        let d = (content[i] - b'0') as u64;
+        period = period.checked_mul(10)?.checked_add(d)?;
+        saw_p = true;
+        i += 1;
+    }
+    if !saw_p || period == 0 || quota == 0 {
+        return None;
+    }
+    let ceil_cpus = (quota.saturating_add(period - 1)) / period;
+    if ceil_cpus == 0 { Some(1) } else { Some(ceil_cpus as usize) }
+}
+
+/// Resolves worker thread count honoring `WORKER_THREADS`, `available_parallelism()`,
+/// and cgroup v2 CPU quota (default fallback `1`).
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn resolve_worker_threads(configured: u32) -> usize {
+    if configured > 0 {
+        return configured as usize;
+    }
+    let avail = match thread::available_parallelism() {
+        Ok(nz) => nz.get(),
+        Err(_) => 1,
+    };
+    let cgroup_cap = match fs::read_to_string("/sys/fs/cgroup/cpu.max") {
+        Ok(text) => parse_cgroup_cpu_max(text.as_bytes()),
+        Err(_) => None,
+    };
+    match cgroup_cap {
+        Some(limit) if limit > 0 && limit < avail => limit,
+        _ => if avail == 0 { 1 } else { avail },
+    }
+}
+
+/// Starts all threads in the ratified order and blocks until `SIGINT`/`SIGTERM`.
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn run_server(
+    config: &Config,
+    pg: PgPool,
+    policies: Arc<PagePolicies>,
+    origin_guard: Arc<OriginGuard>,
+    rate_limiter: Arc<RateLimiter>,
+    webhooks: WebhookDispatcher,
+    cache: LinkCache,
+    clock: CoarseClock,
+) -> u8 {
+    // 1. MUST install Signals BEFORE spawning ANY thread so all child threads inherit blocked mask.
+    let Ok(signals) = Signals::new(&[Signal::Interrupt, Signal::Terminate]) else {
+        return 1;
+    };
+
+    // 2. Start 25 ms background monotonic clock ticker.
+    let Ok(ticker) = CoarseClockTicker::start(clock.clone(), DEFAULT_TICK_MS) else {
+        return 1;
+    };
+
+    // 3. Create shared shutdown eventfd2 (level-triggered EPOLLIN; workers delete it on wakeup).
+    let Ok(shutdown_fd) = sys::create_shutdown_eventfd() else {
+        ticker.stop();
+        return 1;
+    };
+
+    let worker_count = resolve_worker_threads(config.worker_threads as u32);
+    let mut done_channels: Vec<DbDoneChannel> = Vec::with_capacity(worker_count);
+    let mut wi = 0;
+    while wi < worker_count {
+        let Ok(evfd) = sys::create_shutdown_eventfd() else {
+            // Close previously allocated eventfds cleanly on startup error.
+            let mut k = 0;
+            while k < done_channels.len() {
+                unsafe { sys::close_fd(done_channels[k].evfd) };
+                k += 1;
+            }
+            unsafe { sys::close_fd(shutdown_fd) };
+            ticker.stop();
+            return 1;
+        };
+        done_channels.push(DbDoneChannel {
+            evfd,
+            queue: Arc::new(Mutex::new(Vec::new())),
+        });
+        wi += 1;
+    }
+
+    let cors_enabled = config.cors_origins.len() > 0;
+    let cors_allow_any = origin_guard.allow_any();
+
+    // 4. Start bounded DB / slow-path offload executor (`min(db_max_connections, 32)`).
+    let db_handle = DbExecutor::start(
+        config.db.max_connections,
+        pg.clone(),
+        cache.clone(),
+        clock.clone(),
+        policies.clone(),
+        done_channels.clone(),
+    );
+
+    let shared = WorkerShared {
+        bind_ip: config.bind_ip,
+        bind_port: config.server_port,
+        max_conns: config.max_conns_per_worker as usize,
+        quickack_enabled: false, // gated off by default pending A/B benchmark
+        log_debug: config.log_level_debug,
+        cors_enabled,
+        cors_allow_any,
+        shutdown_fd,
+        clock,
+        cache,
+        policies,
+        origin_guard,
+        rate_limiter,
+        webhooks: webhooks.clone(),
+        db_exec: db_handle.executor(),
+    };
+
+    // 5. Spawn `N` thread-per-core SO_REUSEPORT + epoll HTTP/1.1 workers.
+    let mut workers: Vec<JoinHandle<i32>> = Vec::with_capacity(worker_count);
+    let mut idx = 0;
+    while idx < worker_count && idx < done_channels.len() {
+        let w_shared = shared.clone();
+        let w_done = done_channels[idx].clone();
+        let wid = idx;
+        if let Ok(h) = thread::Builder::new().spawn(move || run_worker(wid, w_shared, w_done)) {
+            workers.push(h);
+        }
+        idx += 1;
+    }
+
+    if workers.len() == 0 {
+        sys::signal_shutdown_eventfd(shutdown_fd);
+        db_handle.stop_and_join();
+        ticker.stop();
+        let mut k = 0;
+        while k < done_channels.len() {
+            unsafe { sys::close_fd(done_channels[k].evfd) };
+            k += 1;
+        }
+        unsafe { sys::close_fd(shutdown_fd) };
+        return 1;
+    }
+
+    // 6. Block main thread waiting for SIGINT or SIGTERM.
+    let _ = signals.wait();
+
+    // 7. Broadcast shutdown, join all epoll workers, stop DB executor + clock ticker,
+    //    drain webhooks (<= 5s), and close PostgreSQL pool.
+    sys::signal_shutdown_eventfd(shutdown_fd);
+    while let Some(h) = workers.pop() {
+        let _ = h.join();
+    }
+    db_handle.stop_and_join();
+    ticker.stop();
+    webhooks.drain();
+    pg.shutdown();
+
+    let mut k = 0;
+    while k < done_channels.len() {
+        unsafe { sys::close_fd(done_channels[k].evfd) };
+        k += 1;
+    }
+    unsafe { sys::close_fd(shutdown_fd) };
+    0
+}

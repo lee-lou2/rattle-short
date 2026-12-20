@@ -1,0 +1,237 @@
+//! Compile-time embedded `views/` HTML assets, startup SHA-256 CSP policy builder,
+//! view-invariant auditor, and pre-baked HTTP/1.1 `GET /` wire response.
+//!
+//! Uses `pub static ... = include_str!("...")` inside `crates/views/src/` so Rattle emits
+//! a single `.rodata` copy and zero disk files are needed in `FROM scratch`.
+
+use codec::sha256::sha256_crlf_normalized_b64;
+
+/// Byte-for-byte copy of `url-shortener/views/index.html`, split into
+/// three proved-size chunks (`<= 10_000` bytes each for Rattle's `MAX_PROVED_ELEMENTS`).
+pub static INDEX_HTML_0: &str = include_str!("index_0.html");
+pub static INDEX_HTML_1: &str = include_str!("index_1.html");
+pub static INDEX_HTML_2: &str = include_str!("index_2.html");
+
+/// Reassembles the byte-identical `views/index.html` from its three static chunks.
+pub fn index_html() -> String {
+    let cap = INDEX_HTML_0
+        .len()
+        .saturating_add(INDEX_HTML_1.len())
+        .saturating_add(INDEX_HTML_2.len());
+    let mut out: Vec<u8> = Vec::with_capacity(cap);
+    out.extend_from_slice(INDEX_HTML_0.as_bytes());
+    out.extend_from_slice(INDEX_HTML_1.as_bytes());
+    out.extend_from_slice(INDEX_HTML_2.as_bytes());
+    match String::from_utf8(out) {
+        Ok(s) => s,
+        Err(_) => String::new(),
+    }
+}
+
+/// Byte-for-byte copy of `url-shortener/views/redirect.html`.
+pub static REDIRECT_HTML: &str = include_str!("redirect.html");
+
+/// Extracts the body of the LAST bare `<script>...</script>`, normalizes `\r\n` and `\r`
+/// to `\n` per HTML/CSP hashing rules, and computes Base64(SHA-256(script)) (44 bytes).
+pub fn extract_inline_script_hash(html: &str) -> Option<[u8; 44]> {
+    let (_, after_open) = html.rsplit_once("<script>")?;
+    let (script, _) = after_open.split_once("</script>")?;
+    Some(sha256_crlf_normalized_b64(script.as_bytes()))
+}
+
+fn count_occurrences(haystack: &[u8], needle: &[u8]) -> usize {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return 0;
+    }
+    let mut count = 0usize;
+    let mut i = 0usize;
+    let limit = haystack.len() - needle.len();
+    while i <= limit {
+        let sub = haystack.split_at(i).1.split_at(needle.len()).0;
+        if sub == needle {
+            count += 1;
+            i += needle.len();
+        } else {
+            i += 1;
+        }
+    }
+    count
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    count_occurrences(haystack, needle) > 0
+}
+
+fn has_inline_event_attr(html: &[u8]) -> bool {
+    // Reject whitespace followed by `on<alpha...>=` inside HTML tags (matches `AGENTS.md`).
+    let mut i = 0usize;
+    let mut in_tag = false;
+    while i + 3 < html.len() {
+        let b = html[i];
+        if b == b'<' {
+            in_tag = true;
+        } else if b == b'>' {
+            in_tag = false;
+        } else if in_tag
+            && (b == b' ' || b == b'\t' || b == b'\n' || b == b'\r')
+            && html[i + 1].eq_ignore_ascii_case(&b'o')
+            && html[i + 2].eq_ignore_ascii_case(&b'n')
+            && html[i + 3].is_ascii_alphabetic()
+        {
+            let mut j = i + 3;
+            while j < html.len() && html[j].is_ascii_alphabetic() {
+                j += 1;
+            }
+            if j < html.len() && html[j] == b'=' {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Verifies every `AGENTS.md` frontend CSP invariant:
+/// - exactly 1 bare `<script>`, 1 total `<script`, 1 `</script>`, 1 `<style>`
+/// - zero `{{` or `{%` template syntax inside `<script>...</script>`
+/// - zero inline `style="` or `on*=` attributes
+/// - zero external CDN references (`https://cdn.`, `fonts.googleapis.com`)
+pub fn check_view_invariants(html: &str) -> bool {
+    let bs = html.as_bytes();
+    if count_occurrences(bs, b"<script>") != 1
+        || count_occurrences(bs, b"<script") != 1
+        || count_occurrences(bs, b"</script>") != 1
+        || count_occurrences(bs, b"<style>") != 1
+    {
+        return false;
+    }
+    let Some((_, after_open)) = html.split_once("<script>") else {
+        return false;
+    };
+    let Some((script, _)) = after_open.split_once("</script>") else {
+        return false;
+    };
+    let sbs = script.as_bytes();
+    if contains_bytes(sbs, b"{{") || contains_bytes(sbs, b"{%") {
+        return false;
+    }
+    if contains_bytes(bs, b"style=\"") || contains_bytes(bs, b"onclick=") {
+        return false;
+    }
+    if has_inline_event_attr(bs) {
+        return false;
+    }
+    if contains_bytes(bs, b"https://cdn.") || contains_bytes(bs, b"fonts.googleapis.com") {
+        return false;
+    }
+    true
+}
+
+pub(crate) fn push_usize_decimal(out: &mut Vec<u8>, mut n: usize) {
+    let mut tmp = [0u8; 20];
+    let mut len = 0usize;
+    if n == 0 {
+        out.push(b'0');
+        return;
+    }
+    while n > 0 && len < 20 {
+        tmp[len] = b'0' + (n % 10) as u8;
+        n /= 10;
+        len += 1;
+    }
+    while len > 0 {
+        len -= 1;
+        out.push(tmp[len]);
+    }
+}
+
+fn build_csp(html: &str, directives: &[u8]) -> Option<Vec<u8>> {
+    let hash = extract_inline_script_hash(html)?;
+    let mut out: Vec<u8> = Vec::with_capacity(directives.len().saturating_add(108));
+    out.extend_from_slice(b"default-src 'none'; script-src 'sha256-");
+    out.extend_from_slice(&hash);
+    out.extend_from_slice(b"'; style-src 'unsafe-inline';");
+    out.extend_from_slice(directives);
+    Some(out)
+}
+
+/// Startup-computed CSP headers and pre-baked HTTP/1.1 `GET /` wire response pieces.
+#[derive(Clone, Debug, Drop)]
+pub struct PagePolicies {
+    pub index_csp: String,
+    pub redirect_csp: String,
+    pub index_wire_head_prefix: Vec<u8>,
+    pub index_wire_body: Vec<u8>,
+    pub index_wire: Vec<u8>,
+    pub index_head_len: usize,
+    ghost head_in_bounds: { index_head_len ≤ length index_wire },
+}
+
+impl PagePolicies {
+    /// Computes SHA-256 CSP headers for `index.html` and `redirect.html`, audits all view
+    /// invariants, and pre-bakes both the complete HTTP/1.1 `200 OK` response (single `sendto()`)
+    /// and `index_wire_head_prefix` (for splicing 1s-cached `Date:` header via `send_message`).
+    pub fn new() -> Option<PagePolicies> {
+        let index = index_html();
+        if !check_view_invariants(index.as_str()) || !check_view_invariants(REDIRECT_HTML) {
+            return None;
+        }
+        let index_csp_bytes = build_csp(
+            index.as_str(),
+            b" img-src https: http: data:; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+        )?;
+        let redirect_csp_bytes = build_csp(
+            REDIRECT_HTML,
+            b" base-uri 'none'; frame-ancestors 'none'",
+        )?;
+
+        let index_wire_body = index.into_bytes();
+        let body = index_wire_body.as_slice();
+        let mut index_wire_head_prefix: Vec<u8> =
+            Vec::with_capacity(index_csp_bytes.len().saturating_add(256));
+        index_wire_head_prefix.extend_from_slice(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Security-Policy: ",
+        );
+        index_wire_head_prefix.extend_from_slice(index_csp_bytes.as_slice());
+        index_wire_head_prefix.extend_from_slice(
+            b"\r\nCache-Control: no-cache\r\nX-Content-Type-Options: nosniff\r\nContent-Length: ",
+        );
+        push_usize_decimal(&mut index_wire_head_prefix, body.len());
+        index_wire_head_prefix.extend_from_slice(b"\r\n");
+
+        let mut index_wire: Vec<u8> = Vec::with_capacity(
+            index_wire_head_prefix
+                .len()
+                .saturating_add(2)
+                .saturating_add(body.len()),
+        );
+        index_wire.extend_from_slice(index_wire_head_prefix.as_slice());
+        index_wire.extend_from_slice(b"\r\n");
+        let index_head_len = index_wire.len();
+        index_wire.extend_from_slice(body);
+
+        let index_csp = String::from_utf8(index_csp_bytes).ok()?;
+        let redirect_csp = String::from_utf8(redirect_csp_bytes).ok()?;
+
+        Some(PagePolicies {
+            index_csp,
+            redirect_csp,
+            index_wire_head_prefix,
+            index_wire_body,
+            index_wire,
+            index_head_len,
+        })
+    }
+
+    /// Complete pre-baked HTTP/1.1 `200 OK` response for `GET /` (single `sendto()`).
+    #[inline]
+    pub fn index_wire_response(&self) -> &[u8] {
+        self.index_wire.as_slice()
+    }
+
+    /// Header-only slice for `HEAD /`.
+    #[inline]
+    pub fn index_head_response(&self) -> &[u8] {
+        self.index_wire.as_slice().split_at(self.index_head_len).0
+    }
+}

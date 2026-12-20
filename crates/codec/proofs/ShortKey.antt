@@ -1,0 +1,1922 @@
+-- Formal AnTT theorems for Base62 short-key codec (`crates/codec/src/short_key.rt`).
+-- Covers LUT/alphabet equivalence, CSPRNG zero-modulo-bias uniformity, `pack_u32` injectivity,
+-- Legacy `id <= 3843` bound, canonicality (no leading `'0'`), forward/reverse bijectivity,
+-- and all function/loop proof obligations.
+-- Zero holes, zero axioms, zero `proved = False`.
+
+from RattleGenerated.Prelude use ThisTarget
+mod ShortKey {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use bit_and, bit_or, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.codec.crate.contracts {𝓁} use
+    short_key-BASE62_ALPHABET-value, short_key-BASE62_LUT-value
+from Rattle.codec.crate.needs {𝓁} use
+    short_key-encode_short_key_into-copy_digits-init-goal,
+    short_key-encode_short_key_into-copy_digits-preserved-goal,
+    short_key-encode_short_key_into-div_digits-init-goal,
+    short_key-encode_short_key_into-div_digits-preserved-goal,
+    short_key-encode_short_key_into-returns-goal,
+    short_key-encode_short_key_into-returns-then-not-ok-2-goal,
+    short_key-encode_short_key_into-returns-then-not-ok-goal,
+    short_key-impl-RandomKey-from_stored-returns-goal,
+    short_key-parse_short_key-returns-goal,
+    short_key-parse_short_key-returns-then-d-ge62-2-goal,
+    short_key-parse_short_key-returns-then-d-ge62-goal,
+    short_key-parse_short_key-returns-then-first-ge62-goal,
+    short_key-parse_short_key-returns-then-last-ge62-goal,
+    short_key-parse_short_key-returns-then-last-gt7-goal,
+    short_key-parse_short_key-returns-then-not-ok-2-goal,
+    short_key-parse_short_key-returns-then-not-ok-goal,
+    short_key-parse_short_key-scan_long-preserved-goal,
+    short_key-parse_short_key-scan_short-preserved-goal
+from Rattle.codec.specs.ShortKey use
+    BASE62_ACCEPT_LIMIT, I64_MAX, LEGACY_ID_MAX, ValidRandomKey, all_base62,
+    base62_digit_char, base62_digit_value, base62_lut_val, base62_preimage_count,
+    decode_base62_acc, decode_base62_digits, encode_base62_digits, encode_base62_fuel,
+    encode_short_key_spec, is_base62_byte, is_valid_rk_bytes, parse_short_key_spec,
+    rk_pack_u32, select_base62_byte_spec
+from Rattle.codec.types use Legacy, V1
+from Rattle.core.contracts use option-Option-make-None, option-Option-make-Some
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next, take_next, written_next
+from RattleGenerated.Prelude use pos
+from RattleIntegers.Integer use ltb_ℤ, magnitude, negsuc, positive_part, ℤ, ◌<ℤ◌
+from native.Bits use bit_and-bit_or_distrib_right, bit_or-eq-zero_iff
+from native.Bool use eq_of_all_below, eqb, leb, ltb, ltb-eq-false_iff, ltb-eq-true_iff, of_all_below
+from native.Decide use dec_lt
+from native.List use
+    drop, drop-set-add, drop_of_length-le, get_elem?, get_elem?-eq-get_or, get_or, get_or-drop,
+    get_or-replicate, get_or-set-ne, length, lengths, replicate, set, take, take-append-drop,
+    take-length, take-set_of_le
+from native.Nat use pow-succ'
+from std.Bool use Bool, beq, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌↔◌, ◌≢◌, ◌⊎◌
+from std.Option use Option, none as None, some as Some
+from std.Path use Path, ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- 1. `.rodata` LUT & Alphabet equivalence (exhaustive checked computation)
+
+pub base62_lut_eq_spec : (b : ℕ) → b < 256 → get_or short_key-BASE62_LUT-value b 0x80 ≡ base62_lut_val b
+unfolding base62_lut_val base62_digit_value
+base62_lut_eq_spec = eq_of_all_below 256 _ base62_lut_val refl
+
+pub base62_alphabet_eq_spec : (d : ℕ) → d < 62 → get_or short_key-BASE62_ALPHABET-value d 0 ≡ base62_digit_char d
+unfolding base62_digit_char
+base62_alphabet_eq_spec = eq_of_all_below 62 _ base62_digit_char refl
+
+base62_lut_flag_eq : (b : ℕ) → b < 256 → beq (ltb (base62_lut_val b) 62) (is_base62_byte b) ≡ true
+unfolding base62_lut_val base62_digit_value is_base62_byte
+base62_lut_flag_eq =
+    of_all_below 256 (λ b. beq (ltb (base62_lut_val b) 62) (is_base62_byte b)) refl
+
+pub base62_lut_valid_iff_alnum : (b : ℕ) → b < 256 → ltb (base62_lut_val b) 62 ≡ is_base62_byte b
+base62_lut_valid_iff_alnum b lt = grind_qf (base62_lut_flag_eq b lt)
+
+base62_lut_bit7_flag : (b : ℕ) → b < 256 → beq (eqb (bit_and (base62_lut_val b) 128) 0) (is_base62_byte b) ≡ true
+unfolding base62_lut_val base62_digit_value is_base62_byte
+base62_lut_bit7_flag =
+    of_all_below 256 (λ b. beq (eqb (bit_and (base62_lut_val b) 128) 0) (is_base62_byte b)) refl
+
+pub lut_bit7_zero_iff :
+    (b : ℕ) → b < 256 → (bit_and (base62_lut_val b) 128 ≡ 0) ↔ (is_base62_byte b ≡ true)
+lut_bit7_zero_iff b lt = grind_qf (base62_lut_bit7_flag b lt)
+
+pub bit7_or2_zero_iff :
+    (a b : ℕ) → (bit_and (bit_or a b) 128 ≡ 0) ↔ ((bit_and a 128 ≡ 0) × (bit_and b 128 ≡ 0))
+bit7_or2_zero_iff a b =
+    (λ h. (bit_or-eq-zero_iff (bit_and a 128) (bit_and b 128)).0
+            (sym (bit_and-bit_or_distrib_right a b 128) ∙ h),
+     λ p. bit_and-bit_or_distrib_right a b 128
+          ∙ (bit_or-eq-zero_iff (bit_and a 128) (bit_and b 128)).1 p)
+
+pub bit7_or4_zero_iff :
+    (a b c d : ℕ)
+    → (bit_and (bit_or (bit_or (bit_or a b) c) d) 128 ≡ 0)
+      ↔ ((bit_and a 128 ≡ 0) × (bit_and b 128 ≡ 0) × (bit_and c 128 ≡ 0) × (bit_and d 128 ≡ 0))
+bit7_or4_zero_iff a b c d =
+    let o1 = bit7_or2_zero_iff (bit_or (bit_or a b) c) d in
+    let o2 = bit7_or2_zero_iff (bit_or a b) c in
+    let o3 = bit7_or2_zero_iff a b in
+    (λ h.
+        let p1 = o1.0 h in
+        let p2 = o2.0 p1.0 in
+        let p3 = o3.0 p2.0 in
+        (p3.0, p3.1, p2.1, p1.1),
+     λ p. o1.1 (o2.1 (o3.1 (p.0, p.1), p.2), p.3))
+
+pub base62_digit_char_is_alnum : (d : ℕ) → d < 62 → is_base62_byte (base62_digit_char d) ≡ true
+unfolding base62_digit_char is_base62_byte
+base62_digit_char_is_alnum = of_all_below 62 (λ d. is_base62_byte (base62_digit_char d)) refl
+
+pub base62_decode_encode_digit : (d : ℕ) → d < 62 → base62_digit_value (base62_digit_char d) ≡ d
+unfolding base62_digit_value base62_digit_char
+base62_decode_encode_digit = eq_of_all_below 62 _ (λ d. d) refl
+
+pub base62_encode_decode_digit :
+    (b : ℕ) → b < 256 → is_base62_byte b ≡ true → base62_digit_char (base62_digit_value b) ≡ b
+unfolding base62_digit_value base62_digit_char is_base62_byte
+base62_encode_decode_digit b lt ok =
+    let step : cond (is_base62_byte b) (eqb (base62_digit_char (base62_digit_value b)) b) true ≡ true =
+      of_all_below 256 (λ x. cond (is_base62_byte x) (eqb (base62_digit_char (base62_digit_value x)) x) true) refl b lt in
+    grind_qf (step, ok)
+
+-- ---- 2. CSPRNG zero-modulo-bias uniformity proof (exact preimage count == 4 for every d < 62)
+
+pub base62_zero_modulo_bias : (d : ℕ) → d < 62 → base62_preimage_count d ≡ 4
+unfolding base62_preimage_count
+base62_zero_modulo_bias = eq_of_all_below 62 base62_preimage_count (λ _. 4) refl
+
+pub select_base62_rejects_above : (b : ℕ) → BASE62_ACCEPT_LIMIT ≤ b → select_base62_byte_spec b ≡ None
+unfolding select_base62_byte_spec BASE62_ACCEPT_LIMIT
+select_base62_rejects_above b h = grind_qf
+
+-- ---- 3. `RandomKey::pack_u32` injectivity (for `crates/cache` single-register `cmp`)
+
+base62_byte_nonzero : (b : ℕ) → is_base62_byte b ≡ true → 0x30 ≤ b
+unfolding is_base62_byte
+base62_byte_nonzero b h = grind_qf
+
+base62_byte_lt_256 : (b : ℕ) → is_base62_byte b ≡ true → b < 256
+unfolding is_base62_byte
+base62_byte_lt_256 b h = grind_qf
+
+pub rk_pack_u32_injective :
+    (r1 r2 : List ℕ)
+    → ValidRandomKey r1
+    → ValidRandomKey r2
+    → rk_pack_u32 r1 ≡ rk_pack_u32 r2
+    → r1 ≡ r2
+unfolding ValidRandomKey is_valid_rk_bytes all_base62 rk_pack_u32
+rk_pack_u32_injective (a1 ∷ b1 ∷ []) (a2 ∷ b2 ∷ []) h1 h2 eq =
+    let ha1 = base62_byte_lt_256 a1 (grind_qf h1) in
+    let hb1 = base62_byte_lt_256 b1 (grind_qf h1) in
+    let ha2 = base62_byte_lt_256 a2 (grind_qf h2) in
+    let hb2 = base62_byte_lt_256 b2 (grind_qf h2) in
+    let ea : a1 ≡ a2 = omega (eq, ha1, hb1, ha2, hb2) in
+    let eb : b1 ≡ b2 = omega (eq, ha1, hb1, ha2, hb2) in
+    grind_qf (ea, eb)
+rk_pack_u32_injective (a1 ∷ b1 ∷ c1 ∷ d1 ∷ []) (a2 ∷ b2 ∷ c2 ∷ d2 ∷ []) h1 h2 eq =
+    let ha1 = base62_byte_lt_256 a1 (grind_qf h1) in
+    let hb1 = base62_byte_lt_256 b1 (grind_qf h1) in
+    let hc1 = base62_byte_lt_256 c1 (grind_qf h1) in
+    let hd1 = base62_byte_lt_256 d1 (grind_qf h1) in
+    let ha2 = base62_byte_lt_256 a2 (grind_qf h2) in
+    let hb2 = base62_byte_lt_256 b2 (grind_qf h2) in
+    let hc2 = base62_byte_lt_256 c2 (grind_qf h2) in
+    let hd2 = base62_byte_lt_256 d2 (grind_qf h2) in
+    let ea : a1 ≡ a2 = omega (eq, ha1, hb1, hc1, hd1, ha2, hb2, hc2, hd2) in
+    let eb : b1 ≡ b2 = omega (eq, ha1, hb1, hc1, hd1, ha2, hb2, hc2, hd2) in
+    let ec : c1 ≡ c2 = omega (eq, ha1, hb1, hc1, hd1, ha2, hb2, hc2, hd2) in
+    let ed : d1 ≡ d2 = omega (eq, ha1, hb1, hc1, hd1, ha2, hb2, hc2, hd2) in
+    grind_qf (ea, eb, ec, ed)
+rk_pack_u32_injective (a1 ∷ b1 ∷ c1 ∷ d1 ∷ []) (a2 ∷ b2 ∷ []) h1 h2 eq =
+    let hc1 = base62_byte_nonzero c1 (grind_qf h1) in
+    let ha2 = base62_byte_lt_256 a2 (grind_qf h2) in
+    let hb2 = base62_byte_lt_256 b2 (grind_qf h2) in
+    absurd (omega (eq, hc1, ha2, hb2))
+rk_pack_u32_injective (a1 ∷ b1 ∷ []) (a2 ∷ b2 ∷ c2 ∷ d2 ∷ []) h1 h2 eq =
+    let hc2 = base62_byte_nonzero c2 (grind_qf h2) in
+    let ha1 = base62_byte_lt_256 a1 (grind_qf h1) in
+    let hb1 = base62_byte_lt_256 b1 (grind_qf h1) in
+    absurd (omega (eq, hc2, ha1, hb1))
+rk_pack_u32_injective [] _ h1 _ _ = absurd (grind_qf h1)
+rk_pack_u32_injective (_ ∷ []) _ h1 _ _ = absurd (grind_qf h1)
+rk_pack_u32_injective (_ ∷ _ ∷ _ ∷ []) _ h1 _ _ = absurd (grind_qf h1)
+rk_pack_u32_injective (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _) _ h1 _ _ = absurd (grind_qf h1)
+rk_pack_u32_injective _ [] _ h2 _ = absurd (grind_qf h2)
+rk_pack_u32_injective _ (_ ∷ []) _ h2 _ = absurd (grind_qf h2)
+rk_pack_u32_injective _ (_ ∷ _ ∷ _ ∷ []) _ h2 _ = absurd (grind_qf h2)
+rk_pack_u32_injective _ (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _) _ h2 _ = absurd (grind_qf h2)
+
+-- ---- 4. Legacy boundary theorem
+
+pub legacy_above_3843_rejected :
+    (id : ℕ) (rk : List ℕ) → length rk ≡ 2 → LEGACY_ID_MAX < id → encode_short_key_spec id rk ≡ None
+unfolding encode_short_key_spec LEGACY_ID_MAX
+legacy_above_3843_rejected id rk len gt = grind_qf (len, gt)
+
+-- ---- 5. Canonicality, no leading `'0'`, and Base62 digit bijection
+
+encode_fuel_acc_split :
+    (fuel n : ℕ) (acc : List ℕ)
+    → encode_base62_fuel fuel n acc ≡ encode_base62_fuel fuel n [] ++ acc
+encode_fuel_acc_split zero _ acc = refl
+encode_fuel_acc_split (suc fuel) zero acc = refl
+encode_fuel_acc_split (suc fuel) (suc n) acc =
+    encode_fuel_acc_split fuel (suc n / 62) (base62_digit_char (suc n % 62) ∷ acc)
+    ∙ sym (append_assoc (encode_base62_fuel fuel (suc n / 62) []) [ base62_digit_char (suc n % 62) ] acc)
+    ∙ ap (λ xs. xs ++ acc) (sym (encode_fuel_acc_split fuel (suc n / 62) [ base62_digit_char (suc n % 62) ]))
+
+encode_fuel_more :
+    (fuel n : ℕ) (acc : List ℕ) → n < 62 ^ fuel → encode_base62_fuel (suc fuel) n acc ≡ encode_base62_fuel fuel n acc
+encode_fuel_more zero zero acc _ = refl
+encode_fuel_more zero (suc m) _ lt = absurd (omega lt)
+encode_fuel_more (suc f) zero acc _ = refl
+encode_fuel_more (suc f) (suc m) acc lt =
+    encode_fuel_more f (suc m / 62) (base62_digit_char (suc m % 62) ∷ acc) (omega lt)
+
+encode_fuel_zero : (fuel : ℕ) (acc : List ℕ) → encode_base62_fuel fuel 0 acc ≡ acc
+encode_fuel_zero zero _ = refl
+encode_fuel_zero (suc _) _ = refl
+
+take_nil : (n : ℕ) → Path (List ℕ) (take n []) []
+take_nil zero = refl
+take_nil (suc _) = refl
+
+encode_fuel_len_bound :
+    (fuel n : ℕ) → 0 < n → n < 62 ^ fuel → (1 ≤ length (encode_base62_fuel fuel n [])) × (length (encode_base62_fuel fuel n []) ≤ fuel)
+encode_fuel_len_bound zero n p lt = absurd (omega (p, lt))
+encode_fuel_len_bound (suc f) zero p _ = absurd (omega p)
+encode_fuel_len_bound (suc f) (suc m) _ lt =
+    let v = suc m in
+    let ch = base62_digit_char (v % 62) in
+    let split = encode_fuel_acc_split f (v / 62) [ ch ] in
+    let cases : (v / 62 ≡ 0) ⊎ (0 < v / 62) = omega in
+    elim cases [
+      | inl q0 ↦
+          let s0 : encode_base62_fuel (suc f) (suc m) [] ≡ [ ch ] =
+            split ∙ ap (λ q. encode_base62_fuel f q [] ++ [ ch ]) q0 ∙ ap (λ xs. xs ++ [ ch ]) (encode_fuel_zero f []) in
+          grind only (s0, lengths)
+      | inr qpos ↦
+          let ih = encode_fuel_len_bound f (v / 62) qpos omega in
+          grind only (split, ih, lengths)
+    ]
+
+all_base62_snoc :
+    (xs : List ℕ) (c : ℕ) → all_base62 xs ≡ true → is_base62_byte c ≡ true → all_base62 (xs ++ [ c ]) ≡ true
+unfolding all_base62
+all_base62_snoc [] c _ hc = grind only hc
+all_base62_snoc (x ∷ xs) c hx hc =
+    elim (is_base62_byte x) as (λ b. (b && all_base62 xs) ≡ true → (b && all_base62 (xs ++ [ c ])) ≡ true) [
+      | true ↦ λ hxs. all_base62_snoc xs c hxs hc
+      | false ↦ λ h. absurd (grind_qf h)
+    ] hx
+
+pub encode_base62_no_leading_zero :
+    (fuel n : ℕ)
+    → 0 < n
+    → n < 62 ^ fuel
+    → (head : ℕ) × (tail : List ℕ)
+      × (encode_base62_fuel fuel n [] ≡ head ∷ tail)
+      × (head ≢ 0x30)
+      × (all_base62 (head ∷ tail) ≡ true)
+encode_base62_no_leading_zero zero n p lt = absurd (omega (p, lt))
+encode_base62_no_leading_zero (suc f) zero p _ = absurd (omega p)
+encode_base62_no_leading_zero (suc f) (suc m) _ lt =
+    let v = suc m in
+    let rem_lt : v % 62 < 62 = omega in
+    let ch = base62_digit_char (v % 62) in
+    let ch_ok : is_base62_byte ch ≡ true = base62_digit_char_is_alnum (v % 62) rem_lt in
+    let cases : (v / 62 ≡ 0) ⊎ (0 < v / 62) = omega in
+    elim cases [
+      | inl q0 ↦
+          let s0 : encode_base62_fuel (suc f) (suc m) [] ≡ [ ch ] =
+            encode_fuel_acc_split f (v / 62) [ ch ]
+            ∙ ap (λ q. encode_base62_fuel f q [] ++ [ ch ]) q0
+            ∙ ap (λ xs. xs ++ [ ch ]) (encode_fuel_zero f []) in
+          (ch, [],
+           s0,
+           grind_qf (q0, base62_decode_encode_digit (v % 62) rem_lt),
+           grind_qf ch_ok)
+      | inr qpos ↦
+          let ih = encode_base62_no_leading_zero f (v / 62) qpos omega in
+          (ih.0, ih.1 ++ [ ch ],
+           grind_qf (encode_fuel_acc_split f (v / 62) [ ch ], ih.2),
+           ih.3,
+           all_base62_snoc (ih.0 ∷ ih.1) ch ih.4 ch_ok)
+    ]
+
+decode_acc_none_append :
+    (acc : ℕ) (xs ys : List ℕ) → decode_base62_acc acc xs ≡ None → decode_base62_acc acc (xs ++ ys) ≡ None
+unfolding decode_base62_acc
+decode_acc_none_append acc [] ys eq = absurd (grind_qf eq)
+decode_acc_none_append acc (b ∷ xs) ys eq =
+    grind (eq, decode_acc_none_append (acc * 62 + base62_digit_value b) xs ys)
+
+decode_acc_snoc :
+    (acc : ℕ) (ds : List ℕ) (b : ℕ) (mid : ℕ)
+    → decode_base62_acc acc ds ≡ Some mid
+    → ltb (base62_digit_value b) 62 ≡ true
+    → mid * 62 + base62_digit_value b ≤ I64_MAX
+    → decode_base62_acc acc (ds ++ [ b ]) ≡ Some (mid * 62 + base62_digit_value b)
+unfolding decode_base62_acc
+decode_acc_snoc acc [] b mid eq ok fits =
+    let hm : acc ≡ mid = grind_qf eq in
+    grind_qf (hm, ok, fits)
+decode_acc_snoc acc (x ∷ xs) b mid eq ok fits =
+    let dx = base62_digit_value x in
+    let step : ltb dx 62 ≡ true = grind_qf eq in
+    let next_le : acc * 62 + dx ≤ I64_MAX = grind_qf eq in
+    let rest_eq : decode_base62_acc (acc * 62 + dx) xs ≡ Some mid = grind_qf eq in
+    grind_qf (step, next_le, decode_acc_snoc (acc * 62 + dx) xs b mid rest_eq ok fits)
+
+decode_digits_snoc :
+    (ds : List ℕ) (b mid : ℕ)
+    → decode_base62_digits ds ≡ Some mid
+    → ltb (base62_digit_value b) 62 ≡ true
+    → mid * 62 + base62_digit_value b ≤ I64_MAX
+    → decode_base62_digits (ds ++ [ b ]) ≡ Some (mid * 62 + base62_digit_value b)
+unfolding decode_base62_digits
+decode_digits_snoc [] _ _ eq _ _ = absurd (grind_qf eq)
+decode_digits_snoc (x ∷ xs) b mid eq ok fits =
+    let hd_ok : (ltb 0 (base62_digit_value x) && ltb (base62_digit_value x) 62) ≡ true = grind_qf eq in
+    let rest_eq : decode_base62_acc (base62_digit_value x) xs ≡ Some mid = grind_qf eq in
+    grind_qf (hd_ok, decode_acc_snoc (base62_digit_value x) xs b mid rest_eq ok fits)
+
+decode_encode_fuel :
+    (fuel n : ℕ) → 0 < n → n < 62 ^ fuel → n ≤ I64_MAX → decode_base62_digits (encode_base62_fuel fuel n []) ≡ Some n
+decode_encode_fuel zero n p lt _ = absurd (omega (p, lt))
+decode_encode_fuel (suc f) zero p _ _ = absurd (omega p)
+decode_encode_fuel (suc f) (suc m) _ lt le_max =
+    let v = suc m in
+    let rem_lt : v % 62 < 62 = omega in
+    let ch = base62_digit_char (v % 62) in
+    let dec_ch : base62_digit_value ch ≡ v % 62 = base62_decode_encode_digit (v % 62) rem_lt in
+    let split = encode_fuel_acc_split f (v / 62) [ ch ] in
+    let cases : (v / 62 ≡ 0) ⊎ (0 < v / 62) = omega in
+    elim cases [
+      | inl q0 ↦
+          let s0 : encode_base62_fuel (suc f) (suc m) [] ≡ [ ch ] =
+            split ∙ ap (λ q. encode_base62_fuel f q [] ++ [ ch ]) q0 ∙ ap (λ xs. xs ++ [ ch ]) (encode_fuel_zero f []) in
+          let v_eq : v % 62 ≡ v = omega q0 in
+          ap decode_base62_digits s0 ∙ grind only (dec_ch, v_eq, rem_lt)
+      | inr qpos ↦
+          let ih = decode_encode_fuel f (v / 62) qpos omega omega in
+          let app = decode_digits_snoc (encode_base62_fuel f (v / 62) []) ch (v / 62) ih
+                      (grind_qf (dec_ch, rem_lt)) (omega dec_ch) in
+          grind_qf (split, app, dec_ch)
+    ]
+
+pub decode_encode_base62_digits :
+    (id : ℕ) → 0 < id → id ≤ I64_MAX → decode_base62_digits (encode_base62_digits id) ≡ Some id
+unfolding encode_base62_digits I64_MAX
+decode_encode_base62_digits id p le = decode_encode_fuel 11 id p omega le
+
+-- ---- 6. Short-key forward round-trip theorem (unconditional: Legacy > 3843 returns None!)
+
+pub short_key_roundtrip_forward :
+    (id : ℕ) (rk key : List ℕ)
+    → encode_short_key_spec id rk ≡ Some key
+    → parse_short_key_spec key ≡ Some (id, rk)
+unfolding encode_short_key_spec parse_short_key_spec
+short_key_roundtrip_forward id rk key eq =
+    let id_pos : 0 < id = grind_qf eq in
+    let id_le : id ≤ I64_MAX = grind_qf eq in
+    let rk_ok : is_valid_rk_bytes rk ≡ true = grind_qf eq in
+    let dlen = encode_fuel_len_bound 11 id id_pos (omega id_le) in
+    let dec = decode_encode_base62_digits id id_pos id_le in
+    grind (eq, id_pos, id_le, rk_ok, dlen, dec, lengths, append_assoc,
+           encode_fuel_len_bound, encode_fuel_more)
+
+encode_fuel_of_decode_acc :
+    (acc : ℕ) (ds : List ℕ) (id : ℕ)
+    → 0 < acc
+    → decode_base62_acc acc ds ≡ Some id
+    → encode_base62_digits id ≡ encode_base62_digits acc ++ ds
+unfolding decode_base62_acc encode_base62_digits
+encode_fuel_of_decode_acc acc [] id _ eq =
+    let hm : acc ≡ id = grind_qf eq in
+    sym (ap (λ x. encode_base62_fuel 11 x []) hm) ∙ sym (append-nil (encode_base62_fuel 11 acc []))
+encode_fuel_of_decode_acc acc (b ∷ rest) id acc_pos eq =
+    let d = base62_digit_value b in
+    let d_lt : d < 62 = grind_qf eq in
+    let b_ok : is_base62_byte b ≡ true = grind_qf d_lt in
+    let b_lt : b < 256 = base62_byte_lt_256 b b_ok in
+    let ch_eq : base62_digit_char d ≡ b = base62_encode_decode_digit b b_lt b_ok in
+    let next = acc * 62 + d in
+    let next_le : next ≤ I64_MAX = grind_qf eq in
+    let acc_lt : acc < 62 ^ 10 = omega (next_le, d_lt) in
+    let ih = encode_fuel_of_decode_acc next rest id omega (grind_qf eq) in
+    let more : encode_base62_fuel 11 acc [] ≡ encode_base62_fuel 10 acc [] =
+      encode_fuel_more 10 acc [] acc_lt in
+    let step : encode_base62_fuel 11 next [] ≡ encode_base62_fuel 11 acc [] ++ [ b ] =
+      grind (encode_fuel_acc_split 10 acc [ b ], more, ch_eq, next_le, acc_pos, d_lt) in
+    ih ∙ ap (λ xs. xs ++ rest) step ∙ append_assoc (encode_base62_fuel 11 acc []) [ b ] rest
+
+encode_decode_base62_digits :
+    (ds : List ℕ) (id : ℕ) → decode_base62_digits ds ≡ Some id → encode_base62_digits id ≡ ds
+unfolding decode_base62_digits
+encode_decode_base62_digits [] _ eq = absurd (grind_qf eq)
+encode_decode_base62_digits (first ∷ rest) id eq =
+    let d = base62_digit_value first in
+    let d_pos : 0 < d = grind_qf eq in
+    let d_lt : d < 62 = grind_qf eq in
+    let f_ok : is_base62_byte first ≡ true = grind_qf d_lt in
+    let f_lt : first < 256 = base62_byte_lt_256 first f_ok in
+    let ch_eq : base62_digit_char d ≡ first = base62_encode_decode_digit first f_lt f_ok in
+    let step = encode_fuel_of_decode_acc d rest id d_pos (grind_qf eq) in
+    grind (step, ch_eq, d_pos, d_lt)
+
+cond_true : {P Q : Type 0} {b : Bool} → b ≡ true → cond b P Q → P
+cond_true {P} {Q} p h = subst (λ x. cond x P Q) p h
+
+cond_false : {P Q : Type 0} {b : Bool} → b ≡ false → cond b P Q → Q
+cond_false {P} {Q} p h = subst (λ x. cond x P Q) p h
+
+to_cond_true : {P Q : Type 0} {b : Bool} → b ≡ true → P → cond b P Q
+to_cond_true {P} {Q} p h = subst (λ x. cond x P Q) (sym p) h
+
+to_cond_false : {P Q : Type 0} {b : Bool} → b ≡ false → Q → cond b P Q
+to_cond_false {P} {Q} p h = subst (λ x. cond x P Q) (sym p) h
+
+decode_acc_bounds :
+    (acc : ℕ) (xs : List ℕ) (id : ℕ)
+    → 0 < acc → acc ≤ I64_MAX → decode_base62_acc acc xs ≡ Some id → (0 < id) × (id ≤ I64_MAX)
+unfolding decode_base62_acc
+decode_acc_bounds acc [] id ap_ al_ e =
+    let hm : acc ≡ id = grind_qf e in (omega (ap_, hm), omega (al_, hm))
+decode_acc_bounds acc (b ∷ rs) id ap_ al_ e =
+    let d = base62_digit_value b in
+    let dl : d < 62 = grind_qf e in
+    let nl : acc * 62 + d ≤ I64_MAX = grind_qf e in
+    decode_acc_bounds (acc * 62 + d) rs id (omega ap_) nl (grind_qf e)
+
+decode_digits_bounds :
+    (ds : List ℕ) (id : ℕ) → decode_base62_digits ds ≡ Some id → (0 < id) × (id ≤ I64_MAX)
+unfolding decode_base62_digits
+decode_digits_bounds [] _ eq = absurd (grind_qf eq)
+decode_digits_bounds (first ∷ rest) id eq =
+    let d0 = base62_digit_value first in
+    let p0 : 0 < d0 = grind_qf eq in
+    let l0 : d0 < 62 = grind_qf eq in
+    decode_acc_bounds d0 rest id p0 (omega l0) (grind_qf eq)
+
+decode_digits_len2_le_legacy :
+    (ds : List ℕ) (id : ℕ) → length ds ≤ 2 → decode_base62_digits ds ≡ Some id → id ≤ LEGACY_ID_MAX
+unfolding decode_base62_digits decode_base62_acc
+decode_digits_len2_le_legacy [] _ _ eq = absurd (grind_qf eq)
+decode_digits_len2_le_legacy (b0 ∷ []) id _ eq =
+    let d0 = base62_digit_value b0 in
+    let l0 : d0 < 62 = grind_qf eq in
+    let h_id : d0 ≡ id = grind_qf eq in
+    omega (l0, h_id)
+decode_digits_len2_le_legacy (b0 ∷ b1 ∷ []) id _ eq =
+    let d0 = base62_digit_value b0 in
+    let d1 = base62_digit_value b1 in
+    let l0 : d0 < 62 = grind_qf eq in
+    let acc1 : decode_base62_acc d0 [ b1 ] ≡ Some id = grind_qf eq in
+    let l1 : d1 < 62 = grind_qf acc1 in
+    let h_id : d0 * 62 + d1 ≡ id = grind_qf acc1 in
+    omega (l0, l1, h_id)
+decode_digits_len2_le_legacy (_ ∷ _ ∷ _ ∷ _) _ hlen _ = absurd (omega hlen)
+
+-- ---- 7. Short-key reverse round-trip theorem (canonicality / injectivity)
+
+pub short_key_roundtrip_reverse :
+    (key : List ℕ) (id : ℕ) (rk : List ℕ)
+    → parse_short_key_spec key ≡ Some (id, rk)
+    → encode_short_key_spec id rk ≡ Some key
+unfolding parse_short_key_spec encode_short_key_spec
+short_key_roundtrip_reverse key id rk eq =
+    let c5 : (leb 5 (length key) && leb (length key) 15) ≡ true ⊎ (leb 5 (length key) && leb (length key) 15) ≡ false =
+      elim (leb 5 (length key) && leb (length key) 15) as (λ b. (b ≡ true) ⊎ (b ≡ false)) [ | true ↦ inl refl | false ↦ inr refl ] in
+    elim c5 [
+      | inl t5 ↦
+          let len_b : (5 ≤ length key) × (length key ≤ 15) = grind only t5 in
+          let mid = take (length key - 4) (drop 2 key) in
+          let rk_k = take 2 key ++ drop (length key - 2) key in
+          let rk_len : length rk_k ≡ 4 = omega (len_b, lengths) in
+          let dec_arm : Option (ℕ × List ℕ) = elim (decode_base62_digits mid) [ | Some i ↦ Some (i, rk_k) | None ↦ None ] in
+          let e1 : cond {A = Option (ℕ × List ℕ)} (all_base62 rk_k) dec_arm None ≡ Some (id, rk) =
+            subst (λ b. cond b (cond {A = Option (ℕ × List ℕ)} (all_base62 rk_k) dec_arm None)
+                          (cond (leb 3 (length key) && leb (length key) 4)
+                            (cond (all_base62 (take 1 key ++ drop (length key - 1) key))
+                              (elim (decode_base62_digits (take (length key - 2) (drop 1 key))) [ | Some i ↦ Some (i, take 1 key ++ drop (length key - 1) key) | None ↦ None ])
+                              None)
+                            None) ≡ Some (id, rk)) t5 eq in
+          let ab_t : all_base62 rk_k ≡ true = grind only e1 in
+          let e2 : dec_arm ≡ Some (id, rk) =
+            subst (λ b. cond {A = Option (ℕ × List ℕ)} b dec_arm None ≡ Some (id, rk)) ab_t e1 in
+          let dm : (decode_base62_digits mid ≡ Some id) × (rk_k ≡ rk) = grind only e2 in
+          let bnd = decode_digits_bounds mid id dm.0 in
+          let enc = encode_decode_base62_digits mid id dm.0 in
+          let k_eq : take 2 rk ++ mid ++ drop 2 rk ≡ key =
+            grind only (dm.1, len_b, lengths, take-append-drop, append_assoc) in
+          grind only (bnd.0, bnd.1, ab_t, rk_len, dm.1, enc, k_eq)
+      | inr f5 ↦
+          let dec1 : Option (ℕ × List ℕ) =
+            elim (decode_base62_digits (take (length key - 2) (drop 1 key))) [ | Some i ↦ Some (i, take 1 key ++ drop (length key - 1) key) | None ↦ None ] in
+          let dec2 : Option (ℕ × List ℕ) =
+            elim (decode_base62_digits (take (length key - 4) (drop 2 key))) [ | Some i ↦ Some (i, take 2 key ++ drop (length key - 2) key) | None ↦ None ] in
+          let e0 : cond {A = Option (ℕ × List ℕ)} (leb 3 (length key) && leb (length key) 4)
+                     (cond {A = Option (ℕ × List ℕ)} (all_base62 (take 1 key ++ drop (length key - 1) key)) dec1 None)
+                     None ≡ Some (id, rk) =
+            subst (λ b. cond b (cond {A = Option (ℕ × List ℕ)} (all_base62 (take 2 key ++ drop (length key - 2) key)) dec2 None)
+                          (cond {A = Option (ℕ × List ℕ)} (leb 3 (length key) && leb (length key) 4)
+                            (cond {A = Option (ℕ × List ℕ)} (all_base62 (take 1 key ++ drop (length key - 1) key)) dec1 None)
+                            None) ≡ Some (id, rk)) f5 eq in
+          let c3 : (leb 3 (length key) && leb (length key) 4) ≡ true = grind only e0 in
+          let len_b : (3 ≤ length key) × (length key ≤ 4) = grind only c3 in
+          let mid = take (length key - 2) (drop 1 key) in
+          let rk_k = take 1 key ++ drop (length key - 1) key in
+          let rk_len : length rk_k ≡ 2 = omega (len_b, lengths) in
+          let dec_arm : Option (ℕ × List ℕ) = elim (decode_base62_digits mid) [ | Some i ↦ Some (i, rk_k) | None ↦ None ] in
+          let e1 : cond {A = Option (ℕ × List ℕ)} (all_base62 rk_k) dec_arm None ≡ Some (id, rk) =
+            subst (λ b. cond b (cond {A = Option (ℕ × List ℕ)} (all_base62 rk_k) dec_arm None) None ≡ Some (id, rk)) c3 e0 in
+          let ab_t : all_base62 rk_k ≡ true = grind only e1 in
+          let e2 : dec_arm ≡ Some (id, rk) =
+            subst (λ b. cond {A = Option (ℕ × List ℕ)} b dec_arm None ≡ Some (id, rk)) ab_t e1 in
+          let dm : (decode_base62_digits mid ≡ Some id) × (rk_k ≡ rk) = grind only e2 in
+          let bnd = decode_digits_bounds mid id dm.0 in
+          let leg_le : id ≤ LEGACY_ID_MAX = decode_digits_len2_le_legacy mid id (omega (len_b, lengths)) dm.0 in
+          let enc = encode_decode_base62_digits mid id dm.0 in
+          let k_eq : take 1 rk ++ mid ++ drop 1 rk ≡ key =
+            grind only (dm.1, len_b, lengths, take-append-drop, append_assoc) in
+          grind only (bnd.0, bnd.1, leg_le, ab_t, rk_len, dm.1, enc, k_eq)
+    ]
+
+-- ---- 8. Helper for slice stepping in `scan_short` / `scan_long`
+
+slice_cons :
+    (xs : List ℕ) (s n i b : ℕ)
+    → i < n
+    → get_elem? xs (s + i) ≡ Some b
+    → take (n - i) (drop (s + i) xs) ≡ b ∷ take (n - (i + 1)) (drop (s + (i + 1)) xs)
+slice_cons xs s n i b hi eb =
+    let n_eq : n - i ≡ suc (n - (i + 1)) = omega hi in
+    let s_eq : s + (i + 1) ≡ (s + i) + 1 = omega in
+    ap (λ k. take k (drop (s + i) xs)) n_eq
+    ∙ ap (take (suc (n - (i + 1)))) (drop_next xs (s + i) eb)
+    ∙ ap (λ j. b ∷ take (n - (i + 1)) (drop j xs)) (sym s_eq)
+
+pow62_mono : (a b : ℕ) → a ≤ b → 62 ^ a ≤ 62 ^ b
+pow62_mono a zero h =
+    let az : a ≡ 0 = omega h in
+    let r : 62 ^ 0 ≤ 62 ^ 0 = omega in
+    subst (λ x. 62 ^ x ≤ 62 ^ 0) (sym az) r
+pow62_mono a (suc b) h =
+    let cases : (a ≡ suc b) ⊎ (a ≤ b) = omega h in
+    elim cases [
+      | inl eq ↦
+          let r : 62 ^ suc b ≤ 62 ^ suc b = omega in
+          subst (λ x. 62 ^ x ≤ 62 ^ suc b) (sym eq) r
+      | inr le ↦
+          let ih = pow62_mono a b le in
+          let step : 62 ^ b ≤ 62 * (62 ^ b) = omega in
+          omega (ih, step)
+    ]
+
+lut_lookup :
+    (b v : ℕ) → b < 256 → get_elem? short_key-BASE62_LUT-value b ≡ Some v → v ≡ base62_lut_val b
+lut_lookup b v hb ev =
+    let ge : get_elem? short_key-BASE62_LUT-value b ≡ Some (get_or short_key-BASE62_LUT-value b 0x80) =
+      get_elem?-eq-get_or short_key-BASE62_LUT-value 0x80 {n = b} hb in
+    grind only (ev, ge) ∙ base62_lut_eq_spec b hb
+
+take_split :
+    (n m : ℕ) (xs : List ℕ) → n ≤ m → take m xs ≡ take n xs ++ take (m - n) (drop n xs)
+take_split zero m xs _ =
+    let mz : m - 0 ≡ m = omega in
+    sym (ap (λ k. take k xs) mz)
+take_split (suc n) zero xs h = absurd (omega h)
+take_split (suc n) (suc m) [] _ = sym (take_nil (suc m - suc n))
+take_split (suc n) (suc m) (x ∷ xs) h =
+    let se : suc m - suc n ≡ m - n = omega in
+    ap (λ ys. x ∷ ys) (take_split n m xs (omega h))
+    ∙ sym (ap (λ k. x ∷ (take n xs ++ take k (drop n xs))) se)
+
+slice_head :
+    (key : List ℕ) (ms mlen b : ℕ)
+    → 1 ≤ mlen
+    → get_elem? key ms ≡ Some b
+    → take mlen (drop ms key) ≡ b ∷ take (mlen - 1) (drop (ms + 1) key)
+slice_head key ms mlen b hm eb =
+    let sz : mlen - 0 ≡ mlen = omega in
+    let mz : ms + 0 ≡ ms = omega in
+    let z1 : 0 + 1 ≡ 1 = omega in
+    ap (λ k. take k (drop ms key)) (sym sz)
+    ∙ ap (λ p. take (mlen - 0) (drop p key)) (sym mz)
+    ∙ slice_cons key ms mlen 0 b (omega hm) (ap (λ p. get_elem? key p) mz ∙ eb)
+    ∙ ap (λ k. b ∷ take (mlen - k) (drop (ms + k) key)) z1
+
+decode_digits_cons_bad :
+    (b : ℕ) (rest : List ℕ)
+    → ((base62_digit_value b ≡ 0) ⊎ (62 ≤ base62_digit_value b))
+    → decode_base62_digits (b ∷ rest) ≡ None
+unfolding decode_base62_digits
+decode_digits_cons_bad b rest bad =
+    elim bad [ | inl z ↦ grind only z | inr g ↦ grind only g ]
+
+decode_digits_cons_ok :
+    (b : ℕ) (rest : List ℕ)
+    → 0 < base62_digit_value b
+    → base62_digit_value b < 62
+    → decode_base62_digits (b ∷ rest) ≡ decode_base62_acc (base62_digit_value b) rest
+unfolding decode_base62_digits
+decode_digits_cons_ok b rest hpos hlt = grind only (hpos, hlt)
+
+decode_acc_step_bad :
+    (acc b : ℕ) (rest : List ℕ)
+    → 62 ≤ base62_digit_value b
+    → decode_base62_acc acc (b ∷ rest) ≡ None
+unfolding decode_base62_acc
+decode_acc_step_bad acc b rest h = grind only h
+
+decode_acc_step_ok :
+    (acc b : ℕ) (rest : List ℕ)
+    → base62_digit_value b < 62
+    → acc * 62 + base62_digit_value b ≤ I64_MAX
+    → decode_base62_acc acc (b ∷ rest) ≡ decode_base62_acc (acc * 62 + base62_digit_value b) rest
+unfolding decode_base62_acc
+decode_acc_step_ok acc b rest hd hle = grind only (hd, hle)
+
+decode_acc_snoc_none :
+    (acc : ℕ) (ds : List ℕ) (b mid : ℕ)
+    → decode_base62_acc acc ds ≡ Some mid
+    → 62 ≤ base62_digit_value b
+    → decode_base62_acc acc (ds ++ [ b ]) ≡ None
+unfolding decode_base62_acc
+decode_acc_snoc_none acc [] b mid _ hbad = grind only hbad
+decode_acc_snoc_none acc (x ∷ xs) b mid eq hbad =
+    let dx = base62_digit_value x in
+    let step : ltb dx 62 ≡ true = grind_qf eq in
+    let next_le : acc * 62 + dx ≤ I64_MAX = grind_qf eq in
+    let rest_eq : decode_base62_acc (acc * 62 + dx) xs ≡ Some mid = grind_qf eq in
+    grind only (step, next_le, decode_acc_snoc_none (acc * 62 + dx) xs b mid rest_eq hbad)
+
+decode_acc_snoc_ok :
+    (acc : ℕ) (ds : List ℕ) (b mid : ℕ)
+    → decode_base62_acc acc ds ≡ Some mid
+    → base62_digit_value b < 62
+    → mid * 62 + base62_digit_value b ≤ I64_MAX
+    → decode_base62_acc acc (ds ++ [ b ]) ≡ Some (mid * 62 + base62_digit_value b)
+unfolding decode_base62_acc
+decode_acc_snoc_ok acc [] b mid eq hd hle =
+    let hm : acc ≡ mid = grind_qf eq in
+    grind only (hm, hd, hle)
+decode_acc_snoc_ok acc (x ∷ xs) b mid eq hd hle =
+    let dx = base62_digit_value x in
+    let step : ltb dx 62 ≡ true = grind_qf eq in
+    let next_le : acc * 62 + dx ≤ I64_MAX = grind_qf eq in
+    let rest_eq : decode_base62_acc (acc * 62 + dx) xs ≡ Some mid = grind_qf eq in
+    grind only (step, next_le, decode_acc_snoc_ok (acc * 62 + dx) xs b mid rest_eq hd hle)
+
+decode_acc_snoc_overflow :
+    (acc : ℕ) (ds : List ℕ) (b mid : ℕ)
+    → decode_base62_acc acc ds ≡ Some mid
+    → base62_digit_value b < 62
+    → I64_MAX < mid * 62 + base62_digit_value b
+    → decode_base62_acc acc (ds ++ [ b ]) ≡ None
+unfolding decode_base62_acc
+decode_acc_snoc_overflow acc [] b mid eq hd hov =
+    let hm : acc ≡ mid = grind_qf eq in
+    grind only (hm, hd, hov)
+decode_acc_snoc_overflow acc (x ∷ xs) b mid eq hd hov =
+    let dx = base62_digit_value x in
+    let step : ltb dx 62 ≡ true = grind_qf eq in
+    let next_le : acc * 62 + dx ≤ I64_MAX = grind_qf eq in
+    let rest_eq : decode_base62_acc (acc * 62 + dx) xs ≡ Some mid = grind_qf eq in
+    grind only (step, next_le, decode_acc_snoc_overflow (acc * 62 + dx) xs b mid rest_eq hd hov)
+
+get_elem?_drop :
+    (xs : List ℕ) (m i b : ℕ)
+    → m + i < length xs
+    → get_elem? xs (m + i) ≡ Some b
+    → get_elem? (drop m xs) i ≡ Some b
+get_elem?_drop xs m i b hlt e =
+    let h_d : i < length (drop m xs) = omega (hlt, lengths) in
+    let e1 = get_elem?-eq-get_or xs 0 {n = m + i} hlt in
+    let e2 = get_elem?-eq-get_or (drop m xs) 0 {n = i} h_d in
+    e2 ∙ ap (λ v. Some v) (get_or-drop m xs i 0 ∙ grind only (e, e1))
+
+parse_spec_none_of_decode_none :
+    (key : List ℕ) (len ms mlen : ℕ)
+    → length key ≡ len
+    → ((5 ≤ len) × (len ≤ 15) × (ms ≡ 2) × (mlen ≡ len - 4))
+      ⊎ ((3 ≤ len) × (len ≤ 4) × (ms ≡ 1) × (mlen ≡ len - 2))
+    → decode_base62_digits (take mlen (drop ms key)) ≡ None
+    → parse_short_key_spec key ≡ None
+unfolding parse_short_key_spec
+parse_spec_none_of_decode_none key len ms mlen hl shape hd =
+    elim shape [
+      | inl s ↦
+          let hd' : decode_base62_digits (take (length key - 4) (drop 2 key)) ≡ None =
+            ap (λ n. decode_base62_digits (take (n - 4) (drop 2 key))) hl
+            ∙ ap (λ m. decode_base62_digits (take m (drop 2 key))) (sym s.3)
+            ∙ ap (λ p. decode_base62_digits (take mlen (drop p key))) (sym s.2)
+            ∙ hd in
+          let c : (leb 5 (length key) && leb (length key) 15) ≡ true = grind only (hl, s.0, s.1) in
+          let rk = take 2 key ++ drop (length key - 2) key in
+          let step1 = ap (λ d. cond {A = Option (ℕ × List ℕ)} (all_base62 rk) (elim d [ | Some id ↦ Some (id, rk) | None ↦ None ]) None) hd' in
+          let step2 : cond {A = Option (ℕ × List ℕ)} (all_base62 rk) None None ≡ None =
+            elim (all_base62 rk) as (λ b. cond {A = Option (ℕ × List ℕ)} b None None ≡ None) [ | true ↦ refl | false ↦ refl ] in
+          ap (λ b. cond b (cond (all_base62 rk) (elim (decode_base62_digits (take (length key - 4) (drop 2 key))) [ | Some id ↦ Some (id, rk) | None ↦ None ]) None)
+                     (cond (leb 3 (length key) && leb (length key) 4)
+                       (cond (all_base62 (take 1 key ++ drop (length key - 1) key))
+                         (elim (decode_base62_digits (take (length key - 2) (drop 1 key))) [ | Some id ↦ Some (id, take 1 key ++ drop (length key - 1) key) | None ↦ None ])
+                         None)
+                       None)) c
+          ∙ step1 ∙ step2
+      | inr s ↦
+          let hd' : decode_base62_digits (take (length key - 2) (drop 1 key)) ≡ None =
+            ap (λ n. decode_base62_digits (take (n - 2) (drop 1 key))) hl
+            ∙ ap (λ m. decode_base62_digits (take m (drop 1 key))) (sym s.3)
+            ∙ ap (λ p. decode_base62_digits (take mlen (drop p key))) (sym s.2)
+            ∙ hd in
+          let c1 : (leb 5 (length key) && leb (length key) 15) ≡ false = grind only (hl, s.1) in
+          let c2 : (leb 3 (length key) && leb (length key) 4) ≡ true = grind only (hl, s.0, s.1) in
+          let rk = take 1 key ++ drop (length key - 1) key in
+          let step1 = ap (λ d. cond {A = Option (ℕ × List ℕ)} (all_base62 rk) (elim d [ | Some id ↦ Some (id, rk) | None ↦ None ]) None) hd' in
+          let step2 : cond {A = Option (ℕ × List ℕ)} (all_base62 rk) None None ≡ None =
+            elim (all_base62 rk) as (λ b. cond {A = Option (ℕ × List ℕ)} b None None ≡ None) [ | true ↦ refl | false ↦ refl ] in
+          ap (λ b. cond b (cond (all_base62 (take 2 key ++ drop (length key - 2) key))
+                             (elim (decode_base62_digits (take (length key - 4) (drop 2 key))) [ | Some id ↦ Some (id, take 2 key ++ drop (length key - 2) key) | None ↦ None ])
+                             None)
+                     (cond (leb 3 (length key) && leb (length key) 4)
+                       (cond (all_base62 rk) (elim (decode_base62_digits (take (length key - 2) (drop 1 key))) [ | Some id ↦ Some (id, rk) | None ↦ None ]) None)
+                       None)) c1
+          ∙ ap (λ b. cond b (cond (all_base62 rk) (elim (decode_base62_digits (take (length key - 2) (drop 1 key))) [ | Some id ↦ Some (id, rk) | None ↦ None ]) None) None) c2
+          ∙ step1 ∙ step2
+    ]
+
+-- ---- 9. Shared proof helpers & function/loop goal proofs
+
+alpha_lookup :
+    (d v : ℕ) → d < 62 → get_elem? short_key-BASE62_ALPHABET-value d ≡ Some v → v ≡ base62_digit_char d
+alpha_lookup d v hd ev =
+    let ge : get_elem? short_key-BASE62_ALPHABET-value d ≡ Some (get_or short_key-BASE62_ALPHABET-value d 0) =
+      get_elem?-eq-get_or short_key-BASE62_ALPHABET-value 0 {n = d} hd in
+    grind only (ev, ge) ∙ base62_alphabet_eq_spec d hd
+
+list_len2_eq :
+    (xs : List ℕ) (b0 b1 : ℕ)
+    → length xs ≡ 2 → get_elem? xs 0 ≡ Some b0 → get_elem? xs 1 ≡ Some b1 → xs ≡ [ b0, b1 ]
+list_len2_eq xs b0 b1 hlen e0 e1 =
+    sym (take-length xs) ∙ ap (λ n. take n xs) hlen
+    ∙ take_next xs 1 e1
+    ∙ ap (λ ys. ys ++ [ b1 ]) (take_next xs 0 e0)
+
+list_len4_eq :
+    (xs : List ℕ) (b0 b1 b2 b3 : ℕ)
+    → length xs ≡ 4
+    → get_elem? xs 0 ≡ Some b0 → get_elem? xs 1 ≡ Some b1
+    → get_elem? xs 2 ≡ Some b2 → get_elem? xs 3 ≡ Some b3
+    → xs ≡ [ b0, b1, b2, b3 ]
+list_len4_eq xs b0 b1 b2 b3 hlen e0 e1 e2 e3 =
+    sym (take-length xs) ∙ ap (λ n. take n xs) hlen
+    ∙ take_next xs 3 e3
+    ∙ ap (λ ys. ys ++ [ b3 ])
+        (take_next xs 2 e2
+         ∙ ap (λ ys. ys ++ [ b2 ])
+             (take_next xs 1 e1
+              ∙ ap (λ ys. ys ++ [ b1 ]) (take_next xs 0 e0)))
+
+rk_ok2_iff :
+    (b0 b1 v0 v1 : ℕ)
+    → b0 < 256 → b1 < 256
+    → v0 ≡ base62_lut_val b0 → v1 ≡ base62_lut_val b1
+    → (bit_and (bit_or v0 v1) 128 ≡ 0) ↔ (all_base62 [ b0, b1 ] ≡ true)
+unfolding all_base62
+rk_ok2_iff b0 b1 v0 v1 h0 h1 e0 e1 =
+    let p = bit7_or2_zero_iff v0 v1 in
+    let q0 = lut_bit7_zero_iff b0 h0 in
+    let q1 = lut_bit7_zero_iff b1 h1 in
+    (λ ok.
+        let ps = p.0 ok in
+        let a0 = q0.0 (ap (λ x. bit_and x 128) (sym e0) ∙ ps.0) in
+        let a1 = q1.0 (ap (λ x. bit_and x 128) (sym e1) ∙ ps.1) in
+        grind only (a0, a1),
+     λ ok.
+        let a0 : is_base62_byte b0 ≡ true = grind only ok in
+        let a1 : is_base62_byte b1 ≡ true = grind only ok in
+        p.1 (ap (λ x. bit_and x 128) e0 ∙ q0.1 a0,
+             ap (λ x. bit_and x 128) e1 ∙ q1.1 a1))
+
+rk_ok4_iff :
+    (b0 b1 b2 b3 v0 v1 v2 v3 : ℕ)
+    → b0 < 256 → b1 < 256 → b2 < 256 → b3 < 256
+    → v0 ≡ base62_lut_val b0 → v1 ≡ base62_lut_val b1
+    → v2 ≡ base62_lut_val b2 → v3 ≡ base62_lut_val b3
+    → (bit_and (bit_or (bit_or (bit_or v0 v1) v2) v3) 128 ≡ 0) ↔ (all_base62 [ b0, b1, b2, b3 ] ≡ true)
+unfolding all_base62
+rk_ok4_iff b0 b1 b2 b3 v0 v1 v2 v3 h0 h1 h2 h3 e0 e1 e2 e3 =
+    let p = bit7_or4_zero_iff v0 v1 v2 v3 in
+    let q0 = lut_bit7_zero_iff b0 h0 in
+    let q1 = lut_bit7_zero_iff b1 h1 in
+    let q2 = lut_bit7_zero_iff b2 h2 in
+    let q3 = lut_bit7_zero_iff b3 h3 in
+    (λ ok.
+        let ps = p.0 ok in
+        let a0 = q0.0 (ap (λ x. bit_and x 128) (sym e0) ∙ ps.0) in
+        let a1 = q1.0 (ap (λ x. bit_and x 128) (sym e1) ∙ ps.1) in
+        let a2 = q2.0 (ap (λ x. bit_and x 128) (sym e2) ∙ ps.2) in
+        let a3 = q3.0 (ap (λ x. bit_and x 128) (sym e3) ∙ ps.3) in
+        grind only (a0, a1, a2, a3),
+     λ ok.
+        let a0 : is_base62_byte b0 ≡ true = grind only ok in
+        let a1 : is_base62_byte b1 ≡ true = grind only ok in
+        let a2 : is_base62_byte b2 ≡ true = grind only ok in
+        let a3 : is_base62_byte b3 ≡ true = grind only ok in
+        p.1 (ap (λ x. bit_and x 128) e0 ∙ q0.1 a0,
+             ap (λ x. bit_and x 128) e1 ∙ q1.1 a1,
+             ap (λ x. bit_and x 128) e2 ∙ q2.1 a2,
+             ap (λ x. bit_and x 128) e3 ∙ q3.1 a3))
+
+parse_spec_some_eq :
+    {P : ℕ × List ℕ → Type 0} {Q : Type 0} (r : Option (ℕ × List ℕ)) (pair : ℕ × List ℕ)
+    → r ≡ Some pair → P pair → elim r [ | Some p ↦ P p | None ↦ Q ]
+parse_spec_some_eq {P} (Some x) pair eq p =
+    let hp : x ≡ pair = grind_qf eq in
+    subst P (sym hp) p
+parse_spec_some_eq None _ eq _ = absurd (grind_qf eq)
+
+parse_spec_none_eq :
+    {P : ℕ × List ℕ → Type 0} {Q : Type 0} (r : Option (ℕ × List ℕ))
+    → r ≡ None → Q → elim r [ | Some p ↦ P p | None ↦ Q ]
+parse_spec_none_eq None _ q = q
+parse_spec_none_eq (Some _) eq _ = absurd (grind_qf eq)
+
+pub short_key-impl-RandomKey-from_stored-returns : short_key-impl-RandomKey-from_stored-returns-goal
+unfolding ValidRandomKey is_valid_rk_bytes all_base62
+short_key-impl-RandomKey-from_stored-returns k =
+    let raw = k.args.raw.now in
+    elim k.if-len-eq4.branch [
+      | inl w4 ↦
+          let hlen : length raw ≡ 4 = sym k.len-len.ensures.value ∙ w4.if-len-eq4.is in
+          let b0 = w4.element-raw.value in
+          let b1 = w4.element-raw-2.value in
+          let b2 = w4.element-raw-3.value in
+          let b3 = w4.element-raw-4.value in
+          let v0 = w4.element-value.value in
+          let v1 = w4.element-value-2.value in
+          let v2 = w4.element-value-3.value in
+          let v3 = w4.element-value-4.value in
+          let raw_eq : raw ≡ [ b0, b1, b2, b3 ] =
+            list_len4_eq raw b0 b1 b2 b3 hlen
+              w4.element-raw.is w4.element-raw-2.is w4.element-raw-3.is w4.element-raw-4.is in
+          let lv0 = lut_lookup b0 v0 w4.ranges-b0.b0 w4.element-value.is in
+          let lv1 = lut_lookup b1 v1 w4.ranges-b1.b1 w4.element-value-2.is in
+          let lv2 = lut_lookup b2 v2 w4.ranges-b2.b2 w4.element-value-3.is in
+          let lv3 = lut_lookup b3 v3 w4.ranges-b3.b3 w4.element-value-4.is in
+          let iff4 = rk_ok4_iff b0 b1 b2 b3 v0 v1 v2 v3
+                       w4.ranges-b0.b0 w4.ranges-b1.b1 w4.ranges-b2.b2 w4.ranges-b3.b3
+                       lv0 lv1 lv2 lv3 in
+          elim w4.if-ok.branch [
+            | inl wt ↦
+                let z : bit_and (bit_or (bit_or (bit_or v0 v1) v2) v3) 128 ≡ 0 =
+                  grind only (w4.ok.is, wt.if-ok.is) in
+                let ok_raw : all_base62 raw ≡ true = ap all_base62 raw_eq ∙ iff4.0 z in
+                let val_eq : k.if-len-eq4.value ≡ Some (V1 [ b0, b1, b2, b3 ]) = w4.value-is ∙ wt.value-is in
+                subst (λ r. elim r [ | Some rk ↦ ((eqb (length raw) 4 || eqb (length raw) 2) && all_base62 raw ≡ true) × (raw ≡ elim rk [ V1 bs ↦ bs | Legacy bs ↦ bs ]) | None ↦ ¬ ((eqb (length raw) 4 || eqb (length raw) 2) && all_base62 raw ≡ true) ]) (sym val_eq)
+                  (grind only (hlen, ok_raw), raw_eq)
+            | inr wf ↦
+                let nz : ¬ (bit_and (bit_or (bit_or (bit_or v0 v1) v2) v3) 128 ≡ 0) =
+                  grind only (w4.ok.is, wf.if-ok.is) in
+                let val_eq : k.if-len-eq4.value ≡ None = w4.value-is ∙ wf.value-is in
+                subst (λ r. elim r [ | Some rk ↦ ((eqb (length raw) 4 || eqb (length raw) 2) && all_base62 raw ≡ true) × (raw ≡ elim rk [ V1 bs ↦ bs | Legacy bs ↦ bs ]) | None ↦ ¬ ((eqb (length raw) 4 || eqb (length raw) 2) && all_base62 raw ≡ true) ]) (sym val_eq)
+                  (λ h. nz (iff4.1 (ap all_base62 (sym raw_eq) ∙ grind only h)))
+          ]
+      | inr wn4 ↦
+          elim wn4.if-len-eq2.branch [
+            | inl w2 ↦
+                let hlen : length raw ≡ 2 = sym k.len-len.ensures.value ∙ w2.if-len-eq2.is in
+                let b0 = w2.element-raw.value in
+                let b1 = w2.element-raw-2.value in
+                let v0 = w2.element-value.value in
+                let v1 = w2.element-value-2.value in
+                let raw_eq : raw ≡ [ b0, b1 ] =
+                  list_len2_eq raw b0 b1 hlen w2.element-raw.is w2.element-raw-2.is in
+                let lv0 = lut_lookup b0 v0 w2.ranges-b0.b0 w2.element-value.is in
+                let lv1 = lut_lookup b1 v1 w2.ranges-b1.b1 w2.element-value-2.is in
+                let iff2 = rk_ok2_iff b0 b1 v0 v1 w2.ranges-b0.b0 w2.ranges-b1.b1 lv0 lv1 in
+                elim w2.if-ok-then-len-eq2.branch [
+                  | inl wt ↦
+                      let z : bit_and (bit_or v0 v1) 128 ≡ 0 =
+                        grind only (w2.ok.is, wt.if-ok-then-len-eq2.is) in
+                      let ok_raw : all_base62 raw ≡ true = ap all_base62 raw_eq ∙ iff2.0 z in
+                      let val_eq : k.if-len-eq4.value ≡ Some (Legacy [ b0, b1 ]) =
+                        wn4.value-is ∙ w2.value-is ∙ wt.value-is in
+                      subst (λ r. elim r [ | Some rk ↦ ((eqb (length raw) 4 || eqb (length raw) 2) && all_base62 raw ≡ true) × (raw ≡ elim rk [ V1 bs ↦ bs | Legacy bs ↦ bs ]) | None ↦ ¬ ((eqb (length raw) 4 || eqb (length raw) 2) && all_base62 raw ≡ true) ]) (sym val_eq)
+                        (grind only (hlen, ok_raw), raw_eq)
+                  | inr wf ↦
+                      let nz : ¬ (bit_and (bit_or v0 v1) 128 ≡ 0) =
+                        grind only (w2.ok.is, wf.if-ok-then-len-eq2.is) in
+                      let val_eq : k.if-len-eq4.value ≡ None =
+                        wn4.value-is ∙ w2.value-is ∙ wf.value-is in
+                      subst (λ r. elim r [ | Some rk ↦ ((eqb (length raw) 4 || eqb (length raw) 2) && all_base62 raw ≡ true) × (raw ≡ elim rk [ V1 bs ↦ bs | Legacy bs ↦ bs ]) | None ↦ ¬ ((eqb (length raw) 4 || eqb (length raw) 2) && all_base62 raw ≡ true) ]) (sym val_eq)
+                        (λ h. nz (iff2.1 (ap all_base62 (sym raw_eq) ∙ grind only h)))
+                ]
+            | inr wn2 ↦
+                let ne4 : length raw ≢ 4 = λ e. wn4.if-len-eq4.is (k.len-len.ensures.value ∙ e) in
+                let ne2 : length raw ≢ 2 = λ e. wn2.if-len-eq2.is (k.len-len.ensures.value ∙ e) in
+                let val_eq : k.if-len-eq4.value ≡ None = wn4.value-is ∙ wn2.value-is in
+                subst (λ r. elim r [ | Some rk ↦ ((eqb (length raw) 4 || eqb (length raw) 2) && all_base62 raw ≡ true) × (raw ≡ elim rk [ V1 bs ↦ bs | Legacy bs ↦ bs ]) | None ↦ ¬ ((eqb (length raw) 4 || eqb (length raw) 2) && all_base62 raw ≡ true) ]) (sym val_eq)
+                  (λ h. grind only (h, ne4, ne2))
+          ]
+    ]
+
+parse_spec_v1_rk_bad :
+    (key : List ℕ) (len : ℕ) (rk : List ℕ)
+    → length key ≡ len → 5 ≤ len → len ≤ 15
+    → take 2 key ++ drop (len - 2) key ≡ rk
+    → (all_base62 rk ≡ false)
+    → parse_short_key_spec key ≡ None
+unfolding parse_short_key_spec
+parse_spec_v1_rk_bad key len rk hl h5 h15 hrk hbad =
+    let c1 : (leb 5 (length key) && leb (length key) 15) ≡ true = grind only (hl, h5, h15) in
+    let rk_k = take 2 key ++ drop (length key - 2) key in
+    let rk_eq : rk_k ≡ rk = ap (λ n. take 2 key ++ drop (n - 2) key) hl ∙ hrk in
+    let ab : all_base62 rk_k ≡ false = ap all_base62 rk_eq ∙ hbad in
+    let dec : Option (ℕ × List ℕ) = elim (decode_base62_digits (take (length key - 4) (drop 2 key))) [ | Some id ↦ Some (id, rk_k) | None ↦ None ] in
+    let leg_arm : Option (ℕ × List ℕ) =
+      cond (leb 3 (length key) && leb (length key) 4)
+        (cond (all_base62 (take 1 key ++ drop (length key - 1) key))
+          (elim (decode_base62_digits (take (length key - 2) (drop 1 key))) [ | Some id ↦ Some (id, take 1 key ++ drop (length key - 1) key) | None ↦ None ])
+          None)
+        None in
+    ap (λ b. cond b (cond (all_base62 rk_k) dec None) leg_arm) c1
+    ∙ ap (λ b. cond b dec None) ab
+
+extract_v1_rk :
+    (key : List ℕ) (len end b0 b1 b2 b3 : ℕ)
+    → length key ≡ len → 5 ≤ len → end ≡ len - 2
+    → get_elem? key 0 ≡ Some b0 → get_elem? key 1 ≡ Some b1
+    → get_elem? key end ≡ Some b2 → get_elem? key (end + 1) ≡ Some b3
+    → take 2 key ++ drop (len - 2) key ≡ [ b0, b1, b2, b3 ]
+extract_v1_rk key len end b0 b1 b2 b3 hl h5 hend e0 e1 e2 e3 =
+    let t2 : take 2 key ≡ [ b0, b1 ] =
+      take_next key 1 e1 ∙ ap (λ ys. ys ++ [ b1 ]) (take_next key 0 e0) in
+    let e2' : get_elem? key (len - 2) ≡ Some b2 = ap (λ p. get_elem? key p) (sym hend) ∙ e2 in
+    let e3' : get_elem? key ((len - 2) + 1) ≡ Some b3 = ap (λ p. get_elem? key (p + 1)) (sym hend) ∙ e3 in
+    let p_end : (len - 2) + 1 + 1 ≡ len = omega h5 in
+    let drp_nil : drop ((len - 2) + 1 + 1) key ≡ [] =
+      ap (λ m. drop m key) p_end ∙ drop_of_length-le key (omega hl) in
+    let d2 : drop (len - 2) key ≡ [ b2, b3 ] =
+      drop_next key (len - 2) e2'
+      ∙ ap (λ xs. b2 ∷ xs) (drop_next key ((len - 2) + 1) e3' ∙ ap (λ xs. b3 ∷ xs) drp_nil) in
+    ap (λ xs. xs ++ drop (len - 2) key) t2 ∙ ap (λ ys. [ b0, b1 ] ++ ys) d2
+
+pub short_key-parse_short_key-returns-then-not-ok : short_key-parse_short_key-returns-then-not-ok-goal
+short_key-parse_short_key-returns-then-not-ok k =
+    let len = k.len-len.result in
+    let key = k.args.key.now in
+    let h5 : 5 ≤ len = k.if-len-ge5.is in
+    let h15 : len ≤ 15 = k.if-len-gt15.is in
+    let b0 = k.element-key.value in
+    let b1 = k.element-key-2.value in
+    let b2 = k.element-key-3.value in
+    let b3 = k.element-key-4.value in
+    let v0 = k.element-value.value in
+    let v1 = k.element-value-2.value in
+    let v2 = k.element-value-3.value in
+    let v3 = k.element-value-4.value in
+    let hrk = extract_v1_rk key len k.end.result b0 b1 b2 b3
+                (sym k.len-len.ensures.value) h5 k.end.is
+                k.element-key.is k.element-key-2.is k.element-key-3.is k.element-key-4.is in
+    let lv0 = lut_lookup b0 v0 k.ranges-b0.b0 k.element-value.is in
+    let lv1 = lut_lookup b1 v1 k.ranges-b1.b1 k.element-value-2.is in
+    let lv2 = lut_lookup b2 v2 k.ranges-b2.b2 k.element-value-3.is in
+    let lv3 = lut_lookup b3 v3 k.ranges-b3.b3 k.element-value-4.is in
+    let hne : ¬ (bit_and (bit_or (bit_or (bit_or v0 v1) v2) v3) 128 ≡ 0) =
+      grind only (k.ok.is, k.if-not-ok.is) in
+    let iff4 = rk_ok4_iff b0 b1 b2 b3 v0 v1 v2 v3
+                 k.ranges-b0.b0 k.ranges-b1.b1 k.ranges-b2.b2 k.ranges-b3.b3
+                 lv0 lv1 lv2 lv3 in
+    let hbad : all_base62 [ b0, b1, b2, b3 ] ≡ false =
+      elim (all_base62 [ b0, b1, b2, b3 ]) as (λ b. (all_base62 [ b0, b1, b2, b3 ] ≡ b) → all_base62 [ b0, b1, b2, b3 ] ≡ false) [
+        | true ↦ λ ht. absurd (hne (iff4.1 ht))
+        | false ↦ λ hf. hf
+      ] refl in
+    parse_spec_none_eq (parse_short_key_spec key)
+      (parse_spec_v1_rk_bad key len [ b0, b1, b2, b3 ] (sym k.len-len.ensures.value) h5 h15 hrk hbad)
+      refl
+
+parse_spec_legacy_rk_bad :
+    (key : List ℕ) (len : ℕ) (rk : List ℕ)
+    → length key ≡ len → 3 ≤ len → len ≤ 4
+    → take 1 key ++ drop (len - 1) key ≡ rk
+    → (all_base62 rk ≡ false)
+    → parse_short_key_spec key ≡ None
+unfolding parse_short_key_spec
+parse_spec_legacy_rk_bad key len rk hl h3 h4 hrk hbad =
+    let c1 : (leb 5 (length key) && leb (length key) 15) ≡ false = grind only (hl, h4) in
+    let c2 : (leb 3 (length key) && leb (length key) 4) ≡ true = grind only (hl, h3, h4) in
+    let rk_eq : take 1 key ++ drop (length key - 1) key ≡ rk =
+      ap (λ n. take 1 key ++ drop (n - 1) key) hl ∙ hrk in
+    let ab : all_base62 (take 1 key ++ drop (length key - 1) key) ≡ false = ap all_base62 rk_eq ∙ hbad in
+    let v1_arm : Option (ℕ × List ℕ) =
+      cond (all_base62 (take 2 key ++ drop (length key - 2) key))
+        (elim (decode_base62_digits (take (length key - 4) (drop 2 key))) [ | Some id ↦ Some (id, take 2 key ++ drop (length key - 2) key) | None ↦ None ])
+        None in
+    let leg_dec : Option (ℕ × List ℕ) =
+      elim (decode_base62_digits (take (length key - 2) (drop 1 key))) [ | Some id ↦ Some (id, take 1 key ++ drop (length key - 1) key) | None ↦ None ] in
+    ap (λ b. cond b v1_arm (cond (leb 3 (length key) && leb (length key) 4) (cond (all_base62 (take 1 key ++ drop (length key - 1) key)) leg_dec None) None)) c1
+    ∙ ap (λ b. cond b (cond (all_base62 (take 1 key ++ drop (length key - 1) key)) leg_dec None) None) c2
+    ∙ ap (λ b. cond b leg_dec None) ab
+
+short_key_encode_bad_rk :
+    (id : ℕ) (rk : List ℕ) → all_base62 rk ≡ false → encode_short_key_spec id rk ≡ None
+unfolding encode_short_key_spec is_valid_rk_bytes
+short_key_encode_bad_rk id rk hbad =
+    let iv : ((eqb (length rk) 4 || eqb (length rk) 2) && all_base62 rk) ≡ false =
+      ap (λ b. (eqb (length rk) 4 || eqb (length rk) 2) && b) hbad
+      ∙ elim (eqb (length rk) 4 || eqb (length rk) 2) as (λ b. (b && false) ≡ false) [ | true ↦ refl | false ↦ refl ] in
+    let cf : (ltb 0 id && leb id I64_MAX && ((eqb (length rk) 4 || eqb (length rk) 2) && all_base62 rk)) ≡ false =
+      ap (λ b. ltb 0 id && leb id I64_MAX && b) iv
+      ∙ elim (ltb 0 id && leb id I64_MAX) as (λ b. (b && false) ≡ false) [ | true ↦ refl | false ↦ refl ] in
+    let some_arm : Option (List ℕ) =
+      cond (eqb (length rk) 4)
+        (Some (take 2 rk ++ encode_base62_digits id ++ drop 2 rk))
+        (cond (leb id LEGACY_ID_MAX)
+          (Some (take 1 rk ++ encode_base62_digits id ++ drop 1 rk))
+          None) in
+    ap (λ b. cond b some_arm None) cf
+
+encode_fuel_step :
+    (s v : ℕ) (acc : List ℕ)
+    → 0 < s → 0 < v
+    → encode_base62_fuel s v acc ≡ encode_base62_fuel (s - 1) (v / 62) (base62_digit_char (v % 62) ∷ acc)
+encode_fuel_step zero _ _ hs _ = absurd (omega hs)
+encode_fuel_step (suc _) zero _ _ hv = absurd (omega hv)
+encode_fuel_step (suc s) (suc v) acc _ _ =
+    let sz : suc s - 1 ≡ s = omega in
+    ap (λ n. encode_base62_fuel n (suc v / 62) (base62_digit_char (suc v % 62) ∷ acc)) (sym sz)
+
+pub short_key-parse_short_key-returns-then-not-ok-2 : short_key-parse_short_key-returns-then-not-ok-2-goal
+short_key-parse_short_key-returns-then-not-ok-2 k =
+    let len = k.len-len.result in
+    let key = k.args.key.now in
+    let h3 : 3 ≤ len = omega k.if-len-lt3.is in
+    let h4 : len ≤ 4 = omega k.if-len-ge5.is in
+    let b0 = k.element-key.value in
+    let b1 = k.element-key-2.value in
+    let v0 = k.element-value.value in
+    let v1 = k.element-value-2.value in
+    let t1 : take 1 key ≡ [ b0 ] = take_next key 0 k.element-key.is in
+    let e1 : get_elem? key (len - 1) ≡ Some b1 = ap (λ p. get_elem? key p) (sym k.end.is) ∙ k.element-key-2.is in
+    let d1 : drop (len - 1) key ≡ [ b1 ] =
+      drop_next key (len - 1) e1 ∙ ap (λ xs. b1 ∷ xs) (drop_of_length-le key (omega k.len-len.ensures.value)) in
+    let hrk : take 1 key ++ drop (len - 1) key ≡ [ b0, b1 ] =
+      ap (λ xs. xs ++ drop (len - 1) key) t1 ∙ ap (λ ys. [ b0 ] ++ ys) d1 in
+    let lv0 = lut_lookup b0 v0 k.ranges-b0.b0 k.element-value.is in
+    let lv1 = lut_lookup b1 v1 k.ranges-b1.b1 k.element-value-2.is in
+    let hne : ¬ (bit_and (bit_or v0 v1) 128 ≡ 0) =
+      grind only (k.ok.is, k.if-not-ok-else-len-ge5.is) in
+    let hbad : all_base62 [ b0, b1 ] ≡ false =
+      elim (all_base62 [ b0, b1 ]) as (λ b. (all_base62 [ b0, b1 ] ≡ b) → all_base62 [ b0, b1 ] ≡ false) [
+        | true ↦ λ ht. absurd (hne ((rk_ok2_iff b0 b1 v0 v1 k.ranges-b0.b0 k.ranges-b1.b1 lv0 lv1).1 ht))
+        | false ↦ λ hf. hf
+      ] refl in
+    parse_spec_none_eq (parse_short_key_spec key)
+      (parse_spec_legacy_rk_bad key len [ b0, b1 ] (sym k.len-len.ensures.value) h3 h4 hrk hbad)
+      refl
+
+pub short_key-parse_short_key-returns-then-first-ge62 : short_key-parse_short_key-returns-then-first-ge62-goal
+short_key-parse_short_key-returns-then-first-ge62 k =
+    let shape : ((5 ≤ k.len-len.result) × (k.len-len.result ≤ 15) × (k.if-len-ge5.value-field-0 ≡ 2) × (k.if-len-ge5.value-field-1 ≡ k.len-len.result - 4))
+                ⊎ ((3 ≤ k.len-len.result) × (k.len-len.result ≤ 4) × (k.if-len-ge5.value-field-0 ≡ 1) × (k.if-len-ge5.value-field-1 ≡ k.len-len.result - 2)) =
+      elim k.if-len-ge5.branch [
+        | inl w5 ↦ inl (omega w5.if-len-ge5.is, omega k.if-len-gt15.is, w5.value-field-0-is, w5.value-field-1-is)
+        | inr w3 ↦ inr (omega k.if-len-lt3.is, omega w3.if-len-ge5.is, w3.value-field-0-is, w3.value-field-1-is)
+      ] in
+    let mpos : 1 ≤ k.if-len-ge5.value-field-1 =
+      elim shape [ | inl s ↦ omega (s.0, s.3) | inr s ↦ omega (s.0, s.3) ] in
+    let lv = lut_lookup k.element-key.value k.element-value.value k.ranges-key.value k.element-value.is in
+    let bad_v : (k.element-value.value ≡ 0) ⊎ (62 ≤ k.element-value.value) =
+      grind only k.after-if-first-eq0-2.branch in
+    let bad_d : (base62_digit_value k.element-key.value ≡ 0) ⊎ (62 ≤ base62_digit_value k.element-key.value) =
+      elim bad_v [ | inl z ↦ inl (sym lv ∙ z) | inr g ↦ inr (subst (λ x. 62 ≤ x) lv g) ] in
+    let sl = slice_head k.args.key.now k.if-len-ge5.value-field-0 k.if-len-ge5.value-field-1 k.element-key.value mpos k.element-key.is in
+    let dec = ap decode_base62_digits sl
+              ∙ decode_digits_cons_bad k.element-key.value (take (k.if-len-ge5.value-field-1 - 1) (drop (k.if-len-ge5.value-field-0 + 1) k.args.key.now)) bad_d in
+    parse_spec_none_eq (parse_short_key_spec k.args.key.now)
+      (parse_spec_none_of_decode_none k.args.key.now k.len-len.result k.if-len-ge5.value-field-0 k.if-len-ge5.value-field-1
+        (sym k.len-len.ensures.value) shape dec)
+      refl
+
+pub short_key-parse_short_key-returns-then-d-ge62 : short_key-parse_short_key-returns-then-d-ge62-goal
+short_key-parse_short_key-returns-then-d-ge62 k =
+    let inv = k.scan_short.invariant in
+    let shape : ((5 ≤ k.len-len.result) × (k.len-len.result ≤ 15) × (k.if-len-ge5.value-field-0 ≡ 2) × (k.if-len-ge5.value-field-1 ≡ k.len-len.result - 4))
+                ⊎ ((3 ≤ k.len-len.result) × (k.len-len.result ≤ 4) × (k.if-len-ge5.value-field-0 ≡ 1) × (k.if-len-ge5.value-field-1 ≡ k.len-len.result - 2)) =
+      elim k.if-len-ge5.branch [
+        | inl w5 ↦ inl (omega w5.if-len-ge5.is, omega k.if-len-gt15.is, w5.value-field-0-is, w5.value-field-1-is)
+        | inr w3 ↦ inr (omega k.if-len-lt3.is, omega w3.if-len-ge5.is, w3.value-field-0-is, w3.value-field-1-is)
+      ] in
+    let lv0 = lut_lookup k.element-key.value k.element-value.value k.ranges-key.value k.element-value.is in
+    let lv1 = lut_lookup k.element-key-2.value k.element-value-2.value k.ranges-key-2.value k.element-value-2.is in
+    let d0_pos : 0 < base62_digit_value k.element-key.value = omega (k.if-first-eq0.is, lv0) in
+    let d0_lt : base62_digit_value k.element-key.value < 62 = omega (k.if-first-ge62.is, lv0) in
+    let d1_bad : 62 ≤ base62_digit_value k.element-key-2.value = omega (k.if-d-ge62.is, lv1) in
+    let sl_i = slice_cons k.args.key.now k.if-len-ge5.value-field-0 k.if-len-ge5.value-field-1 k.scan_short.i k.element-key-2.value
+                 k.scan_short-test.is k.element-key-2.is in
+    let acc_none : decode_base62_acc k.element-value.value (take (k.if-len-ge5.value-field-1 - 1) (drop (k.if-len-ge5.value-field-0 + 1) k.args.key.now)) ≡ None =
+      sym inv.6 ∙ ap (decode_base62_acc k.scan_short.id) sl_i ∙ decode_acc_step_bad k.scan_short.id k.element-key-2.value (take (k.if-len-ge5.value-field-1 - (k.scan_short.i + 1)) (drop (k.if-len-ge5.value-field-0 + (k.scan_short.i + 1)) k.args.key.now)) d1_bad in
+    let sl0 = slice_head k.args.key.now k.if-len-ge5.value-field-0 k.if-len-ge5.value-field-1 k.element-key.value
+                (omega (inv.0, k.scan_short-test.is)) k.element-key.is in
+    let dec = ap decode_base62_digits sl0
+              ∙ decode_digits_cons_ok k.element-key.value (take (k.if-len-ge5.value-field-1 - 1) (drop (k.if-len-ge5.value-field-0 + 1) k.args.key.now)) d0_pos d0_lt
+              ∙ ap (λ x. decode_base62_acc x (take (k.if-len-ge5.value-field-1 - 1) (drop (k.if-len-ge5.value-field-0 + 1) k.args.key.now))) (sym lv0)
+              ∙ acc_none in
+    parse_spec_none_eq (parse_short_key_spec k.args.key.now)
+      (parse_spec_none_of_decode_none k.args.key.now k.len-len.result k.if-len-ge5.value-field-0 k.if-len-ge5.value-field-1
+        (sym k.len-len.ensures.value) shape dec)
+      refl
+
+pub short_key-parse_short_key-scan_short-preserved : short_key-parse_short_key-scan_short-preserved-goal
+short_key-parse_short_key-scan_short-preserved k =
+    let inv = k.scan_short.invariant in
+    let b = k.element-key-2.value in
+    let d = k.element-value-2.value in
+    let lv = lut_lookup b d k.ranges-key-2.value k.element-value-2.is in
+    let d_lt : base62_digit_value b < 62 = omega (k.if-d-ge62.is, lv) in
+    let p_le9 : 62 ^ k.scan_short.i ≤ 62 ^ 9 = pow62_mono k.scan_short.i 9 (omega (k.scan_short-test.is, inv.2)) in
+    let id_next_lt : k.id-2.result < 62 ^ k.i.result =
+      let si : k.scan_short.i + 1 ≡ suc k.scan_short.i = omega in
+      let p_eq : 62 ^ k.i.result ≡ 62 * (62 ^ k.scan_short.i) = ap (λ x. 62 ^ x) (k.i.is ∙ si) ∙ pow-succ' 62 k.scan_short.i in
+      omega (k.id-2.is, k.i.is, inv.4, lv, d_lt, p_eq) in
+    let next_le : k.scan_short.id * 62 + base62_digit_value b ≤ I64_MAX =
+      omega (inv.4, p_le9, d_lt) in
+    let sl = slice_cons k.args.key.now k.if-len-ge5.value-field-0 k.if-len-ge5.value-field-1 k.scan_short.i b
+               k.scan_short-test.is k.element-key-2.is in
+    let acc_eq : decode_base62_acc k.id-2.result (take (k.if-len-ge5.value-field-1 - k.i.result) (drop (k.if-len-ge5.value-field-0 + k.i.result) k.args.key.now))
+                 ≡ decode_base62_acc k.element-value.value (take (k.if-len-ge5.value-field-1 - 1) (drop (k.if-len-ge5.value-field-0 + 1) k.args.key.now)) =
+      ap (λ j. decode_base62_acc k.id-2.result (take (k.if-len-ge5.value-field-1 - j) (drop (k.if-len-ge5.value-field-0 + j) k.args.key.now))) k.i.is
+      ∙ ap (λ x. decode_base62_acc x (take (k.if-len-ge5.value-field-1 - (k.scan_short.i + 1)) (drop (k.if-len-ge5.value-field-0 + (k.scan_short.i + 1)) k.args.key.now))) (k.id-2.is ∙ ap (λ v. k.scan_short.id * 62 + v) lv)
+      ∙ sym (decode_acc_step_ok k.scan_short.id b (take (k.if-len-ge5.value-field-1 - (k.scan_short.i + 1)) (drop (k.if-len-ge5.value-field-0 + (k.scan_short.i + 1)) k.args.key.now)) d_lt next_le)
+      ∙ sym (ap (decode_base62_acc k.scan_short.id) sl)
+      ∙ inv.6 in
+    (omega (k.i.is, inv.0),
+     omega (k.i.is, k.scan_short-test.is),
+     inv.2,
+     inv.3,
+     id_next_lt,
+     omega (k.id-2.is, inv.5),
+     acc_eq)
+
+pub short_key-parse_short_key-returns-then-d-ge62-2 : short_key-parse_short_key-returns-then-d-ge62-2-goal
+short_key-parse_short_key-returns-then-d-ge62-2 k =
+    let inv = k.scan_long.invariant in
+    let shape : ((5 ≤ k.len-len.result) × (k.len-len.result ≤ 15) × (k.if-len-ge5.value-field-0 ≡ 2) × (k.if-len-ge5.value-field-1 ≡ k.len-len.result - 4))
+                ⊎ ((3 ≤ k.len-len.result) × (k.len-len.result ≤ 4) × (k.if-len-ge5.value-field-0 ≡ 1) × (k.if-len-ge5.value-field-1 ≡ k.len-len.result - 2)) =
+      elim k.if-len-ge5.branch [
+        | inl w5 ↦ inl (omega w5.if-len-ge5.is, omega k.if-len-gt15.is, w5.value-field-0-is, w5.value-field-1-is)
+        | inr w3 ↦ inr (omega k.if-len-lt3.is, omega w3.if-len-ge5.is, w3.value-field-0-is, w3.value-field-1-is)
+      ] in
+    let lv0 = lut_lookup k.element-key.value k.element-value.value k.ranges-key.value k.element-value.is in
+    let lv1 = lut_lookup k.element-key-2.value k.element-value-2.value k.ranges-key-2.value k.element-value-2.is in
+    let d0_pos : 0 < base62_digit_value k.element-key.value = omega (k.if-first-eq0.is, lv0) in
+    let d0_lt : base62_digit_value k.element-key.value < 62 = omega (k.if-first-ge62.is, lv0) in
+    let d1_bad : 62 ≤ base62_digit_value k.element-key-2.value = omega (k.if-d-ge62-else-mid_len-le10.is, lv1) in
+    let sl_i = slice_cons k.args.key.now k.if-len-ge5.value-field-0 10 k.scan_long.i k.element-key-2.value
+                 k.scan_long-test.is k.element-key-2.is in
+    let acc9_none : decode_base62_acc k.element-value.value (take 9 (drop (k.if-len-ge5.value-field-0 + 1) k.args.key.now)) ≡ None =
+      sym inv.6 ∙ ap (decode_base62_acc k.scan_long.id) sl_i ∙ decode_acc_step_bad k.scan_long.id k.element-key-2.value (take (10 - (k.scan_long.i + 1)) (drop (k.if-len-ge5.value-field-0 + (k.scan_long.i + 1)) k.args.key.now)) d1_bad in
+    let split : take (k.if-len-ge5.value-field-1 - 1) (drop (k.if-len-ge5.value-field-0 + 1) k.args.key.now)
+                ≡ take 9 (drop (k.if-len-ge5.value-field-0 + 1) k.args.key.now)
+                  ++ take ((k.if-len-ge5.value-field-1 - 1) - 9) (drop 9 (drop (k.if-len-ge5.value-field-0 + 1) k.args.key.now)) =
+      take_split 9 (k.if-len-ge5.value-field-1 - 1) (drop (k.if-len-ge5.value-field-0 + 1) k.args.key.now) (omega inv.2) in
+    let sl0 = slice_head k.args.key.now k.if-len-ge5.value-field-0 k.if-len-ge5.value-field-1 k.element-key.value
+                (omega inv.2) k.element-key.is in
+    let dec = ap decode_base62_digits sl0
+              ∙ decode_digits_cons_ok k.element-key.value (take (k.if-len-ge5.value-field-1 - 1) (drop (k.if-len-ge5.value-field-0 + 1) k.args.key.now)) d0_pos d0_lt
+              ∙ ap (λ x. decode_base62_acc x (take (k.if-len-ge5.value-field-1 - 1) (drop (k.if-len-ge5.value-field-0 + 1) k.args.key.now))) (sym lv0)
+              ∙ ap (decode_base62_acc k.element-value.value) split
+              ∙ decode_acc_none_append k.element-value.value (take 9 (drop (k.if-len-ge5.value-field-0 + 1) k.args.key.now)) (take ((k.if-len-ge5.value-field-1 - 1) - 9) (drop 9 (drop (k.if-len-ge5.value-field-0 + 1) k.args.key.now))) acc9_none in
+    parse_spec_none_eq (parse_short_key_spec k.args.key.now)
+      (parse_spec_none_of_decode_none k.args.key.now k.len-len.result k.if-len-ge5.value-field-0 k.if-len-ge5.value-field-1
+        (sym k.len-len.ensures.value) shape dec)
+      refl
+
+pub short_key-parse_short_key-scan_long-preserved : short_key-parse_short_key-scan_long-preserved-goal
+short_key-parse_short_key-scan_long-preserved k =
+    let inv = k.scan_long.invariant in
+    let b = k.element-key-2.value in
+    let d = k.element-value-2.value in
+    let lv = lut_lookup b d k.ranges-key-2.value k.element-value-2.is in
+    let d_lt : base62_digit_value b < 62 = omega (k.if-d-ge62-else-mid_len-le10.is, lv) in
+    let p_le9 : 62 ^ k.scan_long.i ≤ 62 ^ 9 = pow62_mono k.scan_long.i 9 (omega k.scan_long-test.is) in
+    let id_next_lt : k.id-2.result < 62 ^ k.i.result =
+      let si : k.scan_long.i + 1 ≡ suc k.scan_long.i = omega in
+      let p_eq : 62 ^ k.i.result ≡ 62 * (62 ^ k.scan_long.i) = ap (λ x. 62 ^ x) (k.i.is ∙ si) ∙ pow-succ' 62 k.scan_long.i in
+      omega (k.id-2.is, k.i.is, inv.4, lv, d_lt, p_eq) in
+    let next_le : k.scan_long.id * 62 + base62_digit_value b ≤ I64_MAX =
+      omega (inv.4, p_le9, d_lt) in
+    let sl = slice_cons k.args.key.now k.if-len-ge5.value-field-0 10 k.scan_long.i b
+               k.scan_long-test.is k.element-key-2.is in
+    let acc_eq : decode_base62_acc k.id-2.result (take (10 - k.i.result) (drop (k.if-len-ge5.value-field-0 + k.i.result) k.args.key.now))
+                 ≡ decode_base62_acc k.element-value.value (take 9 (drop (k.if-len-ge5.value-field-0 + 1) k.args.key.now)) =
+      ap (λ j. decode_base62_acc k.id-2.result (take (10 - j) (drop (k.if-len-ge5.value-field-0 + j) k.args.key.now))) k.i.is
+      ∙ ap (λ x. decode_base62_acc x (take (10 - (k.scan_long.i + 1)) (drop (k.if-len-ge5.value-field-0 + (k.scan_long.i + 1)) k.args.key.now))) (k.id-2.is ∙ ap (λ v. k.scan_long.id * 62 + v) lv)
+      ∙ sym (decode_acc_step_ok k.scan_long.id b (take (10 - (k.scan_long.i + 1)) (drop (k.if-len-ge5.value-field-0 + (k.scan_long.i + 1)) k.args.key.now)) d_lt next_le)
+      ∙ sym (ap (decode_base62_acc k.scan_long.id) sl)
+      ∙ inv.6 in
+    (omega (k.i.is, inv.0),
+     omega (k.i.is, k.scan_long-test.is),
+     inv.2,
+     inv.3,
+     id_next_lt,
+     omega (k.id-2.is, inv.5),
+     acc_eq)
+
+pub short_key-parse_short_key-returns-then-last-ge62 : short_key-parse_short_key-returns-then-last-ge62-goal
+short_key-parse_short_key-returns-then-last-ge62 k =
+    let inv = k.scan_long.invariant in
+    let shape : ((5 ≤ k.len-len.result) × (k.len-len.result ≤ 15) × (k.if-len-ge5.value-field-0 ≡ 2) × (k.if-len-ge5.value-field-1 ≡ k.len-len.result - 4))
+                ⊎ ((3 ≤ k.len-len.result) × (k.len-len.result ≤ 4) × (k.if-len-ge5.value-field-0 ≡ 1) × (k.if-len-ge5.value-field-1 ≡ k.len-len.result - 2)) =
+      elim k.if-len-ge5.branch [
+        | inl w5 ↦ inl (omega w5.if-len-ge5.is, omega k.if-len-gt15.is, w5.value-field-0-is, w5.value-field-1-is)
+        | inr w3 ↦ inr (omega k.if-len-lt3.is, omega w3.if-len-ge5.is, w3.value-field-0-is, w3.value-field-1-is)
+      ] in
+    let lv0 = lut_lookup k.element-key.value k.element-value.value k.ranges-key.value k.element-value.is in
+    let lv_last = lut_lookup k.element-key-2.value k.element-value-2.value k.ranges-key-2.value k.element-value-2.is in
+    let d0_pos : 0 < base62_digit_value k.element-key.value = omega (k.if-first-eq0.is, lv0) in
+    let d0_lt : base62_digit_value k.element-key.value < 62 = omega (k.if-first-ge62.is, lv0) in
+    let last_bad : 62 ≤ base62_digit_value k.element-key-2.value = omega (k.if-last-ge62.is, lv_last) in
+    let rem_z : 10 - k.scan_long.i ≡ 0 = omega (inv.1, k.scan_long-test.is) in
+    let acc9_some : decode_base62_acc k.element-value.value (take 9 (drop (k.if-len-ge5.value-field-0 + 1) k.args.key.now)) ≡ Some k.scan_long.id =
+      sym inv.6 ∙ ap (λ n. decode_base62_acc k.scan_long.id (take n (drop (k.if-len-ge5.value-field-0 + k.scan_long.i) k.args.key.now))) rem_z in
+    let e_last_d : get_elem? (drop (k.if-len-ge5.value-field-0 + 1) k.args.key.now) 9 ≡ Some k.element-key-2.value =
+      let idx_eq : (k.if-len-ge5.value-field-0 + 1) + 9 ≡ k.if-len-ge5.value-field-0 + 10 = omega in
+      get_elem?_drop k.args.key.now (k.if-len-ge5.value-field-0 + 1) 9 k.element-key-2.value
+        (omega (inv.2, inv.3))
+        (ap (λ p. get_elem? k.args.key.now p) idx_eq ∙ k.element-key-2.is) in
+    let l_eq : k.if-len-ge5.value-field-1 - 1 ≡ 9 + 1 = omega inv.2 in
+    let tail_eq : take (k.if-len-ge5.value-field-1 - 1) (drop (k.if-len-ge5.value-field-0 + 1) k.args.key.now)
+                  ≡ take 9 (drop (k.if-len-ge5.value-field-0 + 1) k.args.key.now) ++ [ k.element-key-2.value ] =
+      ap (λ n. take n (drop (k.if-len-ge5.value-field-0 + 1) k.args.key.now)) l_eq
+      ∙ take_next (drop (k.if-len-ge5.value-field-0 + 1) k.args.key.now) 9 e_last_d in
+    let sl0 = slice_head k.args.key.now k.if-len-ge5.value-field-0 k.if-len-ge5.value-field-1 k.element-key.value
+                (omega inv.2) k.element-key.is in
+    let dec = ap decode_base62_digits sl0
+              ∙ decode_digits_cons_ok k.element-key.value (take (k.if-len-ge5.value-field-1 - 1) (drop (k.if-len-ge5.value-field-0 + 1) k.args.key.now)) d0_pos d0_lt
+              ∙ ap (λ x. decode_base62_acc x (take (k.if-len-ge5.value-field-1 - 1) (drop (k.if-len-ge5.value-field-0 + 1) k.args.key.now))) (sym lv0)
+              ∙ ap (decode_base62_acc k.element-value.value) tail_eq
+              ∙ decode_acc_snoc_none k.element-value.value (take 9 (drop (k.if-len-ge5.value-field-0 + 1) k.args.key.now)) k.element-key-2.value k.scan_long.id acc9_some last_bad in
+    parse_spec_none_eq (parse_short_key_spec k.args.key.now)
+      (parse_spec_none_of_decode_none k.args.key.now k.len-len.result k.if-len-ge5.value-field-0 k.if-len-ge5.value-field-1
+        (sym k.len-len.ensures.value) shape dec)
+      refl
+
+pub short_key-parse_short_key-returns-then-last-gt7 : short_key-parse_short_key-returns-then-last-gt7-goal
+short_key-parse_short_key-returns-then-last-gt7 k =
+    let inv = k.scan_long.invariant in
+    let shape : ((5 ≤ k.len-len.result) × (k.len-len.result ≤ 15) × (k.if-len-ge5.value-field-0 ≡ 2) × (k.if-len-ge5.value-field-1 ≡ k.len-len.result - 4))
+                ⊎ ((3 ≤ k.len-len.result) × (k.len-len.result ≤ 4) × (k.if-len-ge5.value-field-0 ≡ 1) × (k.if-len-ge5.value-field-1 ≡ k.len-len.result - 2)) =
+      elim k.if-len-ge5.branch [
+        | inl w5 ↦ inl (omega w5.if-len-ge5.is, omega k.if-len-gt15.is, w5.value-field-0-is, w5.value-field-1-is)
+        | inr w3 ↦ inr (omega k.if-len-lt3.is, omega w3.if-len-ge5.is, w3.value-field-0-is, w3.value-field-1-is)
+      ] in
+    let lv0 = lut_lookup k.element-key.value k.element-value.value k.ranges-key.value k.element-value.is in
+    let lv_last = lut_lookup k.element-key-2.value k.element-value-2.value k.ranges-key-2.value k.element-value-2.is in
+    let d0_pos : 0 < base62_digit_value k.element-key.value = omega (k.if-first-eq0.is, lv0) in
+    let d0_lt : base62_digit_value k.element-key.value < 62 = omega (k.if-first-ge62.is, lv0) in
+    let last_lt : base62_digit_value k.element-key-2.value < 62 = omega (k.if-last-ge62.is, lv_last) in
+    let ov : I64_MAX < k.scan_long.id * 62 + base62_digit_value k.element-key-2.value =
+      grind only (k.after-if-id-gt148764065110560900-else-mid_len-le10.branch, lv_last, last_lt) in
+    let rem_z : 10 - k.scan_long.i ≡ 0 = omega (inv.1, k.scan_long-test.is) in
+    let acc9_some : decode_base62_acc k.element-value.value (take 9 (drop (k.if-len-ge5.value-field-0 + 1) k.args.key.now)) ≡ Some k.scan_long.id =
+      sym inv.6 ∙ ap (λ n. decode_base62_acc k.scan_long.id (take n (drop (k.if-len-ge5.value-field-0 + k.scan_long.i) k.args.key.now))) rem_z in
+    let e_last_d : get_elem? (drop (k.if-len-ge5.value-field-0 + 1) k.args.key.now) 9 ≡ Some k.element-key-2.value =
+      let idx_eq : (k.if-len-ge5.value-field-0 + 1) + 9 ≡ k.if-len-ge5.value-field-0 + 10 = omega in
+      get_elem?_drop k.args.key.now (k.if-len-ge5.value-field-0 + 1) 9 k.element-key-2.value
+        (omega (inv.2, inv.3))
+        (ap (λ p. get_elem? k.args.key.now p) idx_eq ∙ k.element-key-2.is) in
+    let l_eq : k.if-len-ge5.value-field-1 - 1 ≡ 9 + 1 = omega inv.2 in
+    let tail_eq : take (k.if-len-ge5.value-field-1 - 1) (drop (k.if-len-ge5.value-field-0 + 1) k.args.key.now)
+                  ≡ take 9 (drop (k.if-len-ge5.value-field-0 + 1) k.args.key.now) ++ [ k.element-key-2.value ] =
+      ap (λ n. take n (drop (k.if-len-ge5.value-field-0 + 1) k.args.key.now)) l_eq
+      ∙ take_next (drop (k.if-len-ge5.value-field-0 + 1) k.args.key.now) 9 e_last_d in
+    let sl0 = slice_head k.args.key.now k.if-len-ge5.value-field-0 k.if-len-ge5.value-field-1 k.element-key.value
+                (omega inv.2) k.element-key.is in
+    let dec = ap decode_base62_digits sl0
+              ∙ decode_digits_cons_ok k.element-key.value (take (k.if-len-ge5.value-field-1 - 1) (drop (k.if-len-ge5.value-field-0 + 1) k.args.key.now)) d0_pos d0_lt
+              ∙ ap (λ x. decode_base62_acc x (take (k.if-len-ge5.value-field-1 - 1) (drop (k.if-len-ge5.value-field-0 + 1) k.args.key.now))) (sym lv0)
+              ∙ ap (decode_base62_acc k.element-value.value) tail_eq
+              ∙ decode_acc_snoc_overflow k.element-value.value (take 9 (drop (k.if-len-ge5.value-field-0 + 1) k.args.key.now)) k.element-key-2.value k.scan_long.id acc9_some last_lt ov in
+    parse_spec_none_eq (parse_short_key_spec k.args.key.now)
+      (parse_spec_none_of_decode_none k.args.key.now k.len-len.result k.if-len-ge5.value-field-0 k.if-len-ge5.value-field-1
+        (sym k.len-len.ensures.value) shape dec)
+      refl
+
+parse_spec_v1_some :
+    (key rk : List ℕ) (id : ℕ)
+    → 5 ≤ length key → length key ≤ 15
+    → take 2 key ++ drop (length key - 2) key ≡ rk
+    → all_base62 rk ≡ true
+    → decode_base62_digits (take (length key - 4) (drop 2 key)) ≡ Some id
+    → parse_short_key_spec key ≡ Some (id, rk)
+unfolding parse_short_key_spec
+parse_spec_v1_some key rk id h5 h15 hrk hok hdec =
+    let c1 : (leb 5 (length key) && leb (length key) 15) ≡ true = grind only (h5, h15) in
+    let rk_k = take 2 key ++ drop (length key - 2) key in
+    let dec_arm : Option (ℕ × List ℕ) = elim (decode_base62_digits (take (length key - 4) (drop 2 key))) [ | Some x ↦ Some (x, rk_k) | None ↦ None ] in
+    let leg_arm : Option (ℕ × List ℕ) =
+      cond (leb 3 (length key) && leb (length key) 4)
+        (cond (all_base62 (take 1 key ++ drop (length key - 1) key))
+          (elim (decode_base62_digits (take (length key - 2) (drop 1 key))) [ | Some x ↦ Some (x, take 1 key ++ drop (length key - 1) key) | None ↦ None ])
+          None)
+        None in
+    ap (λ b. cond b (cond (all_base62 rk_k) dec_arm None) leg_arm) c1
+    ∙ ap (λ b. cond b dec_arm None) (ap all_base62 hrk ∙ hok)
+    ∙ ap (λ d. elim d [ | Some x ↦ Some (x, rk_k) | None ↦ None ]) hdec
+    ∙ ap (λ r. Some (id, r)) hrk
+
+parse_spec_legacy_some :
+    (key rk : List ℕ) (id : ℕ)
+    → 3 ≤ length key → length key ≤ 4
+    → take 1 key ++ drop (length key - 1) key ≡ rk
+    → all_base62 rk ≡ true
+    → decode_base62_digits (take (length key - 2) (drop 1 key)) ≡ Some id
+    → parse_short_key_spec key ≡ Some (id, rk)
+unfolding parse_short_key_spec
+parse_spec_legacy_some key rk id h3 h4 hrk hok hdec =
+    let c1 : (leb 5 (length key) && leb (length key) 15) ≡ false = grind only h4 in
+    let c2 : (leb 3 (length key) && leb (length key) 4) ≡ true = grind only (h3, h4) in
+    let rk_k = take 1 key ++ drop (length key - 1) key in
+    let v1_arm : Option (ℕ × List ℕ) =
+      cond (all_base62 (take 2 key ++ drop (length key - 2) key))
+        (elim (decode_base62_digits (take (length key - 4) (drop 2 key))) [ | Some x ↦ Some (x, take 2 key ++ drop (length key - 2) key) | None ↦ None ])
+        None in
+    let dec_arm : Option (ℕ × List ℕ) = elim (decode_base62_digits (take (length key - 2) (drop 1 key))) [ | Some x ↦ Some (x, rk_k) | None ↦ None ] in
+    ap (λ b. cond b v1_arm (cond (leb 3 (length key) && leb (length key) 4) (cond (all_base62 rk_k) dec_arm None) None)) c1
+    ∙ ap (λ b. cond b (cond (all_base62 rk_k) dec_arm None) None) c2
+    ∙ ap (λ b. cond b dec_arm None) (ap all_base62 hrk ∙ hok)
+    ∙ ap (λ d. elim d [ | Some x ↦ Some (x, rk_k) | None ↦ None ]) hdec
+    ∙ ap (λ r. Some (id, r)) hrk
+
+valid_rk_from_len4 : (bs : List ℕ) → length bs ≡ 4 → all_base62 bs ≡ true → is_valid_rk_bytes bs ≡ true
+unfolding is_valid_rk_bytes
+valid_rk_from_len4 bs hl ok = grind only (hl, ok)
+
+valid_rk_from_len2 : (bs : List ℕ) → length bs ≡ 2 → all_base62 bs ≡ true → is_valid_rk_bytes bs ≡ true
+unfolding is_valid_rk_bytes
+valid_rk_from_len2 bs hl ok = grind only (hl, ok)
+
+pub short_key-parse_short_key-returns : short_key-parse_short_key-returns-goal
+short_key-parse_short_key-returns k =
+    let key = k.args.key.now in
+    let len = k.len-len.result in
+    let hl : length key ≡ len = sym k.len-len.ensures.value in
+    let ms = k.if-len-ge5.value-field-0 in
+    let mlen = k.if-len-ge5.value-field-1 in
+    let rk_val = k.if-len-ge5.value-field-2 in
+    let rk_bs : List ℕ = elim rk_val [ V1 bs ↦ bs | Legacy bs ↦ bs ] in
+    let lv0 = lut_lookup k.element-key.value k.element-value.value k.ranges-key.value k.element-value.is in
+    let d0_pos : 0 < base62_digit_value k.element-key.value = omega (k.if-first-eq0.is, lv0) in
+    let d0_lt : base62_digit_value k.element-key.value < 62 = omega (k.if-first-ge62.is, lv0) in
+    let mpos : 1 ≤ mlen =
+      elim k.if-len-ge5.branch [
+        | inl w5 ↦ omega (w5.if-len-ge5.is, w5.value-field-1-is)
+        | inr w3 ↦ omega (k.if-len-lt3.is, w3.value-field-1-is)
+      ] in
+    let sl0 = slice_head key ms mlen k.element-key.value mpos k.element-key.is in
+    let dec_id : (decode_base62_digits (take mlen (drop ms key)) ≡ Some k.if-mid_len-le10.id)
+                 × ((mlen ≤ 2) → k.if-mid_len-le10.id ≤ LEGACY_ID_MAX) =
+      elim k.if-mid_len-le10.branch [
+        | inl ws ↦
+            let inv = ws.scan_short.invariant in
+            let rem_z : mlen - ws.scan_short.i ≡ 0 = omega (inv.1, ws.scan_short-test.is) in
+            let acc_some : decode_base62_acc k.element-value.value (take (mlen - 1) (drop (ms + 1) key)) ≡ Some ws.scan_short.id =
+              sym inv.6 ∙ ap (λ n. decode_base62_acc ws.scan_short.id (take n (drop (ms + ws.scan_short.i) key))) rem_z in
+            let dec = ap decode_base62_digits sl0
+                      ∙ decode_digits_cons_ok k.element-key.value (take (mlen - 1) (drop (ms + 1) key)) d0_pos d0_lt
+                      ∙ ap (λ x. decode_base62_acc x (take (mlen - 1) (drop (ms + 1) key))) (sym lv0)
+                      ∙ acc_some
+                      ∙ ap Some (sym ws.id-is) in
+            let leg : (mlen ≤ 2) → k.if-mid_len-le10.id ≤ LEGACY_ID_MAX =
+              λ hm2.
+                let i_le2 : ws.scan_short.i ≤ 2 = omega (inv.1, hm2) in
+                let p_le2 : 62 ^ ws.scan_short.i ≤ 62 ^ 2 = pow62_mono ws.scan_short.i 2 i_le2 in
+                omega (ws.id-is, inv.4, p_le2) in
+            (dec, leg)
+        | inr wl ↦
+            let inv = wl.scan_long.invariant in
+            let lv_last = lut_lookup wl.element-key-2.value wl.element-value-2.value wl.ranges-key-2.value wl.element-value-2.is in
+            let last_lt : base62_digit_value wl.element-key-2.value < 62 = omega (wl.if-last-ge62.is, lv_last) in
+            let next_le : wl.scan_long.id * 62 + base62_digit_value wl.element-key-2.value ≤ I64_MAX =
+              elim wl.not-then-id-eq148764065110560900.branch [
+                | inl wn ↦ omega (wl.if-id-gt148764065110560900.is, wn.if-id-eq148764065110560900.is, last_lt)
+                | inr we ↦ omega (we.if-id-eq148764065110560900.is, we.if-last-gt7.is, lv_last)
+              ] in
+            let rem_z : 10 - wl.scan_long.i ≡ 0 = omega (inv.1, wl.scan_long-test.is) in
+            let acc9_some : decode_base62_acc k.element-value.value (take 9 (drop (ms + 1) key)) ≡ Some wl.scan_long.id =
+              sym inv.6 ∙ ap (λ n. decode_base62_acc wl.scan_long.id (take n (drop (ms + wl.scan_long.i) key))) rem_z in
+            let idx_eq : (ms + 1) + 9 ≡ ms + 10 = omega in
+            let e_last_d : get_elem? (drop (ms + 1) key) 9 ≡ Some wl.element-key-2.value =
+              get_elem?_drop key (ms + 1) 9 wl.element-key-2.value
+                (omega (inv.2, inv.3))
+                (ap (λ p. get_elem? key p) idx_eq ∙ wl.element-key-2.is) in
+            let l_eq : mlen - 1 ≡ 9 + 1 = omega inv.2 in
+            let tail_eq : take (mlen - 1) (drop (ms + 1) key) ≡ take 9 (drop (ms + 1) key) ++ [ wl.element-key-2.value ] =
+              ap (λ n. take n (drop (ms + 1) key)) l_eq
+              ∙ take_next (drop (ms + 1) key) 9 e_last_d in
+            let id_eq : wl.scan_long.id * 62 + base62_digit_value wl.element-key-2.value ≡ k.if-mid_len-le10.id =
+              ap (λ v. wl.scan_long.id * 62 + v) (sym lv_last) ∙ sym wl.id-2.is ∙ sym wl.id-is in
+            let dec = ap decode_base62_digits sl0
+                      ∙ decode_digits_cons_ok k.element-key.value (take (mlen - 1) (drop (ms + 1) key)) d0_pos d0_lt
+                      ∙ ap (λ x. decode_base62_acc x (take (mlen - 1) (drop (ms + 1) key))) (sym lv0)
+                      ∙ ap (decode_base62_acc k.element-value.value) tail_eq
+                      ∙ decode_acc_snoc_ok k.element-value.value (take 9 (drop (ms + 1) key)) wl.element-key-2.value wl.scan_long.id acc9_some last_lt next_le
+                      ∙ ap Some id_eq in
+            (dec, λ hm2. absurd (omega (inv.2, hm2)))
+      ] in
+    let bnd = decode_digits_bounds (take mlen (drop ms key)) k.if-mid_len-le10.id dec_id.0 in
+    let packed : (parse_short_key_spec key ≡ Some (k.if-mid_len-le10.id, rk_bs))
+                 × ValidRandomKey rk_bs
+                 × ((length rk_bs ≡ 2) → k.if-mid_len-le10.id ≤ LEGACY_ID_MAX) =
+      elim k.if-len-ge5.branch [
+        | inl w5 ↦
+            let h5 : 5 ≤ length key = omega (hl, w5.if-len-ge5.is) in
+            let h15 : length key ≤ 15 = omega (hl, k.if-len-gt15.is) in
+            let b0 = w5.element-key.value in
+            let b1 = w5.element-key-2.value in
+            let b2 = w5.element-key-3.value in
+            let b3 = w5.element-key-4.value in
+            let v0 = w5.element-value.value in
+            let v1 = w5.element-value-2.value in
+            let v2 = w5.element-value-3.value in
+            let v3 = w5.element-value-4.value in
+            let hrk = extract_v1_rk key len w5.end.result b0 b1 b2 b3 hl w5.if-len-ge5.is w5.end.is
+                        w5.element-key.is w5.element-key-2.is w5.element-key-3.is w5.element-key-4.is in
+            let hrk' : take 2 key ++ drop (length key - 2) key ≡ [ b0, b1, b2, b3 ] =
+              ap (λ n. take 2 key ++ drop (n - 2) key) hl ∙ hrk in
+            let lv0' = lut_lookup b0 v0 w5.ranges-b0.b0 w5.element-value.is in
+            let lv1' = lut_lookup b1 v1 w5.ranges-b1.b1 w5.element-value-2.is in
+            let lv2' = lut_lookup b2 v2 w5.ranges-b2.b2 w5.element-value-3.is in
+            let lv3' = lut_lookup b3 v3 w5.ranges-b3.b3 w5.element-value-4.is in
+            let z : bit_and (bit_or (bit_or (bit_or v0 v1) v2) v3) 128 ≡ 0 =
+              grind only (w5.ok.is, w5.if-not-ok.is) in
+            let ok4 : all_base62 [ b0, b1, b2, b3 ] ≡ true =
+              (rk_ok4_iff b0 b1 b2 b3 v0 v1 v2 v3
+                 w5.ranges-b0.b0 w5.ranges-b1.b1 w5.ranges-b2.b2 w5.ranges-b3.b3
+                 lv0' lv1' lv2' lv3').0 z in
+            let hdec' : decode_base62_digits (take (length key - 4) (drop 2 key)) ≡ Some k.if-mid_len-le10.id =
+              ap (λ n. decode_base62_digits (take (n - 4) (drop 2 key))) hl
+              ∙ ap (λ m. decode_base62_digits (take m (drop 2 key))) (sym w5.value-field-1-is)
+              ∙ ap (λ p. decode_base62_digits (take mlen (drop p key))) (sym w5.value-field-0-is)
+              ∙ dec_id.0 in
+            let rk_eq : rk_bs ≡ [ b0, b1, b2, b3 ] =
+              ap (λ r. elim r [ V1 bs ↦ bs | Legacy bs ↦ bs ]) w5.value-field-2-is in
+            let ps = parse_spec_v1_some key [ b0, b1, b2, b3 ] k.if-mid_len-le10.id h5 h15 hrk' ok4 hdec' in
+            (ps ∙ ap (λ r. Some (k.if-mid_len-le10.id, r)) (sym rk_eq),
+             subst ValidRandomKey (sym rk_eq) (valid_rk_from_len4 [ b0, b1, b2, b3 ] refl ok4),
+             λ h2. absurd (omega (ap length rk_eq, h2, lengths)))
+        | inr w3 ↦
+            let h3 : 3 ≤ length key = omega (hl, k.if-len-lt3.is) in
+            let h4 : length key ≤ 4 = omega (hl, w3.if-len-ge5.is) in
+            let b0 = w3.element-key.value in
+            let b1 = w3.element-key-2.value in
+            let v0 = w3.element-value.value in
+            let v1 = w3.element-value-2.value in
+            let t1 : take 1 key ≡ [ b0 ] = take_next key 0 w3.element-key.is in
+            let e1 : get_elem? key (len - 1) ≡ Some b1 = ap (λ p. get_elem? key p) (sym w3.end.is) ∙ w3.element-key-2.is in
+            let p_end : (len - 1) + 1 ≡ len = omega k.if-len-lt3.is in
+            let d1 : drop (len - 1) key ≡ [ b1 ] =
+              drop_next key (len - 1) e1 ∙ ap (λ xs. b1 ∷ xs) (ap (λ m. drop m key) p_end ∙ drop_of_length-le key (omega hl)) in
+            let hrk' : take 1 key ++ drop (length key - 1) key ≡ [ b0, b1 ] =
+              ap (λ n. take 1 key ++ drop (n - 1) key) hl
+              ∙ ap (λ xs. xs ++ drop (len - 1) key) t1
+              ∙ ap (λ ys. [ b0 ] ++ ys) d1 in
+            let lv0' = lut_lookup b0 v0 w3.ranges-b0.b0 w3.element-value.is in
+            let lv1' = lut_lookup b1 v1 w3.ranges-b1.b1 w3.element-value-2.is in
+            let z : bit_and (bit_or v0 v1) 128 ≡ 0 =
+              grind only (w3.ok.is, w3.if-not-ok-else-len-ge5.is) in
+            let ok2 : all_base62 [ b0, b1 ] ≡ true =
+              (rk_ok2_iff b0 b1 v0 v1 w3.ranges-b0.b0 w3.ranges-b1.b1 lv0' lv1').0 z in
+            let hdec' : decode_base62_digits (take (length key - 2) (drop 1 key)) ≡ Some k.if-mid_len-le10.id =
+              ap (λ n. decode_base62_digits (take (n - 2) (drop 1 key))) hl
+              ∙ ap (λ m. decode_base62_digits (take m (drop 1 key))) (sym w3.value-field-1-is)
+              ∙ ap (λ p. decode_base62_digits (take mlen (drop p key))) (sym w3.value-field-0-is)
+              ∙ dec_id.0 in
+            let rk_eq : rk_bs ≡ [ b0, b1 ] =
+              ap (λ r. elim r [ V1 bs ↦ bs | Legacy bs ↦ bs ]) w3.value-field-2-is in
+            let ps = parse_spec_legacy_some key [ b0, b1 ] k.if-mid_len-le10.id h3 h4 hrk' ok2 hdec' in
+            (ps ∙ ap (λ r. Some (k.if-mid_len-le10.id, r)) (sym rk_eq),
+             subst ValidRandomKey (sym rk_eq) (valid_rk_from_len2 [ b0, b1 ] refl ok2),
+             λ _. dec_id.1 (omega (w3.value-field-1-is, w3.if-len-ge5.is)))
+      ] in
+    parse_spec_some_eq (parse_short_key_spec key) (k.if-mid_len-le10.id, rk_bs) packed.0
+      (refl, refl, packed.1, omega bnd.0, bnd.1, packed.2)
+
+pub short_key-encode_short_key_into-returns-then-not-ok : short_key-encode_short_key_into-returns-then-not-ok-goal
+short_key-encode_short_key_into-returns-then-not-ok k =
+    let bs = k.in-V1.field-0 in
+    let b0 = k.element-b.value in
+    let b1 = k.element-b-2.value in
+    let b2 = k.element-b-3.value in
+    let b3 = k.element-b-4.value in
+    let v0 = k.element-value.value in
+    let v1 = k.element-value-2.value in
+    let v2 = k.element-value-3.value in
+    let v3 = k.element-value-4.value in
+    let bs_eq : bs ≡ [ b0, b1, b2, b3 ] =
+      list_len4_eq bs b0 b1 b2 b3 k.ranges-rk-field-0.b-length
+        k.element-b.is k.element-b-2.is k.element-b-3.is k.element-b-4.is in
+    let lv0 = lut_lookup b0 v0 k.ranges-b.value k.element-value.is in
+    let lv1 = lut_lookup b1 v1 k.ranges-b-2.value k.element-value-2.is in
+    let lv2 = lut_lookup b2 v2 k.ranges-b-3.value k.element-value-3.is in
+    let lv3 = lut_lookup b3 v3 k.ranges-b-4.value k.element-value-4.is in
+    let hne : ¬ (bit_and (bit_or (bit_or (bit_or v0 v1) v2) v3) 128 ≡ 0) =
+      grind only (k.ok.is, k.if-not-ok.is) in
+    let iff4 = rk_ok4_iff b0 b1 b2 b3 v0 v1 v2 v3
+                 k.ranges-b.value k.ranges-b-2.value k.ranges-b-3.value k.ranges-b-4.value
+                 lv0 lv1 lv2 lv3 in
+    let hbad : all_base62 bs ≡ false =
+      ap all_base62 bs_eq
+      ∙ elim (all_base62 [ b0, b1, b2, b3 ]) as (λ b. (all_base62 [ b0, b1, b2, b3 ] ≡ b) → all_base62 [ b0, b1, b2, b3 ] ≡ false) [
+          | true ↦ λ ht. absurd (hne (iff4.1 ht))
+          | false ↦ λ hf. hf
+        ] refl in
+    let enc_none : encode_short_key_spec k.id_u64.result bs ≡ None =
+      short_key_encode_bad_rk k.id_u64.result bs hbad in
+    grind only (k.if-id-le0.is, k.id_u64.is, k.in-V1.is, enc_none)
+
+pub short_key-encode_short_key_into-returns-then-not-ok-2 : short_key-encode_short_key_into-returns-then-not-ok-2-goal
+short_key-encode_short_key_into-returns-then-not-ok-2 k =
+    let bs = k.in-Legacy.field-0 in
+    let b0 = k.element-b.value in
+    let b1 = k.element-b-2.value in
+    let v0 = k.element-value.value in
+    let v1 = k.element-value-2.value in
+    let bs_eq : bs ≡ [ b0, b1 ] =
+      list_len2_eq bs b0 b1 k.ranges-rk-field-0.b-length k.element-b.is k.element-b-2.is in
+    let lv0 = lut_lookup b0 v0 k.ranges-b.value k.element-value.is in
+    let lv1 = lut_lookup b1 v1 k.ranges-b-2.value k.element-value-2.is in
+    let hne : ¬ (bit_and (bit_or v0 v1) 128 ≡ 0) =
+      grind only (k.ok.is, k.if-not-ok-in-Legacy.is) in
+    let hbad : all_base62 bs ≡ false =
+      ap all_base62 bs_eq
+      ∙ elim (all_base62 [ b0, b1 ]) as (λ b. (all_base62 [ b0, b1 ] ≡ b) → all_base62 [ b0, b1 ] ≡ false) [
+          | true ↦ λ ht. absurd (hne ((rk_ok2_iff b0 b1 v0 v1 k.ranges-b.value k.ranges-b-2.value lv0 lv1).1 ht))
+          | false ↦ λ hf. hf
+        ] refl in
+    let enc_none : encode_short_key_spec k.id_u64.result bs ≡ None =
+      short_key_encode_bad_rk k.id_u64.result bs hbad in
+    grind only (k.if-id-le0.is, k.id_u64.is, k.in-Legacy.is, enc_none)
+
+pub short_key-encode_short_key_into-div_digits-init : short_key-encode_short_key_into-div_digits-init-goal
+short_key-encode_short_key_into-div_digits-init k =
+    let rk_bs : List ℕ = elim k.args.rk [ V1 bs ↦ bs | Legacy bs ↦ bs ] in
+    let info : (k.match-rk.value-field-0 ≡ eqb (length rk_bs) 4)
+               × (is_valid_rk_bytes rk_bs ≡ true)
+               × (k.match-rk.value-field-0 ≡ false → k.id_u64.result ≤ LEGACY_ID_MAX) =
+      elim k.match-rk.branch [
+        | inl wr ↦
+            let bs = wr.in-V1.field-0 in
+            let b0 = wr.element-b.value in
+            let b1 = wr.element-b-2.value in
+            let b2 = wr.element-b-3.value in
+            let b3 = wr.element-b-4.value in
+            let v0 = wr.element-value.value in
+            let v1 = wr.element-value-2.value in
+            let v2 = wr.element-value-3.value in
+            let v3 = wr.element-value-4.value in
+            let bs_eq : bs ≡ [ b0, b1, b2, b3 ] =
+              list_len4_eq bs b0 b1 b2 b3 wr.ranges-rk-field-0.b-length
+                wr.element-b.is wr.element-b-2.is wr.element-b-3.is wr.element-b-4.is in
+            let lv0 = lut_lookup b0 v0 wr.ranges-b.value wr.element-value.is in
+            let lv1 = lut_lookup b1 v1 wr.ranges-b-2.value wr.element-value-2.is in
+            let lv2 = lut_lookup b2 v2 wr.ranges-b-3.value wr.element-value-3.is in
+            let lv3 = lut_lookup b3 v3 wr.ranges-b-4.value wr.element-value-4.is in
+            let z : bit_and (bit_or (bit_or (bit_or v0 v1) v2) v3) 128 ≡ 0 =
+              grind only (wr.ok.is, wr.if-not-ok.is) in
+            let ok4 : all_base62 bs ≡ true =
+              ap all_base62 bs_eq
+              ∙ (rk_ok4_iff b0 b1 b2 b3 v0 v1 v2 v3
+                   wr.ranges-b.value wr.ranges-b-2.value wr.ranges-b-3.value wr.ranges-b-4.value
+                   lv0 lv1 lv2 lv3).0 z in
+            let rk_eq : rk_bs ≡ bs = ap (λ r. elim r [ V1 xs ↦ xs | Legacy xs ↦ xs ]) wr.in-V1.is in
+            (wr.value-field-0-is ∙ grind only (rk_eq, wr.ranges-rk-field-0.b-length),
+             ap is_valid_rk_bytes rk_eq ∙ valid_rk_from_len4 bs wr.ranges-rk-field-0.b-length ok4,
+             λ hf. absurd (grind only (wr.value-field-0-is, hf)))
+        | inr wr ↦
+            let bs = wr.in-Legacy.field-0 in
+            let b0 = wr.element-b.value in
+            let b1 = wr.element-b-2.value in
+            let v0 = wr.element-value.value in
+            let v1 = wr.element-value-2.value in
+            let bs_eq : bs ≡ [ b0, b1 ] =
+              list_len2_eq bs b0 b1 wr.ranges-rk-field-0.b-length wr.element-b.is wr.element-b-2.is in
+            let lv0 = lut_lookup b0 v0 wr.ranges-b.value wr.element-value.is in
+            let lv1 = lut_lookup b1 v1 wr.ranges-b-2.value wr.element-value-2.is in
+            let z : bit_and (bit_or v0 v1) 128 ≡ 0 =
+              grind only (wr.ok.is, wr.if-not-ok-in-Legacy.is) in
+            let ok2 : all_base62 bs ≡ true =
+              ap all_base62 bs_eq
+              ∙ (rk_ok2_iff b0 b1 v0 v1 wr.ranges-b.value wr.ranges-b-2.value lv0 lv1).0 z in
+            let rk_eq : rk_bs ≡ bs = ap (λ r. elim r [ V1 xs ↦ xs | Legacy xs ↦ xs ]) wr.in-Legacy.is in
+            (wr.value-field-0-is ∙ grind only (rk_eq, wr.ranges-rk-field-0.b-length),
+             ap is_valid_rk_bytes rk_eq ∙ valid_rk_from_len2 bs wr.ranges-rk-field-0.b-length ok2,
+             λ _. wr.if-id_u64-gt3843.is)
+      ] in
+    let id_le_max : k.id_u64.result ≤ I64_MAX =
+      grind only (k.if-id-le0.is, k.id_u64.is, k.ranges.id) in
+    let l11 : length (replicate 11 0) ≤ 11 = omega lengths in
+    (omega,
+     omega (k.if-id-le0.is, k.id_u64.is),
+     id_le_max,
+     info.0, info.1, info.2,
+     omega id_le_max,
+     ap (encode_base62_fuel 11 k.id_u64.result) (drop_of_length-le (replicate 11 0) {i = 11} l11))
+
+pub short_key-encode_short_key_into-div_digits-preserved : short_key-encode_short_key_into-div_digits-preserved-goal
+short_key-encode_short_key_into-div_digits-preserved k =
+    let inv = k.div_digits.invariant in
+    let st = k.div_digits.start in
+    let st' = k.start.result in
+    let rem = k.rem.result in
+    let ch = k.element-value.value in
+    let digs = k.div_digits.digits in
+    let ch_eq : ch ≡ base62_digit_char (k.div_digits.val % 62) =
+      alpha_lookup rem ch (omega k.rem.is) k.element-value.is
+      ∙ ap base62_digit_char k.rem.is in
+    let pz : st' + 0 ≡ st' = omega in
+    let p1 : st' + 1 ≡ st = omega (k.start.is, k.if-start-gt0.is) in
+    let drp_eq : drop st' (set digs st' ch) ≡ ch ∷ drop st digs =
+      ap (λ p. drop st' (set digs p ch)) (sym pz)
+      ∙ drop-set-add st' digs 0 ch
+      ∙ ap (λ xs. set xs 0 ch) (drop_next digs st' k.element-digits.is)
+      ∙ ap (λ p. ch ∷ drop p digs) p1 in
+    let s_eq : st ≡ suc st' = omega (k.start.is, k.if-start-gt0.is) in
+    let p_eq : 62 ^ st ≡ 62 * (62 ^ st') =
+      ap (λ n. 62 ^ n) s_eq ∙ pow-succ' 62 st' in
+    let val_lt : k.val.result < 62 ^ st' =
+      omega (k.val.is, inv.6, p_eq) in
+    let enc_eq : encode_base62_fuel st' k.val.result (drop st' (set digs st' ch))
+                 ≡ encode_base62_fuel 11 k.id_u64.result [] =
+      ap (λ v. encode_base62_fuel st' v (drop st' (set digs st' ch))) k.val.is
+      ∙ ap (λ xs. encode_base62_fuel st' (k.div_digits.val / 62) xs) (drp_eq ∙ ap (λ c. c ∷ drop st digs) ch_eq)
+      ∙ ap (λ n. encode_base62_fuel n (k.div_digits.val / 62) (base62_digit_char (k.div_digits.val % 62) ∷ drop st digs)) k.start.is
+      ∙ sym (encode_fuel_step st k.div_digits.val (drop st digs) k.if-start-gt0.is k.if-val-gt0.is)
+      ∙ inv.7 in
+    (omega (k.start.is, inv.0),
+     inv.1, inv.2, inv.3, inv.4, inv.5, val_lt, enc_eq)
+
+pub short_key-encode_short_key_into-copy_digits-init : short_key-encode_short_key_into-copy_digits-init-goal
+short_key-encode_short_key_into-copy_digits-init k =
+    let inv = k.div_digits.invariant in
+    let val0 : k.div_digits.val ≡ 0 =
+      elim k.not-then-val-gt0.branch [
+        | inl w ↦ omega w.if-val-gt0.is
+        | inr w ↦
+            let sz : k.div_digits.start ≡ 0 = omega w.if-start-gt0.is in
+            let vlt1 : k.div_digits.val < 62 ^ 0 = subst (λ n. k.div_digits.val < 62 ^ n) sz inv.6 in
+            absurd (omega (w.if-val-gt0.is, vlt1))
+      ] in
+    let cur_rk : (k.if-is_v1.cursor ≡ cond k.match-rk.value-field-0 2 1)
+                 × (take (cond k.match-rk.value-field-0 2 1) k.if-is_v1.out
+                    ≡ take (cond k.match-rk.value-field-0 2 1) (elim k.args.rk [ V1 bs ↦ bs | Legacy bs ↦ bs ]))
+                 × ((j : ℕ) → k.if-is_v1.cursor ≤ j → j < 15 → get_or k.if-is_v1.out j 0 ≡ 0) =
+      elim k.if-is_v1.branch [
+        | inl wi ↦
+            let p_eq : take 2 (elim k.args.rk [ V1 bs ↦ bs | Legacy bs ↦ bs ]) ≡ [ k.match-rk.value-field-1, k.match-rk.value-field-2 ] =
+              elim k.match-rk.branch [
+                | inl wr ↦
+                    let b_eq : wr.in-V1.field-0 ≡ [ wr.element-b.value, wr.element-b-2.value, wr.element-b-3.value, wr.element-b-4.value ] =
+                      list_len4_eq wr.in-V1.field-0 wr.element-b.value wr.element-b-2.value wr.element-b-3.value wr.element-b-4.value
+                        wr.ranges-rk-field-0.b-length wr.element-b.is wr.element-b-2.is wr.element-b-3.is wr.element-b-4.is in
+                    ap (λ r. take 2 (elim r [ V1 bs ↦ bs | Legacy bs ↦ bs ])) wr.in-V1.is
+                    ∙ ap (take 2) b_eq
+                    ∙ ap (λ x. [ x, wr.element-b-2.value ]) (sym wr.value-field-1-is)
+                    ∙ ap (λ y. [ k.match-rk.value-field-1, y ]) (sym wr.value-field-2-is)
+                | inr wr ↦ absurd (grind only (wi.if-is_v1.is, wr.value-field-0-is))
+              ] in
+            let o1 = set (replicate 15 0) 0 k.match-rk.value-field-1 in
+            let o2 = set o1 1 k.match-rk.value-field-2 in
+            let t2 : take 2 o2 ≡ [ k.match-rk.value-field-1, k.match-rk.value-field-2 ] =
+              written_next o1 1 k.match-rk.value-field-2 (omega lengths)
+              ∙ ap (λ xs. xs ++ [ k.match-rk.value-field-2 ]) (written_next (replicate 15 0) 0 k.match-rk.value-field-1 (omega lengths)) in
+            (wi.cursor-is ∙ ap (λ b. cond b 2 1) (sym wi.if-is_v1.is),
+             subst (λ b. take (cond b 2 1) k.if-is_v1.out ≡ take (cond b 2 1) (elim k.args.rk [ V1 bs ↦ bs | Legacy bs ↦ bs ])) (sym wi.if-is_v1.is)
+               (ap (take 2) wi.out-is ∙ t2 ∙ sym p_eq),
+             λ j hj h15.
+               ap (λ xs. get_or xs j 0) wi.out-is
+               ∙ get_or-set-ne o1 1 j k.match-rk.value-field-2 0 (omega (wi.cursor-is, hj))
+               ∙ get_or-set-ne (replicate 15 0) 0 j k.match-rk.value-field-1 0 (omega (wi.cursor-is, hj))
+               ∙ get_or-replicate 0 0 15 h15)
+        | inr wi ↦
+            let p_eq : take 1 (elim k.args.rk [ V1 bs ↦ bs | Legacy bs ↦ bs ]) ≡ [ k.match-rk.value-field-1 ] =
+              elim k.match-rk.branch [
+                | inl wr ↦ absurd (grind only (wi.if-is_v1.is, wr.value-field-0-is))
+                | inr wr ↦
+                    let b_eq : wr.in-Legacy.field-0 ≡ [ wr.element-b.value, wr.element-b-2.value ] =
+                      list_len2_eq wr.in-Legacy.field-0 wr.element-b.value wr.element-b-2.value
+                        wr.ranges-rk-field-0.b-length wr.element-b.is wr.element-b-2.is in
+                    ap (λ r. take 1 (elim r [ V1 bs ↦ bs | Legacy bs ↦ bs ])) wr.in-Legacy.is
+                    ∙ ap (take 1) b_eq
+                    ∙ ap (λ x. [ x ]) (sym wr.value-field-1-is)
+              ] in
+            let o1 = set (replicate 15 0) 0 k.match-rk.value-field-1 in
+            let t1 : take 1 o1 ≡ [ k.match-rk.value-field-1 ] =
+              written_next (replicate 15 0) 0 k.match-rk.value-field-1 (omega lengths) in
+            (wi.cursor-is ∙ ap (λ b. cond b 2 1) (sym wi.if-is_v1.is),
+             subst (λ b. take (cond b 2 1) k.if-is_v1.out ≡ take (cond b 2 1) (elim k.args.rk [ V1 bs ↦ bs | Legacy bs ↦ bs ])) (sym wi.if-is_v1.is)
+               (ap (take 1) wi.out-is ∙ t1 ∙ sym p_eq),
+             λ j hj h15.
+               ap (λ xs. get_or xs j 0) wi.out-is
+               ∙ get_or-set-ne (replicate 15 0) 0 j k.match-rk.value-field-1 0 (omega (wi.cursor-is, hj))
+               ∙ get_or-replicate 0 0 15 h15)
+      ] in
+    let fit : k.if-is_v1.cursor + (k.dlen.result - 0) + cond k.match-rk.value-field-0 2 1 ≤ 15 =
+      elim k.match-rk.value-field-0 as (λ b. (k.if-is_v1.cursor ≡ cond b 2 1) → k.if-is_v1.cursor + (k.dlen.result - 0) + cond b 2 1 ≤ 15) [
+        | true ↦ λ hc. omega (hc, k.dlen.is, inv.0)
+        | false ↦ λ hc. omega (hc, k.dlen.is, inv.0)
+      ] cur_rk.0 in
+    (omega,
+     omega (k.dlen.is, inv.0),
+     omega (k.dlen.is, inv.0),
+     inv.1, inv.2, val0, inv.3, inv.4, inv.5,
+     omega cur_rk.0,
+     fit,
+     cur_rk.1,
+     refl,
+     cur_rk.2)
+
+pub short_key-encode_short_key_into-copy_digits-preserved : short_key-encode_short_key_into-copy_digits-preserved-goal
+short_key-encode_short_key_into-copy_digits-preserved k =
+    let inv = k.copy_digits.invariant in
+    let pfx = cond k.match-rk.value-field-0 2 1 in
+    let out = k.copy_digits.out in
+    let cur = k.copy_digits.cursor in
+    let i = k.copy_digits.i in
+    let ch = k.element-digits.value in
+    let out' = set out cur ch in
+    let pfx_le : pfx ≤ cur = omega inv.9 in
+    let h_pfx : take pfx out' ≡ take pfx (elim k.args.rk [ V1 bs ↦ bs | Legacy bs ↦ bs ]) =
+      take-set_of_le pfx out cur ch pfx_le ∙ inv.11 in
+    let e_dig : get_elem? (drop k.div_digits.start k.div_digits.digits) i ≡ Some ch =
+      get_elem?_drop k.div_digits.digits k.div_digits.start i ch
+        (omega (k.ranges-div_digits.digits-length, inv.2, k.copy_digits-test.is))
+        k.element-digits.is in
+    let h_drop : drop pfx out' ≡ set (drop pfx out) i ch =
+      ap (λ p. drop pfx (set out p ch)) inv.9 ∙ drop-set-add pfx out i ch in
+    let h_mid : take k.i.result (drop pfx out') ≡ take k.i.result (drop k.div_digits.start k.div_digits.digits) =
+      ap (λ n. take n (drop pfx out')) k.i.is
+      ∙ ap (take (i + 1)) h_drop
+      ∙ written_next (drop pfx out) i ch (omega (k.ranges-copy_digits.out-length, inv.9, inv.10, k.copy_digits-test.is, lengths))
+      ∙ ap (λ xs. xs ++ [ ch ]) inv.12
+      ∙ sym (take_next (drop k.div_digits.start k.div_digits.digits) i e_dig)
+      ∙ sym (ap (λ n. take n (drop k.div_digits.start k.div_digits.digits)) k.i.is) in
+    let h_zero : (j : ℕ) → k.cursor.result ≤ j → j < 15 → get_or out' j 0 ≡ 0 =
+      λ j hj h15.
+        get_or-set-ne out cur j ch 0 (omega (k.cursor.is, hj))
+        ∙ inv.13 j (omega (k.cursor.is, hj)) h15 in
+    (omega (k.i.is, k.copy_digits-test.is),
+     inv.1, inv.2, inv.3, inv.4, inv.5, inv.6, inv.7, inv.8,
+     omega (k.cursor.is, k.i.is, inv.9),
+     omega (k.cursor.is, k.i.is, inv.10, k.copy_digits-test.is),
+     h_pfx, h_mid, h_zero)
+
+pos_int_props :
+    (z : ℤ) (u : ℕ)
+    → pos 0 <ℤ z
+    → u ≡ positive_part z
+    → (ltb_ℤ (pos 0) z ≡ true) × (magnitude z ≡ u)
+pos_int_props (pos _) _ hlt hu = (grind only hlt, sym hu)
+pos_int_props (negsuc _) _ hlt _ = absurd (grind only hlt)
+
+encode_spec_v1_some :
+    (id : ℕ) (rk : List ℕ)
+    → 0 < id → id ≤ I64_MAX → is_valid_rk_bytes rk ≡ true → length rk ≡ 4
+    → encode_short_key_spec id rk ≡ Some (take 2 rk ++ encode_base62_digits id ++ drop 2 rk)
+unfolding encode_short_key_spec
+encode_spec_v1_some id rk hpos hle hok hl4 = grind only (hpos, hle, hok, hl4)
+
+encode_spec_legacy_some :
+    (id : ℕ) (rk : List ℕ)
+    → 0 < id → id ≤ LEGACY_ID_MAX → is_valid_rk_bytes rk ≡ true → length rk ≡ 2
+    → encode_short_key_spec id rk ≡ Some (take 1 rk ++ encode_base62_digits id ++ drop 1 rk)
+unfolding encode_short_key_spec I64_MAX LEGACY_ID_MAX
+encode_spec_legacy_some id rk hpos hle hok hl2 = grind only (hpos, hle, hok, hl2)
+
+encode_finish_v1 :
+    (out rk enc : List ℕ) (dlen cur s0 s1 : ℕ)
+    → length out ≡ 15
+    → cur ≡ 2 + dlen
+    → 1 ≤ dlen
+    → cur + 2 ≤ 15
+    → take 2 out ≡ take 2 rk
+    → take dlen (drop 2 out) ≡ enc
+    → drop 2 rk ≡ [ s0, s1 ]
+    → ((j : ℕ) → cur ≤ j → j < 15 → get_or out j 0 ≡ 0)
+    → (3 ≤ cur + 2)
+      × (cur + 2 ≤ 15)
+      × (take (cur + 2) (set (set out cur s0) (cur + 1) s1) ≡ take 2 rk ++ enc ++ drop 2 rk)
+      × ((j : ℕ) → cur + 2 ≤ j → j < 15 → get_or (set (set out cur s0) (cur + 1) s1) j 0 ≡ 0)
+encode_finish_v1 out rk enc dlen cur s0 s1 hl hc hd hfit hpfx hmid hsuf hzero =
+    let o1 = set out cur s0 in
+    let o2 = set o1 (cur + 1) s1 in
+    let c2 : cur + 2 ≡ (cur + 1) + 1 = omega in
+    let w_cur : take (cur + 2) o2 ≡ take cur out ++ [ s0, s1 ] =
+      ap (λ n. take n o2) c2
+      ∙ written_next o1 (cur + 1) s1 (omega (hl, hfit, lengths))
+      ∙ ap (λ xs. xs ++ [ s1 ]) (written_next out cur s0 (omega (hl, hfit)))
+      ∙ append_assoc (take cur out) [ s0 ] [ s1 ] in
+    let sub2 : (2 + dlen) - 2 ≡ dlen = omega in
+    let t_cur : take cur out ≡ take 2 rk ++ enc =
+      ap (λ n. take n out) hc
+      ∙ take_split 2 (2 + dlen) out omega
+      ∙ ap (λ xs. xs ++ take ((2 + dlen) - 2) (drop 2 out)) hpfx
+      ∙ ap (λ n. take 2 rk ++ take n (drop 2 out)) sub2
+      ∙ ap (λ xs. take 2 rk ++ xs) hmid in
+    (omega (hc, hd),
+     hfit,
+     w_cur ∙ ap (λ xs. xs ++ [ s0, s1 ]) t_cur ∙ ap (λ ys. (take 2 rk ++ enc) ++ ys) (sym hsuf),
+     λ j hj h15.
+       get_or-set-ne o1 (cur + 1) j s1 0 (omega hj)
+       ∙ get_or-set-ne out cur j s0 0 (omega hj)
+       ∙ hzero j (omega hj) h15)
+
+encode_finish_legacy :
+    (out rk enc : List ℕ) (dlen cur s0 : ℕ)
+    → length out ≡ 15
+    → cur ≡ 1 + dlen
+    → 1 ≤ dlen
+    → cur + 1 ≤ 15
+    → take 1 out ≡ take 1 rk
+    → take dlen (drop 1 out) ≡ enc
+    → drop 1 rk ≡ [ s0 ]
+    → ((j : ℕ) → cur ≤ j → j < 15 → get_or out j 0 ≡ 0)
+    → (3 ≤ cur + 1)
+      × (cur + 1 ≤ 15)
+      × (take (cur + 1) (set out cur s0) ≡ take 1 rk ++ enc ++ drop 1 rk)
+      × ((j : ℕ) → cur + 1 ≤ j → j < 15 → get_or (set out cur s0) j 0 ≡ 0)
+encode_finish_legacy out rk enc dlen cur s0 hl hc hd hfit hpfx hmid hsuf hzero =
+    let w_cur : take (cur + 1) (set out cur s0) ≡ take cur out ++ [ s0 ] =
+      written_next out cur s0 (omega (hl, hfit)) in
+    let sub1 : (1 + dlen) - 1 ≡ dlen = omega in
+    let t_cur : take cur out ≡ take 1 rk ++ enc =
+      ap (λ n. take n out) hc
+      ∙ take_split 1 (1 + dlen) out omega
+      ∙ ap (λ xs. xs ++ take ((1 + dlen) - 1) (drop 1 out)) hpfx
+      ∙ ap (λ n. take 1 rk ++ take n (drop 1 out)) sub1
+      ∙ ap (λ xs. take 1 rk ++ xs) hmid in
+    (omega (hc, hd),
+     hfit,
+     w_cur ∙ ap (λ xs. xs ++ [ s0 ]) t_cur ∙ ap (λ ys. (take 1 rk ++ enc) ++ ys) (sym hsuf),
+     λ j hj h15.
+       get_or-set-ne out cur j s0 0 (omega hj)
+       ∙ hzero j (omega hj) h15)
+
+pub short_key-encode_short_key_into-returns : short_key-encode_short_key_into-returns-goal
+short_key-encode_short_key_into-returns k =
+    let ci = k.copy_digits.invariant in
+    let rk_bs : List ℕ = elim k.args.rk [ V1 bs ↦ bs | Legacy bs ↦ bs ] in
+    let id_u = k.id_u64.result in
+    let is_v1 = k.match-rk.value-field-0 in
+    let pfx = cond is_v1 2 1 in
+    let dlen = k.dlen.result in
+    let enc = encode_base62_digits id_u in
+    let out = k.copy_digits.out in
+    let cur = k.copy_digits.cursor in
+    let ip = pos_int_props k.args.id id_u k.if-id-le0.is k.id_u64.is in
+    let i_eq : k.copy_digits.i ≡ dlen = omega (ci.0, k.copy_digits-test.is) in
+    let digs_eq : drop k.div_digits.start k.div_digits.digits ≡ enc =
+      sym (encode_fuel_zero k.div_digits.start (drop k.div_digits.start k.div_digits.digits))
+      ∙ ap (λ v. encode_base62_fuel k.div_digits.start v (drop k.div_digits.start k.div_digits.digits)) (sym ci.5)
+      ∙ k.div_digits.invariant.7 in
+    let dlen_eq_drp : length (drop k.div_digits.start k.div_digits.digits) ≡ dlen =
+      omega (k.ranges-div_digits.digits-length, ci.2, lengths) in
+    let mid_eq : take dlen (drop pfx out) ≡ enc =
+      ap (λ m. take m (drop pfx out)) (sym i_eq)
+      ∙ ci.12
+      ∙ ap (λ m. take m (drop k.div_digits.start k.div_digits.digits)) (i_eq ∙ sym dlen_eq_drp)
+      ∙ take-length (drop k.div_digits.start k.div_digits.digits)
+      ∙ digs_eq in
+    let dlen_pos : 1 ≤ dlen =
+      let bnd = encode_fuel_len_bound 11 id_u ci.3 (omega ci.4) in
+      omega (bnd.0, ap length digs_eq, dlen_eq_drp) in
+    let cur_eq : cur ≡ pfx + dlen = ci.9 ∙ ap (λ m. pfx + m) i_eq in
+    let s_info : (is_v1 ≡ true → (length rk_bs ≡ 4) × (drop 2 rk_bs ≡ [ k.match-rk.value-field-3, k.match-rk.value-field-4 ]))
+                 × (is_v1 ≡ false → (length rk_bs ≡ 2) × (drop 1 rk_bs ≡ [ k.match-rk.value-field-3 ])) =
+      elim k.match-rk.branch [
+        | inl wr ↦
+            let b_eq : wr.in-V1.field-0 ≡ [ wr.element-b.value, wr.element-b-2.value, wr.element-b-3.value, wr.element-b-4.value ] =
+              list_len4_eq wr.in-V1.field-0 wr.element-b.value wr.element-b-2.value wr.element-b-3.value wr.element-b-4.value
+                wr.ranges-rk-field-0.b-length wr.element-b.is wr.element-b-2.is wr.element-b-3.is wr.element-b-4.is in
+            let rk_eq : rk_bs ≡ [ wr.element-b.value, wr.element-b-2.value, wr.element-b-3.value, wr.element-b-4.value ] =
+              ap (λ r. elim r [ V1 xs ↦ xs | Legacy xs ↦ xs ]) wr.in-V1.is ∙ b_eq in
+            (λ _. (ap length rk_eq,
+                   ap (drop 2) rk_eq ∙ ap (λ x. [ x, wr.element-b-4.value ]) (sym wr.value-field-3-is) ∙ ap (λ y. [ k.match-rk.value-field-3, y ]) (sym wr.value-field-4-is)),
+             λ hf. absurd (grind only (wr.value-field-0-is, hf)))
+        | inr wr ↦
+            let b_eq : wr.in-Legacy.field-0 ≡ [ wr.element-b.value, wr.element-b-2.value ] =
+              list_len2_eq wr.in-Legacy.field-0 wr.element-b.value wr.element-b-2.value
+                wr.ranges-rk-field-0.b-length wr.element-b.is wr.element-b-2.is in
+            let rk_eq : rk_bs ≡ [ wr.element-b.value, wr.element-b-2.value ] =
+              ap (λ r. elim r [ V1 xs ↦ xs | Legacy xs ↦ xs ]) wr.in-Legacy.is ∙ b_eq in
+            (λ ht. absurd (grind only (wr.value-field-0-is, ht)),
+             λ _. (ap length rk_eq,
+                   ap (drop 1) rk_eq ∙ ap (λ x. [ x ]) (sym wr.value-field-3-is)))
+      ] in
+    let fit15 : cur + pfx ≤ 15 =
+      omega (ci.10, i_eq) in
+    let res : elim (encode_short_key_spec id_u rk_bs) [
+                | Some expected ↦
+                    (3 ≤ k.if-is_v1-2.cursor)
+                    × (k.if-is_v1-2.cursor ≤ 15)
+                    × (take k.if-is_v1-2.cursor k.args.out.new ≡ expected)
+                    × ((j : ℕ) → k.if-is_v1-2.cursor ≤ j → j < 15 → get_or k.args.out.new j 0 ≡ 0)
+                | None ↦ option-Option-make-Some {𝓁} ℕ k.if-is_v1-2.cursor ≡ option-Option-make-None {𝓁} ℕ
+              ] =
+      grind only (k.end-out, k.if-is_v1-2.branch, k.ranges-copy_digits.out-length,
+                  ci.3, ci.4, ci.7, ci.8, ci.11, ci.13,
+                  cur_eq, fit15, dlen_pos, mid_eq, s_info,
+                  encode_spec_v1_some, encode_spec_legacy_some,
+                  encode_finish_v1, encode_finish_legacy) in
+    let mag_eq : encode_short_key_spec (magnitude k.args.id) rk_bs ≡ encode_short_key_spec id_u rk_bs =
+      ap (λ x. encode_short_key_spec x rk_bs) ip.1 in
+    to_cond_true {Q = option-Option-make-Some {𝓁} ℕ k.if-is_v1-2.cursor ≡ option-Option-make-None {𝓁} ℕ} ip.0
+      (subst (λ r. elim r [ | Some expected ↦ (3 ≤ k.if-is_v1-2.cursor) × (k.if-is_v1-2.cursor ≤ 15) × (take k.if-is_v1-2.cursor k.args.out.new ≡ expected) × ((j : ℕ) → k.if-is_v1-2.cursor ≤ j → j < 15 → get_or k.args.out.new j 0 ≡ 0) | None ↦ option-Option-make-Some {𝓁} ℕ k.if-is_v1-2.cursor ≡ option-Option-make-None {𝓁} ℕ ])
+        (sym mag_eq) res)

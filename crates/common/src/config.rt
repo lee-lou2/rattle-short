@@ -1,0 +1,586 @@
+//! Typed environment configuration with fail-fast validation at startup.
+//!
+//! Reads directly from `std::env::var_bytes` (zero syscalls — loader read-only memory).
+//! Uses integer basis points (`0..=10000`) for `SENTRY_TRACES_SAMPLE_RATE` instead of floating-point
+//! numbers to avoid NaN proof obligations. Matches `.collab/INTERFACE_CONTRACT.md` §3.1 verbatim.
+
+use core::str::{self, FromStr};
+use std::env;
+use std::net::SocketAddr;
+
+use crate::constants::{
+    DEFAULT_CACHE_MAX_CAPACITY_BYTES, DEFAULT_DB_HOST, DEFAULT_DB_MAX_CONNECTIONS, DEFAULT_DB_NAME,
+    DEFAULT_DB_PASSWORD, DEFAULT_DB_PORT, DEFAULT_DB_USER, DEFAULT_MAX_CONNS_PER_WORKER,
+    DEFAULT_RATE_LIMIT_BURST_SIZE, DEFAULT_RATE_LIMIT_PER_SECOND, DEFAULT_SENTRY_TRACES_BPS,
+    DEFAULT_SERVER_PORT, DEFAULT_WORKER_THREADS, MAX_CONNS_PER_WORKER_LIMIT, MAX_DB_CONNECTIONS,
+    MAX_RATE_LIMIT_PER_SECOND, MAX_SENTRY_TRACES_BPS, MIN_CONNS_PER_WORKER_LIMIT,
+};
+use crate::model::DbConfig;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfigError {
+    RustEnv,
+    ServerPort,
+    WorkerThreads,
+    MaxConnsPerWorker,
+    DbHost,
+    DbPort,
+    DbUser,
+    DbPassword,
+    DbName,
+    DbMaxConnections,
+    CacheMaxCapacityBytes,
+    RateLimitPerSecond,
+    RateLimitBurstSize,
+    CorsOrigins,
+    RunMigrations,
+    SentryDsn,
+    SentryTracesSampleRate,
+    WebhookEgressProxy,
+}
+
+impl ConfigError {
+    #[inline]
+    pub fn field_name(self) -> &'static str {
+        match self {
+            ConfigError::RustEnv => "RUST_ENV",
+            ConfigError::ServerPort => "SERVER_PORT",
+            ConfigError::WorkerThreads => "WORKER_THREADS",
+            ConfigError::MaxConnsPerWorker => "MAX_CONNS_PER_WORKER",
+            ConfigError::DbHost => "DB_HOST",
+            ConfigError::DbPort => "DB_PORT",
+            ConfigError::DbUser => "DB_USER",
+            ConfigError::DbPassword => "DB_PASSWORD",
+            ConfigError::DbName => "DB_NAME",
+            ConfigError::DbMaxConnections => "DB_MAX_CONNECTIONS",
+            ConfigError::CacheMaxCapacityBytes => "CACHE_MAX_CAPACITY_BYTES",
+            ConfigError::RateLimitPerSecond => "RATE_LIMIT_PER_SECOND",
+            ConfigError::RateLimitBurstSize => "RATE_LIMIT_BURST_SIZE",
+            ConfigError::CorsOrigins => "CORS_ORIGINS",
+            ConfigError::RunMigrations => "RUN_MIGRATIONS",
+            ConfigError::SentryDsn => "SENTRY_DSN",
+            ConfigError::SentryTracesSampleRate => "SENTRY_TRACES_SAMPLE_RATE",
+            ConfigError::WebhookEgressProxy => "WEBHOOK_EGRESS_PROXY",
+        }
+    }
+}
+
+#[derive(Drop)]
+pub struct Config {
+    pub bind_ip: [u8; 4],
+    pub server_port: u16,
+    pub production: bool,
+    pub db: DbConfig,
+    pub cache_max_capacity_bytes: u64,
+    pub rate_limit_per_second: u32,
+    pub rate_limit_burst_size: u32,
+    pub cors_origins: Vec<String>,
+    pub run_migrations: bool,
+    pub sentry_dsn: String,
+    pub sentry_traces_bps: u16, // 0..=10000 (1000 = 0.1)
+    pub worker_threads: u32,    // 0 when unset/empty = auto-detect via available_parallelism()
+    pub max_conns_per_worker: u32,
+    pub log_level_debug: bool,
+    pub webhook_egress_proxy: Option<SocketAddr>,
+}
+
+/// Abstract lookup source avoiding closure preconditions across verification boundaries.
+#[derive(Clone, Copy)]
+enum EnvSource<'a> {
+    Process,
+    Entries(&'a [(&'a [u8], &'a [u8])]),
+}
+
+impl<'a> EnvSource<'a> {
+    fn get(&self, key: &[u8]) -> Option<&'a [u8]> {
+        match *self {
+            EnvSource::Process => env::var_bytes(key),
+            EnvSource::Entries(entries) => {
+                let mut i: usize = 0;
+                while i < entries.len() {
+                    if entries[i].0 == key {
+                        return Some(entries[i].1);
+                    }
+                    i += 1;
+                }
+                None
+            }
+        }
+    }
+}
+
+impl Config {
+    #[partial]
+    #[never_panics]
+    pub fn from_env() -> Result<Config, ConfigError> {
+        Config::from_source(&EnvSource::Process)
+    }
+
+    #[partial]
+    #[never_panics]
+    pub fn from_entries(entries: &[(&[u8], &[u8])]) -> Result<Config, ConfigError> {
+        Config::from_source(&EnvSource::Entries(entries))
+    }
+
+    #[partial]
+    #[never_panics]
+    fn from_source(src: &EnvSource<'_>) -> Result<Config, ConfigError> {
+        let production = match trimmed_non_empty(src.get(b"RUST_ENV")) {
+            None => false,
+            Some(v) => {
+                if eq_ascii_icase(v, b"production") || eq_ascii_icase(v, b"prod") {
+                    true
+                } else if eq_ascii_icase(v, b"development")
+                    || eq_ascii_icase(v, b"dev")
+                    || eq_ascii_icase(v, b"test")
+                {
+                    false
+                } else {
+                    return Err(ConfigError::RustEnv);
+                }
+            }
+        };
+
+        let server_port = parse_u64_env(
+            src,
+            b"SERVER_PORT",
+            DEFAULT_SERVER_PORT as u64,
+            1,
+            65_535,
+            ConfigError::ServerPort,
+        )? as u16;
+
+        // Unset or empty => 0 (auto-detect via available_parallelism()); explicit "0" => Err.
+        let worker_threads = match trimmed_non_empty(src.get(b"WORKER_THREADS")) {
+            None => DEFAULT_WORKER_THREADS,
+            Some(v) => match parse_u64_bounded(v, 1, 1024) {
+                Some(n) => n as u32,
+                None => return Err(ConfigError::WorkerThreads),
+            },
+        };
+
+        let max_conns_per_worker = parse_u64_env(
+            src,
+            b"MAX_CONNS_PER_WORKER",
+            DEFAULT_MAX_CONNS_PER_WORKER as u64,
+            MIN_CONNS_PER_WORKER_LIMIT as u64,
+            MAX_CONNS_PER_WORKER_LIMIT as u64,
+            ConfigError::MaxConnsPerWorker,
+        )? as u32;
+
+        let db_port = parse_u64_env(
+            src,
+            b"DB_PORT",
+            DEFAULT_DB_PORT as u64,
+            1,
+            65_535,
+            ConfigError::DbPort,
+        )? as u16;
+        let db_max_connections = parse_u64_env(
+            src,
+            b"DB_MAX_CONNECTIONS",
+            DEFAULT_DB_MAX_CONNECTIONS as u64,
+            1,
+            MAX_DB_CONNECTIONS as u64,
+            ConfigError::DbMaxConnections,
+        )? as u32;
+
+        let db = DbConfig {
+            host: string_or_default(src.get(b"DB_HOST"), DEFAULT_DB_HOST, ConfigError::DbHost)?,
+            port: db_port,
+            user: string_or_default(src.get(b"DB_USER"), DEFAULT_DB_USER, ConfigError::DbUser)?,
+            password: raw_string_or_default(
+                src.get(b"DB_PASSWORD"),
+                DEFAULT_DB_PASSWORD,
+                ConfigError::DbPassword,
+            )?,
+            database: string_or_default(src.get(b"DB_NAME"), DEFAULT_DB_NAME, ConfigError::DbName)?,
+            max_connections: db_max_connections,
+        };
+
+        let cache_max_capacity_bytes = parse_u64_env(
+            src,
+            b"CACHE_MAX_CAPACITY_BYTES",
+            DEFAULT_CACHE_MAX_CAPACITY_BYTES,
+            0,
+            u64::MAX,
+            ConfigError::CacheMaxCapacityBytes,
+        )?;
+        let rate_limit_per_second = parse_u64_env(
+            src,
+            b"RATE_LIMIT_PER_SECOND",
+            DEFAULT_RATE_LIMIT_PER_SECOND as u64,
+            1,
+            MAX_RATE_LIMIT_PER_SECOND as u64,
+            ConfigError::RateLimitPerSecond,
+        )? as u32;
+        let rate_limit_burst_size = parse_u64_env(
+            src,
+            b"RATE_LIMIT_BURST_SIZE",
+            DEFAULT_RATE_LIMIT_BURST_SIZE as u64,
+            1,
+            u32::MAX as u64,
+            ConfigError::RateLimitBurstSize,
+        )? as u32;
+
+        let run_migrations =
+            parse_bool_env(src, b"RUN_MIGRATIONS", true, ConfigError::RunMigrations)?;
+        let log_level_debug = match trimmed_non_empty(src.get(b"RUST_LOG")) {
+            Some(v) => eq_ascii_icase(v, b"debug") || eq_ascii_icase(v, b"trace"),
+            None => false,
+        };
+
+        let cors_origins = parse_cors_origins(src.get(b"CORS_ORIGINS"), production)?;
+
+        let sentry_dsn = match src.get(b"SENTRY_DSN") {
+            Some(v) => bytes_to_string(v, ConfigError::SentryDsn)?,
+            None => String::new(),
+        };
+        let sentry_traces_bps = match trimmed_non_empty(src.get(b"SENTRY_TRACES_SAMPLE_RATE")) {
+            None => DEFAULT_SENTRY_TRACES_BPS,
+            Some(v) => match parse_rate_bps(v) {
+                Some(bps) => bps,
+                None => return Err(ConfigError::SentryTracesSampleRate),
+            },
+        };
+        let webhook_egress_proxy = match trimmed_non_empty(src.get(b"WEBHOOK_EGRESS_PROXY")) {
+            None => None,
+            Some(v) => match parse_socket_addr(v) {
+                Some(addr) => Some(addr),
+                None => return Err(ConfigError::WebhookEgressProxy),
+            },
+        };
+
+        Ok(Config {
+            bind_ip: [0, 0, 0, 0],
+            server_port,
+            production,
+            db,
+            cache_max_capacity_bytes,
+            rate_limit_per_second,
+            rate_limit_burst_size,
+            cors_origins,
+            run_migrations,
+            sentry_dsn,
+            sentry_traces_bps,
+            worker_threads,
+            max_conns_per_worker,
+            log_level_debug,
+            webhook_egress_proxy,
+        })
+    }
+}
+
+#[partial]
+#[never_panics]
+fn parse_socket_addr(bytes: &[u8]) -> Option<SocketAddr> {
+    let text = match str::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(_) => return None,
+    };
+    match SocketAddr::from_str(text) {
+        Ok(addr) => Some(addr),
+        Err(_) => None,
+    }
+}
+
+fn bytes_to_string(bytes: &[u8], err: ConfigError) -> Result<String, ConfigError> {
+    match String::from_utf8(bytes.to_vec()) {
+        Ok(s) => Ok(s),
+        Err(_) => Err(err),
+    }
+}
+
+fn string_or_default(
+    opt: Option<&[u8]>,
+    default: &'static str,
+    err: ConfigError,
+) -> Result<String, ConfigError> {
+    match trimmed_non_empty(opt) {
+        Some(v) => bytes_to_string(v, err),
+        None => bytes_to_string(default.as_bytes(), err),
+    }
+}
+
+fn raw_string_or_default(
+    opt: Option<&[u8]>,
+    default: &'static str,
+    err: ConfigError,
+) -> Result<String, ConfigError> {
+    match opt {
+        Some(v) => bytes_to_string(v, err),
+        None => bytes_to_string(default.as_bytes(), err),
+    }
+}
+
+fn trimmed_non_empty(opt: Option<&[u8]>) -> Option<&[u8]> {
+    match opt {
+        None => None,
+        Some(raw) => {
+            let trimmed = trim_ascii_bytes(raw);
+            if trimmed.len() == 0 { None } else { Some(trimmed) }
+        }
+    }
+}
+
+pub fn trim_ascii_bytes(bytes: &[u8]) -> &[u8] {
+    let mut start: usize = 0;
+    let mut end: usize = bytes.len();
+    while start < end && bytes[start].is_ascii_whitespace() {
+        start += 1;
+    }
+    while end > start && bytes[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    bytes.split_at(end).0.split_at(start).1
+}
+
+pub fn eq_ascii_icase(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < a.len() {
+        if !a[i].eq_ignore_ascii_case(&b[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn parse_u64_env(
+    src: &EnvSource<'_>,
+    key: &[u8],
+    default: u64,
+    min_val: u64,
+    max_val: u64,
+    err: ConfigError,
+) -> Result<u64, ConfigError>
+    requires { min_val ≤ max_val }
+    ensures { elim result [ Ok v ↦ (min_val ≤ v) × (v ≤ max_val) | Err e ↦ e ≡ err ] }
+{
+    match trimmed_non_empty(src.get(key)) {
+        None => {
+            if default < min_val || default > max_val {
+                return Err(err);
+            }
+            Ok(default)
+        }
+        Some(v) => match parse_u64_bounded(v, min_val, max_val) {
+            Some(n) => Ok(n),
+            None => Err(err),
+        },
+    }
+}
+
+/// Strictly parses ASCII decimal digits into `min_val..=max_val` with zero overflow.
+pub fn parse_u64_bounded(bytes: &[u8], min_val: u64, max_val: u64) -> Option<u64>
+    requires { min_val ≤ max_val }
+    ensures { (v : ℕ) → result ≡ Some v → (min_val ≤ v) × (v ≤ max_val) }
+{
+    if bytes.len() == 0 {
+        return None;
+    }
+    let mut acc: u64 = 0;
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < b'0' || b > b'9' {
+            return None;
+        }
+        let digit = (b - b'0') as u64;
+        if digit > max_val {
+            return None;
+        }
+        if acc > (max_val - digit) / 10 {
+            return None;
+        }
+        acc = acc * 10 + digit;
+        i += 1;
+    }
+    if acc < min_val { None } else { Some(acc) }
+}
+
+fn parse_bool_env(
+    src: &EnvSource<'_>,
+    key: &[u8],
+    default: bool,
+    err: ConfigError,
+) -> Result<bool, ConfigError> {
+    match trimmed_non_empty(src.get(key)) {
+        None => Ok(default),
+        Some(v) => {
+            if eq_ascii_icase(v, b"true") || eq_ascii_icase(v, b"1") || eq_ascii_icase(v, b"yes") {
+                Ok(true)
+            } else if eq_ascii_icase(v, b"false") || eq_ascii_icase(v, b"0") || eq_ascii_icase(v, b"no") {
+                Ok(false)
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
+/// Parses a decimal probability in `[0, 1]` into integer basis points `0..=10000`.
+pub fn parse_rate_bps(bytes: &[u8]) -> Option<u16>
+    ensures { (v : ℕ) → result ≡ Some v → v ≤ 10000 }
+{
+    if bytes.len() == 0 {
+        return None;
+    }
+    let first = bytes[0];
+    if first != b'0' && first != b'1' {
+        return None;
+    }
+    let whole: u16 = if first == b'1' { MAX_SENTRY_TRACES_BPS } else { 0 };
+    if bytes.len() == 1 {
+        return Some(whole);
+    }
+    if bytes[1] != b'.' || bytes.len() == 2 {
+        return None;
+    }
+    let mut frac: u16 = 0;
+    let mut scale: u16 = 1000;
+    let mut i: usize = 2;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < b'0' || b > b'9' {
+            return None;
+        }
+        let digit = (b - b'0') as u16;
+        if whole == MAX_SENTRY_TRACES_BPS && digit != 0 {
+            return None;
+        }
+        if scale > 0 {
+            frac += digit * scale;
+            scale /= 10;
+        }
+        i += 1;
+    }
+    if whole == MAX_SENTRY_TRACES_BPS {
+        Some(MAX_SENTRY_TRACES_BPS)
+    } else {
+        Some(frac)
+    }
+}
+
+fn parse_cors_origins(opt: Option<&[u8]>, production: bool) -> Result<Vec<String>, ConfigError> {
+    let mut origins: Vec<String> = Vec::new();
+    let Some(raw) = trimmed_non_empty(opt) else {
+        return Ok(origins);
+    };
+    let mut start: usize = 0;
+    let mut i: usize = 0;
+    while i <= raw.len() {
+        let at_end = i == raw.len();
+        let at_sep = if at_end { true } else { raw[i] == b',' };
+        if at_sep {
+            let part = trim_ascii_bytes(raw.split_at(i).0.split_at(start).1);
+            if part.len() > 0 {
+                if part.len() == 1 && part[0] == b'*' {
+                    if !production {
+                        origins.push(bytes_to_string(part, ConfigError::CorsOrigins)?);
+                    }
+                } else if validate_origin_bytes(part) {
+                    origins.push(bytes_to_string(part, ConfigError::CorsOrigins)?);
+                } else {
+                    return Err(ConfigError::CorsOrigins);
+                }
+            }
+            if at_end {
+                break;
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    Ok(origins)
+}
+
+fn starts_with_bytes(haystack: &[u8], needle: &[u8]) -> bool
+    ensures { result ≡ true → length needle.now ≤ length haystack.now }
+{
+    if haystack.len() < needle.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < needle.len() {
+        if haystack[i] != needle[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Validates an exact canonical `http://host[:port]` or `https://host[:port]` ASCII origin:
+/// lowercase scheme/host, no path/query/fragment/trailing-slash/userinfo, and non-default port.
+pub fn validate_origin_bytes(origin: &[u8]) -> bool {
+    let (is_https, rest) = if starts_with_bytes(origin, b"https://") {
+        (true, origin.split_at(8).1)
+    } else if starts_with_bytes(origin, b"http://") {
+        (false, origin.split_at(7).1)
+    } else {
+        return false;
+    };
+    if rest.len() == 0 {
+        return false;
+    }
+    let mut colon_pos: Option<usize> = None;
+    let mut in_bracket = false;
+    let mut i: usize = 0;
+    while i < rest.len() {
+        let b = rest[i];
+        if b <= 0x20
+            || b >= 0x7f
+            || b == b'/'
+            || b == b'?'
+            || b == b'#'
+            || b == b'@'
+            || b == b'\\'
+            || (b >= b'A' && b <= b'Z')
+        {
+            return false;
+        }
+        if b == b'[' {
+            if i != 0 || in_bracket {
+                return false;
+            }
+            in_bracket = true;
+        } else if b == b']' {
+            if !in_bracket {
+                return false;
+            }
+            in_bracket = false;
+        } else if b == b':' && !in_bracket {
+            if colon_pos.is_some() {
+                return false;
+            }
+            colon_pos = Some(i);
+        }
+        i += 1;
+    }
+    if in_bracket {
+        return false;
+    }
+    match colon_pos {
+        None => true,
+        Some(pos) => {
+            if pos == 0 {
+                return false;
+            }
+            let port_bytes = rest.split_at(pos + 1).1;
+            // Reject leading zero on port numbers (non-canonical serialization).
+            if port_bytes.len() == 0 || port_bytes[0] == b'0' {
+                return false;
+            }
+            match parse_u64_bounded(port_bytes, 1, 65_535) {
+                None => false,
+                Some(port) => {
+                    if is_https { port != 443 } else { port != 80 }
+                }
+            }
+        }
+    }
+}

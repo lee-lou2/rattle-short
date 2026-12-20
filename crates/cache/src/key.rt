@@ -1,0 +1,135 @@
+//! Pure, total key packing, shard indexing, TTL expiry, and byte-weight helpers.
+//!
+//! Uses `codec::short_key::RandomKey::pack_u32()` so both v1 4-byte (`LE[a,b,c,d]`)
+//! and legacy 2-byte (`LE[a,b,0,0]`) ASCII-alphanumeric keys validate in a single
+//! 32-bit `cmp` instruction without colliding.
+
+use codec::short_key::RandomKey;
+
+pub const NUM_SHARDS: usize = 128;
+pub const SHARD_SHIFT: u32 = 57; // 64 - 7 = 57 => top 7 bits in [0, 128)
+
+pub const LOCAL_SLOTS: usize = 1024;
+pub const LOCAL_SHIFT: u32 = 54; // 64 - 10 = 54 => top 10 bits in [0, 1024)
+pub const LOCAL_MIX_CONST: u64 = 0xbf58_476d_1ce4_e5b9;
+
+pub const FOUND_TTL_NS: u64 = 60_000_000_000;
+pub const MISSING_TTL_NS: u64 = 15_000_000_000;
+pub const LOCAL_REFRESH_NS: u64 = 5_000_000_000;
+
+pub const ENTRY_OVERHEAD_BYTES: u32 = 256;
+pub const MAX_FREQ: u8 = 3;
+pub const DEFAULT_MAX_CAPACITY_BYTES: u64 = 33_554_432; // 32 MiB
+
+/// Constant sentinel `[b'0', b'0', 0, 0]` used exclusively for empty/negative slots
+/// (never compared against caller keys).
+pub const SENTINEL_PACKED_KEY: u32 = 0x3030;
+
+/// Packs a validated `codec::short_key::RandomKey` into its injective `u32` tag.
+#[inline]
+#[total]
+pub fn pack_random_key(key: RandomKey) -> u32
+    ensures { result ≡ specs.rk_pack key }
+{
+    key.pack_u32()
+}
+
+/// Single-instruction integer equality predicate preventing serving on wrong `random_key`.
+#[inline]
+#[total]
+pub fn matches_packed_key(stored: u32, provided: u32) -> bool
+    ensures { result ≡ specs.matches_key stored provided }
+    ensures iff { (result ≡ true) ↔ (stored ≡ provided) }
+{
+    stored == provided
+}
+
+/// Fibonacci secret-seeded shard index, provably `< 128` without runtime bounds check.
+#[inline]
+#[total]
+pub fn shard_of(seed: u64, id: i64) -> usize
+    ensures value { result ≡ specs.shard_of seed (specs.unsigned_64 id) }
+    ensures bound { result < types.key-NUM_SHARDS }
+{
+    let mixed = id.cast_unsigned().wrapping_mul(seed);
+    (mixed >> SHARD_SHIFT) as usize
+}
+
+/// Independent secret-seeded L0 direct-mapped slot index, provably `< 1024`.
+#[inline]
+#[total]
+pub fn local_slot_of(local_seed: u64, id: i64) -> usize
+    ensures value { result ≡ specs.local_slot_of local_seed (specs.unsigned_64 id) }
+    ensures bound { result < types.key-LOCAL_SLOTS }
+{
+    let mixed = id.cast_unsigned().wrapping_mul(local_seed);
+    (mixed >> LOCAL_SHIFT) as usize
+}
+
+/// Derives an independent odd L0 mixing seed from the L1 shard seed.
+#[inline]
+#[total]
+pub fn derive_local_seed(shard_seed: u64) -> u64 {
+    shard_seed.wrapping_mul(LOCAL_MIX_CONST) | 1
+}
+
+/// Monotonic expiry check (`now_ns >= expires_at_ns` => expired).
+#[inline]
+#[total]
+pub fn is_expired(now_ns: u64, expires_at_ns: u64) -> bool
+    ensures { result ≡ specs.is_expired now_ns expires_at_ns }
+    ensures iff { (result ≡ true) ↔ (expires_at_ns ≤ now_ns) }
+{
+    now_ns >= expires_at_ns
+}
+
+/// Computes an L1 expiry timestamp without overflowing `u64`.
+#[inline]
+#[total]
+pub fn compute_expiry(now_ns: u64, ttl_ns: u64) -> u64
+    ensures { result ≡ min (now_ns + ttl_ns) (2 ^ 64 - 1) }
+    ensures ge_now { now_ns ≤ result }
+{
+    now_ns.saturating_add(ttl_ns)
+}
+
+/// Caps L0 pin lifetime to `min(l1_expires_ns, now_ns + LOCAL_REFRESH_NS)`.
+#[inline]
+#[total]
+pub fn local_expires_at(l1_expires_ns: u64, now_ns: u64) -> u64
+    ensures le_l1 { result ≤ l1_expires_ns }
+    ensures le_refresh { result ≤ now_ns + types.key-LOCAL_REFRESH_NS }
+{
+    let cap = now_ns.saturating_add(LOCAL_REFRESH_NS);
+    if l1_expires_ns < cap { l1_expires_ns } else { cap }
+}
+
+/// Distributes `max_capacity_bytes` across 128 shards so `sum(shard_max_bytes) == max_capacity_bytes`.
+#[inline]
+#[total]
+pub fn shard_max_bytes(max_capacity_bytes: u64, shard_idx: usize) -> u64
+    requires { shard_idx < types.key-NUM_SHARDS }
+    ensures { result ≡ specs.shard_max_bytes max_capacity_bytes shard_idx }
+{
+    let n = NUM_SHARDS as u64;
+    let base = max_capacity_bytes / n;
+    let rem = max_capacity_bytes % n;
+    if (shard_idx as u64) < rem { base + 1 } else { base }
+}
+
+/// Fixed per-entry overhead + pre-baked wire length + optional webhook URL length, clamped to `u32::MAX`.
+#[inline]
+#[total]
+pub fn entry_weight(wire_len: usize, webhook_len: usize) -> u32
+    ensures ge_overhead { types.key-ENTRY_OVERHEAD_BYTES ≤ result }
+    ensures fits_u32 { result ≤ 4294967295 }
+{
+    let sum = (ENTRY_OVERHEAD_BYTES as u64)
+        .saturating_add(wire_len as u64)
+        .saturating_add(webhook_len as u64);
+    if sum > (u32::MAX as u64) {
+        u32::MAX
+    } else {
+        sum as u32
+    }
+}

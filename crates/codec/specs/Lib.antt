@@ -1,0 +1,37 @@
+-- Specification root for `crates/codec`.
+-- Exposes pure AnTT specifications to `.rt` clauses and downstream crates (`specs.*`).
+
+pub mod Allows
+pub mod ShortKey
+pub mod Hex
+pub mod Base64
+pub mod Sha256
+pub mod Hmac
+pub mod Md5
+
+pub from ShortKey use
+    I64_MAX, LEGACY_ID_MAX, BASE62_ACCEPT_LIMIT,
+    is_base62_byte, base62_digit_value, base62_digit_char, base62_lut_val,
+    is_valid_rk_bytes, ValidRandomKey, rk_bytes, rk_pack_u32,
+    encode_base62_digits, decode_base62_digits,
+    parse_short_key_spec, encode_short_key_spec, select_base62_byte_spec,
+    base62_preimage_count
+
+pub from Hex use hex_nibble, hex_byte, hex_encode_spec
+
+pub from Base64 use
+    b64_char, b64_dec_val, b64_encoded_len,
+    b64_encode_spec, b64_decode_spec
+
+pub from Sha256 use
+    sha256_pad, sha256_digest, sha256_compress, sha256_bit_len_mod64,
+    Sha256Core, Sha256Holds,
+    normalize_crlf, dedupe_frame_field, dedupe_frame_v2, dedupe_hash_v2_spec,
+    OptionalBytes, unwrap_opt_ref
+
+pub from Hmac use
+    hmac_sha256_spec, pbkdf2_hmac_sha256_spec, xor_bytes_spec, HmacHolds
+
+pub from Md5 use
+    md5_pad, md5_digest, md5_compress, pg_md5_password_spec,
+    Md5Core, Md5Holds

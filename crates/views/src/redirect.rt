@@ -1,0 +1,186 @@
+//! Askama-exact `redirect.html` renderer and pre-baked HTTP/1.1 wire-response builders.
+//!
+//! Callers (`http_engine` / `cache`) MUST pass fields already re-validated through
+//! `security::url_validate::{validate_web_url, validate_deep_link, validate_text}` so
+//! legacy DB rows can never emit `javascript:` URIs or CRLF in `Location:`.
+
+use crate::csp::{REDIRECT_HTML, push_usize_decimal};
+use crate::html::write_html_escaped;
+
+/// Pre-validated optional fields for rendering `redirect.html`.
+#[derive(Clone, Copy)]
+pub struct RedirectView<'a> {
+    pub default_url: &'a str,
+    pub ios_deep_link: Option<&'a str>,
+    pub ios_fallback_url: Option<&'a str>,
+    pub android_deep_link: Option<&'a str>,
+    pub android_fallback_url: Option<&'a str>,
+    pub og_title: Option<&'a str>,
+    pub og_description: Option<&'a str>,
+    pub og_image_url: Option<&'a str>,
+}
+
+impl<'a> RedirectView<'a> {
+    /// Returns `true` iff all 7 optional rich-redirect fields are `None` (`302 Found` mode).
+    #[inline]
+    pub fn is_plain_redirect(&self) -> bool {
+        self.ios_deep_link.is_none()
+            && self.ios_fallback_url.is_none()
+            && self.android_deep_link.is_none()
+            && self.android_fallback_url.is_none()
+            && self.og_title.is_none()
+            && self.og_description.is_none()
+            && self.og_image_url.is_none()
+    }
+}
+
+fn has_crlf_or_nul(bytes: &[u8]) -> bool {
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == 0 || b == b'\r' || b == b'\n' {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Renders `views/redirect.html` with byte-for-byte parity to Askama `RedirectPage::render()`,
+/// passing every dynamic attribute and text node through `write_html_escaped`.
+///
+/// The static `<style>...</style>` and bare `<script>...</script>` tail are sliced directly
+/// from `REDIRECT_HTML` (single `.rodata` source of truth matching the startup CSP hash!).
+pub fn render_redirect_html(view: &RedirectView<'_>) -> Vec<u8> {
+    let (style_body, script_and_after) = match REDIRECT_HTML.split_once("<style>") {
+        Some((_, style_and_after)) => match style_and_after.split_once("</style>") {
+            Some((sb, after_style)) => match after_style.split_once("<script>") {
+                Some((_, tail)) => (sb, tail),
+                None => ("", ""),
+            },
+            None => ("", ""),
+        },
+        None => ("", ""),
+    };
+
+    let mut out: Vec<u8> = Vec::with_capacity(REDIRECT_HTML.len().saturating_add(512));
+    out.extend_from_slice(
+        b"<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<meta name=\"color-scheme\" content=\"dark\">\n<meta name=\"robots\" content=\"noindex\">\n<title>",
+    );
+    match view.og_title {
+        Some(t) => write_html_escaped(&mut out, t),
+        None => out.extend_from_slice(b"Redirecting&hellip;"),
+    }
+    out.extend_from_slice(b"</title>\n");
+
+    if let Some(t) = view.og_title {
+        out.extend_from_slice(b"<meta property=\"og:title\" content=\"");
+        write_html_escaped(&mut out, t);
+        out.extend_from_slice(b"\">\n<meta name=\"twitter:title\" content=\"");
+        write_html_escaped(&mut out, t);
+        out.extend_from_slice(b"\">\n");
+    }
+    if let Some(d) = view.og_description {
+        out.extend_from_slice(b"<meta name=\"description\" content=\"");
+        write_html_escaped(&mut out, d);
+        out.extend_from_slice(b"\">\n<meta property=\"og:description\" content=\"");
+        write_html_escaped(&mut out, d);
+        out.extend_from_slice(b"\">\n<meta name=\"twitter:description\" content=\"");
+        write_html_escaped(&mut out, d);
+        out.extend_from_slice(b"\">\n");
+    }
+    if let Some(img) = view.og_image_url {
+        out.extend_from_slice(b"<meta property=\"og:image\" content=\"");
+        write_html_escaped(&mut out, img);
+        out.extend_from_slice(b"\">\n<meta name=\"twitter:image\" content=\"");
+        write_html_escaped(&mut out, img);
+        out.extend_from_slice(b"\">\n");
+    }
+    out.extend_from_slice(b"<meta property=\"og:type\" content=\"website\">\n<meta name=\"twitter:card\" content=\"");
+    if view.og_image_url.is_some() {
+        out.extend_from_slice(b"summary_large_image");
+    } else {
+        out.extend_from_slice(b"summary");
+    }
+    out.extend_from_slice(b"\">\n<noscript><meta http-equiv=\"refresh\" content=\"0;url=");
+    write_html_escaped(&mut out, view.default_url);
+    out.extend_from_slice(b"\"></noscript>\n<style>");
+    out.extend_from_slice(style_body.as_bytes());
+    out.extend_from_slice(b"</style>\n</head>\n<body>\n<div class=\"orb\" aria-hidden=\"true\"></div>\n<main id=\"r\" data-default=\"");
+    write_html_escaped(&mut out, view.default_url);
+    out.push(b'"');
+    if let Some(v) = view.ios_deep_link {
+        out.extend_from_slice(b" data-ios-deep-link=\"");
+        write_html_escaped(&mut out, v);
+        out.push(b'"');
+    }
+    if let Some(v) = view.ios_fallback_url {
+        out.extend_from_slice(b" data-ios-fallback=\"");
+        write_html_escaped(&mut out, v);
+        out.push(b'"');
+    }
+    if let Some(v) = view.android_deep_link {
+        out.extend_from_slice(b" data-android-deep-link=\"");
+        write_html_escaped(&mut out, v);
+        out.push(b'"');
+    }
+    if let Some(v) = view.android_fallback_url {
+        out.extend_from_slice(b" data-android-fallback=\"");
+        write_html_escaped(&mut out, v);
+        out.push(b'"');
+    }
+    out.extend_from_slice(
+        b">\n  <div class=\"spin\" aria-hidden=\"true\"></div>\n  <h1 id=\"msg\" aria-live=\"polite\">Redirecting&hellip;</h1>\n  <div class=\"actions\"><a id=\"app\" href=\"#\" hidden>Open app</a><a id=\"go\" href=\"",
+    );
+    write_html_escaped(&mut out, view.default_url);
+    out.extend_from_slice(b"\">Continue</a></div>\n</main>\n<script>");
+    out.extend_from_slice(script_and_after.as_bytes());
+    out
+}
+
+/// Pre-bakes a complete HTTP/1.1 `302 Found` wire buffer (`head_len == wire.len()`).
+/// Contract signature per `INTERFACE_CONTRACT.md` §3.4.
+/// Returns empty `Vec` only if `location` fails defense-in-depth CRLF/NUL check.
+pub fn build_direct_wire(location: &[u8]) -> Vec<u8> {
+    if location.is_empty() || has_crlf_or_nul(location) {
+        return Vec::new();
+    }
+    let mut wire: Vec<u8> = Vec::with_capacity(location.len().saturating_add(144));
+    wire.extend_from_slice(b"HTTP/1.1 302 Found\r\nLocation: ");
+    wire.extend_from_slice(location);
+    wire.extend_from_slice(
+        b"\r\nCache-Control: private, no-cache\r\nX-Content-Type-Options: nosniff\r\nContent-Length: 0\r\n\r\n",
+    );
+    wire
+}
+
+/// Pre-bakes a complete HTTP/1.1 `200 OK` HTML redirect wire buffer with startup SHA-256 CSP.
+/// Contract signature per `INTERFACE_CONTRACT.md` §3.4.
+/// Returns `(wire, head_len)` satisfying `2 <= head_len && head_len <= wire.len()`.
+pub fn build_html_wire(html: &[u8], redirect_csp: &[u8]) -> (Vec<u8>, usize) {
+    if has_crlf_or_nul(redirect_csp) {
+        let fallback = b"HTTP/1.1 500 Internal Server Error\r\nX-Content-Type-Options: nosniff\r\nContent-Length: 0\r\n\r\n";
+        let mut wire: Vec<u8> = Vec::with_capacity(fallback.len());
+        wire.extend_from_slice(fallback);
+        let head_len = wire.len();
+        return (wire, head_len);
+    }
+    let mut wire: Vec<u8> = Vec::with_capacity(
+        redirect_csp
+            .len()
+            .saturating_add(html.len())
+            .saturating_add(224),
+    );
+    wire.extend_from_slice(
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Security-Policy: ",
+    );
+    wire.extend_from_slice(redirect_csp);
+    wire.extend_from_slice(
+        b"\r\nCache-Control: private, no-cache\r\nX-Content-Type-Options: nosniff\r\nContent-Length: ",
+    );
+    push_usize_decimal(&mut wire, html.len());
+    wire.extend_from_slice(b"\r\n\r\n");
+    let head_len = wire.len();
+    wire.extend_from_slice(html);
+    (wire, head_len)
+}

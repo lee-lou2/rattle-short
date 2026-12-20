@@ -1,0 +1,74 @@
+-- Pure mathematical specification for strict RFC 4648 standard Base64.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none as None, some as Some
+
+abbrev pub b64_char : ℕ → ℕ
+b64_char v =
+    cond (ltb v 26) (0x41 + v)
+      (cond (ltb v 52) (0x61 + (v - 26))
+        (cond (ltb v 62) (0x30 + (v - 52))
+          (cond (eqb v 62) 0x2b 0x2f)))
+
+abbrev pub b64_dec_val : ℕ → ℕ
+b64_dec_val c =
+    cond (leb 0x41 c && leb c 0x5a) (c - 0x41)
+      (cond (leb 0x61 c && leb c 0x7a) (c - 0x61 + 26)
+        (cond (leb 0x30 c && leb c 0x39) (c - 0x30 + 52)
+          (cond (eqb c 0x2b) 62
+            (cond (eqb c 0x2f) 63 0x80))))
+
+abbrev pub b64_encoded_len : ℕ → ℕ
+b64_encoded_len n = (n + 2) / 3 * 4
+
+abbrev pub b64_encode_spec : List ℕ → List ℕ
+b64_encode_spec [] = []
+b64_encode_spec (a ∷ []) =
+    [ b64_char (a / 4 % 64), b64_char ((a % 4) * 16), 0x3d, 0x3d ]
+b64_encode_spec (a ∷ b ∷ []) =
+    [ b64_char (a / 4 % 64),
+      b64_char ((a % 4) * 16 + b / 16 % 16),
+      b64_char ((b % 16) * 4),
+      0x3d ]
+b64_encode_spec (a ∷ b ∷ c ∷ rest) =
+    b64_char (a / 4 % 64)
+    ∷ b64_char ((a % 4) * 16 + b / 16 % 16)
+    ∷ b64_char ((b % 16) * 4 + c / 64 % 4)
+    ∷ b64_char (c % 64)
+    ∷ b64_encode_spec rest
+
+-- Strict RFC 4648 decoder: rejects len % 4 != 0, invalid chars, misplaced '=',
+-- and non-zero trailing pad bits in 2-char/3-char padded final quanta.
+abbrev pub b64_decode_spec : List ℕ → Option (List ℕ)
+b64_decode_spec [] = Some []
+b64_decode_spec (c0 ∷ c1 ∷ c2 ∷ c3 ∷ []) =
+    let v0 = b64_dec_val c0 in
+    let v1 = b64_dec_val c1 in
+    let v2 = b64_dec_val c2 in
+    cond (eqb c2 0x3d && eqb c3 0x3d)
+      (cond (ltb v0 64 && ltb v1 64 && eqb (v1 % 16) 0)
+        (Some [ v0 * 4 + v1 / 16 ])
+        None)
+      (cond (eqb c3 0x3d)
+        (cond (ltb v0 64 && ltb v1 64 && ltb v2 64 && eqb (v2 % 4) 0)
+          (Some [ v0 * 4 + v1 / 16, (v1 % 16) * 16 + v2 / 4 ])
+          None)
+        (let v3 = b64_dec_val c3 in
+         cond (ltb v0 64 && ltb v1 64 && ltb v2 64 && ltb v3 64)
+           (Some [ v0 * 4 + v1 / 16, (v1 % 16) * 16 + v2 / 4, (v2 % 4) * 64 + v3 ])
+           None))
+b64_decode_spec (c0 ∷ c1 ∷ c2 ∷ c3 ∷ rest) =
+    let v0 = b64_dec_val c0 in
+    let v1 = b64_dec_val c1 in
+    let v2 = b64_dec_val c2 in
+    let v3 = b64_dec_val c3 in
+    cond (ltb v0 64 && ltb v1 64 && ltb v2 64 && ltb v3 64)
+      (elim (b64_decode_spec rest) [
+        | Some tail ↦ Some ((v0 * 4 + v1 / 16) ∷ ((v1 % 16) * 16 + v2 / 4) ∷ ((v2 % 4) * 64 + v3) ∷ tail)
+        | None ↦ None
+      ])
+      None
+b64_decode_spec _ = None

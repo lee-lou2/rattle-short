@@ -1,0 +1,13 @@
+mod Allows {𝓁} where
+from Prim.Native.String use String
+from RattleDescriptions.Mode {𝓁} use Allowance, allocations
+from RattleGenerated.Prelude.Allowed {𝓁} use calls_named
+from std.List use List, [], ◌∷◌
+
+-- Module-level syscall limits matching real module paths in crates/pg_wire/src/.
+-- IO modules (conn, pool, queries, migrations) default to unrestricted (#[partial] #[never_panics] #[unconfined]).
+abbrev pub allowances : List (String × Allowance)
+allowances = [
+  ("protocol", allocations),
+  ("auth", calls_named [ "getrandom" ]),
+]

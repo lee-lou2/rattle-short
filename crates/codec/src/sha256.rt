@@ -1,0 +1,398 @@
+//! Pure-Rattle FIPS 180-4 SHA-256 and v2 9-field link deduplication hash.
+//!
+//! All arithmetic uses `u32::wrapping_add`, `u32::rotate_right`, constant shifts,
+//! and proven-in-bounds fixed-size arrays (zero heap allocation, zero panics).
+//! Bit length wraps modulo `2^64` via `total_bytes.wrapping_mul(8)`, matching `specs/Sha256.antt`.
+
+use crate::base64::base64_encode_32;
+use crate::hex::hex_encode_32;
+
+ghost { from std.List use List, [], ◌++◌, ◌∷◌ };
+
+/// `.rodata` FIPS 180-4 initial hash values.
+pub static SHA256_IV: [u32; 8] = [
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+];
+
+/// `.rodata` FIPS 180-4 round constants.
+pub static SHA256_K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5,
+    0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3,
+    0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc,
+    0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+    0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
+    0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3,
+    0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5,
+    0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
+    0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+fn compress(state: &mut [u32; 8], block: &[u8; 64])
+    ensures { state.new ≡ specs.sha256_compress state.old block.now }
+{
+    let mut w = [0u32; 64];
+    let mut i: usize = 0;
+    'load: while i < 16 {
+        let off = i * 4;
+        w[i] = u32::from_be_bytes([block[off], block[off + 1], block[off + 2], block[off + 3]]);
+        i += 1;
+    }
+    let mut t: usize = 16;
+    'expand: while t < 64 {
+        let w15 = w[t - 15];
+        let w2 = w[t - 2];
+        let s0 = w15.rotate_right(7) ^ w15.rotate_right(18) ^ (w15 >> 3);
+        let s1 = w2.rotate_right(17) ^ w2.rotate_right(19) ^ (w2 >> 10);
+        w[t] = w[t - 16].wrapping_add(s0).wrapping_add(w[t - 7]).wrapping_add(s1);
+        t += 1;
+    }
+
+    let mut a = state[0];
+    let mut b = state[1];
+    let mut c = state[2];
+    let mut d = state[3];
+    let mut e = state[4];
+    let mut f = state[5];
+    let mut g = state[6];
+    let mut h = state[7];
+
+    let mut r: usize = 0;
+    'rounds: while r < 64 {
+        let big_s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+        let ch = (e & f) ^ ((!e) & g);
+        let temp1 = h
+            .wrapping_add(big_s1)
+            .wrapping_add(ch)
+            .wrapping_add(SHA256_K[r])
+            .wrapping_add(w[r]);
+        let big_s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let temp2 = big_s0.wrapping_add(maj);
+
+        h = g;
+        g = f;
+        f = e;
+        e = d.wrapping_add(temp1);
+        d = c;
+        c = b;
+        b = a;
+        a = temp1.wrapping_add(temp2);
+        r += 1;
+    }
+
+    state[0] = state[0].wrapping_add(a);
+    state[1] = state[1].wrapping_add(b);
+    state[2] = state[2].wrapping_add(c);
+    state[3] = state[3].wrapping_add(d);
+    state[4] = state[4].wrapping_add(e);
+    state[5] = state[5].wrapping_add(f);
+    state[6] = state[6].wrapping_add(g);
+    state[7] = state[7].wrapping_add(h);
+}
+
+#[derive(Clone, Copy)]
+pub struct Sha256 {
+    state: [u32; 8],
+    block: [u8; 64],
+    block_len: usize,
+    total_bytes: u64,
+    ghost buffered: { block_len < 64 },
+}
+
+impl Sha256 {
+    #[inline]
+    pub fn new() -> Sha256
+        ensures { specs.Sha256Holds result.state result.block result.block_len result.total_bytes [] }
+    {
+        Sha256 {
+            state: SHA256_IV,
+            block: [0u8; 64],
+            block_len: 0,
+            total_bytes: 0,
+        }
+    }
+
+    #[inline]
+    pub fn update_byte(&mut self, byte: u8)
+        ensures {
+            (s : List ℕ)
+            → specs.Sha256Holds self.old.state self.old.block self.old.block_len self.old.total_bytes s
+            → specs.Sha256Holds self.new.state self.new.block self.new.block_len self.new.total_bytes (s ++ [ byte ])
+        }
+    {
+        self.total_bytes = self.total_bytes.wrapping_add(1);
+        self.block[self.block_len] = byte;
+        self.block_len += 1;
+        if self.block_len == 64 {
+            compress(&mut self.state, &self.block);
+            self.block_len = 0;
+        }
+    }
+
+    pub fn update(&mut self, data: &[u8])
+        ensures {
+            (s : List ℕ)
+            → specs.Sha256Holds self.old.state self.old.block self.old.block_len self.old.total_bytes s
+            → specs.Sha256Holds self.new.state self.new.block self.new.block_len self.new.total_bytes (s ++ data.now)
+        }
+    {
+        let len = data.len();
+        self.total_bytes = self.total_bytes.wrapping_add(len as u64);
+        let mut idx: usize = 0;
+
+        'feed: while idx < len {
+            let space = 64 - self.block_len;
+            let avail = len - idx;
+            let take_n = if avail < space { avail } else { space };
+
+            let mut j: usize = 0;
+            'copy: while j < take_n {
+                self.block[self.block_len + j] = data[idx + j];
+                j += 1;
+            }
+            self.block_len += take_n;
+            idx += take_n;
+
+            if self.block_len == 64 {
+                compress(&mut self.state, &self.block);
+                self.block_len = 0;
+            }
+        }
+    }
+
+    /// Consumes the streaming state and returns the 32-byte FIPS 180-4 digest.
+    pub fn finalize(mut self) -> [u8; 32]
+        ensures {
+            (s : List ℕ)
+            → specs.Sha256Holds self.state self.block self.block_len self.total_bytes s
+            → result ≡ specs.sha256_digest s
+        }
+    {
+        let bit_len = self.total_bytes.wrapping_mul(8);
+
+        self.block[self.block_len] = 0x80;
+        self.block_len += 1;
+
+        if self.block_len > 56 {
+            'pad_hi: while self.block_len < 64 {
+                self.block[self.block_len] = 0;
+                self.block_len += 1;
+            }
+            compress(&mut self.state, &self.block);
+            self.block_len = 0;
+        }
+
+        'pad_lo: while self.block_len < 56 {
+            self.block[self.block_len] = 0;
+            self.block_len += 1;
+        }
+
+        let len_bytes = bit_len.to_be_bytes();
+        let mut i: usize = 0;
+        'write_len: while i < 8 {
+            self.block[56 + i] = len_bytes[i];
+            i += 1;
+        }
+        compress(&mut self.state, &self.block);
+
+        let mut out = [0u8; 32];
+        let mut w: usize = 0;
+        'write_out: while w < 8 {
+            let b = self.state[w].to_be_bytes();
+            let off = w * 4;
+            out[off] = b[0];
+            out[off + 1] = b[1];
+            out[off + 2] = b[2];
+            out[off + 3] = b[3];
+            w += 1;
+        }
+        out
+    }
+
+    fn update_dedupe_field(&mut self, field: Option<&[u8]>) -> bool
+        ensures {
+            (s : List ℕ)
+            → specs.Sha256Holds self.old.state self.old.block self.old.block_len self.old.total_bytes s
+            → cond result
+                (specs.Sha256Holds self.new.state self.new.block self.new.block_len self.new.total_bytes
+                   (s ++ specs.dedupe_frame_field (specs.unwrap_opt_ref field)))
+                ⊤
+        }
+    {
+        match field {
+            None => {
+                self.update_byte(0);
+                true
+            }
+            Some(bytes) => {
+                if bytes.len() > (u32::MAX as usize) {
+                    return false;
+                }
+                let len_le = (bytes.len() as u32).to_le_bytes();
+                self.update_byte(1);
+                self.update(&len_le);
+                self.update(bytes);
+                true
+            }
+        }
+    }
+}
+
+pub fn sha256(data: &[u8]) -> [u8; 32]
+    ensures { result ≡ specs.sha256_digest data.now }
+{
+    let mut h = Sha256::new();
+    h.update(data);
+    h.finalize()
+}
+
+pub fn sha256_hex(data: &[u8]) -> [u8; 64]
+    ensures { result ≡ specs.hex_encode_spec (specs.sha256_digest data.now) }
+{
+    let digest = sha256(data);
+    hex_encode_32(&digest)
+}
+
+pub fn sha256_b64(data: &[u8]) -> [u8; 44]
+    ensures { result ≡ specs.b64_encode_spec (specs.sha256_digest data.now) }
+{
+    let digest = sha256(data);
+    base64_encode_32(&digest)
+}
+
+/// Zero-alloc single-pass SHA-256 + Base64 with HTML newline normalization (`\r\n` and `\r` -> `\n`),
+/// for CSP `script-src 'sha256-...'` header computation.
+pub fn sha256_crlf_normalized_b64(script: &[u8]) -> [u8; 44]
+    ensures { result ≡ specs.b64_encode_spec (specs.sha256_digest (specs.normalize_crlf script.now)) }
+{
+    let mut h = Sha256::new();
+    let mut pending_cr = false;
+    let mut i: usize = 0;
+    let n = script.len();
+    'norm: while i < n {
+        let b = script[i];
+        if b == b'\r' {
+            if pending_cr {
+                h.update_byte(b'\n');
+            }
+            pending_cr = true;
+        } else if b == b'\n' {
+            h.update_byte(b'\n');
+            pending_cr = false;
+        } else {
+            if pending_cr {
+                h.update_byte(b'\n');
+            }
+            h.update_byte(b);
+            pending_cr = false;
+        }
+        i += 1;
+    }
+    if pending_cr {
+        h.update_byte(b'\n');
+    }
+    let digest = h.finalize();
+    base64_encode_32(&digest)
+}
+
+/// Borrowed 9-field view matching `url-shortener/src/links.rs::LinkFields` field order exactly.
+#[derive(Clone, Copy)]
+pub struct DedupeFields<'a> {
+    pub default_fallback_url: Option<&'a [u8]>,
+    pub ios_deep_link: Option<&'a [u8]>,
+    pub ios_fallback_url: Option<&'a [u8]>,
+    pub android_deep_link: Option<&'a [u8]>,
+    pub android_fallback_url: Option<&'a [u8]>,
+    pub og_title: Option<&'a [u8]>,
+    pub og_description: Option<&'a [u8]>,
+    pub og_image_url: Option<&'a [u8]>,
+    pub webhook_url: Option<&'a [u8]>,
+}
+
+/// Exact byte-for-byte parity with `LinkFields::dedupe_hash`:
+/// `b"v2\0"` + 9 fields (`[0]` for `None`, `[1] + u32_le(len) + bytes` for `Some`).
+/// Returns `None` iff any field exceeds `u32::MAX` bytes.
+pub fn dedupe_hash_v2(fields: &DedupeFields<'_>) -> Option<[u8; 32]>
+    ensures {
+        let f = fields.now in
+        let list = [
+          specs.unwrap_opt_ref f.default_fallback_url,
+          specs.unwrap_opt_ref f.ios_deep_link,
+          specs.unwrap_opt_ref f.ios_fallback_url,
+          specs.unwrap_opt_ref f.android_deep_link,
+          specs.unwrap_opt_ref f.android_fallback_url,
+          specs.unwrap_opt_ref f.og_title,
+          specs.unwrap_opt_ref f.og_description,
+          specs.unwrap_opt_ref f.og_image_url,
+          specs.unwrap_opt_ref f.webhook_url
+        ] in
+        elim result [
+          | Some digest ↦ digest ≡ specs.dedupe_hash_v2_spec list
+          | None ↦ ⊤
+        ]
+    }
+{
+    let mut h = Sha256::new();
+    h.update(b"v2\0");
+    if !h.update_dedupe_field(fields.default_fallback_url) {
+        return None;
+    }
+    if !h.update_dedupe_field(fields.ios_deep_link) {
+        return None;
+    }
+    if !h.update_dedupe_field(fields.ios_fallback_url) {
+        return None;
+    }
+    if !h.update_dedupe_field(fields.android_deep_link) {
+        return None;
+    }
+    if !h.update_dedupe_field(fields.android_fallback_url) {
+        return None;
+    }
+    if !h.update_dedupe_field(fields.og_title) {
+        return None;
+    }
+    if !h.update_dedupe_field(fields.og_description) {
+        return None;
+    }
+    if !h.update_dedupe_field(fields.og_image_url) {
+        return None;
+    }
+    if !h.update_dedupe_field(fields.webhook_url) {
+        return None;
+    }
+    Some(h.finalize())
+}
+
+/// Lowercase 64-byte hex form of `dedupe_hash_v2`.
+pub fn dedupe_hash_v2_hex(fields: &DedupeFields<'_>) -> Option<[u8; 64]>
+    ensures {
+        let f = fields.now in
+        let list = [
+          specs.unwrap_opt_ref f.default_fallback_url,
+          specs.unwrap_opt_ref f.ios_deep_link,
+          specs.unwrap_opt_ref f.ios_fallback_url,
+          specs.unwrap_opt_ref f.android_deep_link,
+          specs.unwrap_opt_ref f.android_fallback_url,
+          specs.unwrap_opt_ref f.og_title,
+          specs.unwrap_opt_ref f.og_description,
+          specs.unwrap_opt_ref f.og_image_url,
+          specs.unwrap_opt_ref f.webhook_url
+        ] in
+        elim result [
+          | Some hex ↦ hex ≡ specs.hex_encode_spec (specs.dedupe_hash_v2_spec list)
+          | None ↦ ⊤
+        ]
+    }
+{
+    let digest = dedupe_hash_v2(fields)?;
+    Some(hex_encode_32(&digest))
+}

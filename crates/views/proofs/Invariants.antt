@@ -1,0 +1,156 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.views.crate.given use
+    csp-count_occurrences-given,
+    csp-has_inline_event_attr-given,
+    csp-push_usize_decimal-given,
+    html-write_html_escaped-given,
+    json-eq_ci-given,
+    json-impl-Cursor-a-parse_hex4-given,
+    json-impl-Cursor-a-parse_string-given,
+    json-impl-Cursor-a-skip_number-given,
+    json-impl-Cursor-a-skip_value-given,
+    json-impl-Cursor-a-skip_ws-given,
+    json-is_json_content_type-given,
+    json-parse_create_request-given,
+    json-trim_ows-given,
+    json-write_json_string-given,
+    redirect-has_crlf_or_nul-given
+from Rattle.views.specs.Html use escape_bytes
+from RattleGenerated.Prelude use
+    cond, eqb, length, take, ⊤, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌
+
+abbrev pub html-write_html_escaped {𝓁} : html-write_html_escaped-given {𝓁, _}
+html-write_html_escaped = record {
+  loop-i = λ now.
+      (now.i ≤ length now.bytes.now)
+      × (now.out.old ≡ now.args.out.old ++ escape_bytes (take now.i now.bytes.now));
+  loop-i-measure = λ now. length now.bytes - now.i;
+}
+
+abbrev pub csp-push_usize_decimal {𝓁} : csp-push_usize_decimal-given {𝓁, _}
+csp-push_usize_decimal = record {
+  loop-n = λ now. now.len ≤ 20;
+  loop-n-measure = λ now. 20 - now.len;
+  loop-len = λ now. now.len ≤ 20;
+  loop-len-measure = λ now. now.len;
+}
+
+abbrev pub csp-count_occurrences {𝓁} : csp-count_occurrences-given {𝓁, _}
+csp-count_occurrences = record {
+  loop-i = λ now.
+      (length now.needle.now ≤ length now.haystack.now)
+      × (1 ≤ length now.needle.now)
+      × (now.limit ≡ length now.haystack.now - length now.needle.now)
+      × (now.count ≤ now.i);
+  loop-i-measure = λ now. (now.limit + 1) - now.i;
+}
+
+abbrev pub csp-has_inline_event_attr {𝓁} : csp-has_inline_event_attr-given {𝓁, _}
+csp-has_inline_event_attr = record {
+  loop-i = λ now. now.i ≤ length now.html.now;
+  loop-i-measure = λ now. length now.html - now.i;
+  loop-j = λ now. now.j ≤ length now.html.now;
+  loop-j-measure = λ now. length now.html - now.j;
+}
+
+abbrev pub redirect-has_crlf_or_nul {𝓁} : redirect-has_crlf_or_nul-given {𝓁, _}
+redirect-has_crlf_or_nul = record {
+  loop-i = λ _. ⊤;
+  loop-i-measure = λ now. length now.bytes - now.i;
+}
+
+abbrev pub json-trim_ows {𝓁} : json-trim_ows-given {𝓁, _}
+json-trim_ows = record {
+  loop-start = λ now. (now.end ≡ length now.bytes.now) × (now.start ≤ now.end);
+  loop-start-measure = λ now. now.end - now.start;
+  loop-end = λ now. (now.end ≤ length now.bytes.now) × (now.start ≤ now.end);
+  loop-end-measure = λ now. now.end - now.start;
+}
+
+abbrev pub json-eq_ci {𝓁} : json-eq_ci-given {𝓁, _}
+json-eq_ci = record {
+  loop-i = λ now. length now.a.now ≡ length now.b.now;
+  loop-i-measure = λ now. length now.a - now.i;
+}
+
+abbrev pub json-is_json_content_type {𝓁} : json-is_json_content_type-given {𝓁, _}
+json-is_json_content_type = record {
+  loop-i = λ now. now.semi ≡ length now.raw.now;
+  loop-i-measure = λ now. length now.raw - now.i;
+}
+
+abbrev pub json-impl-Cursor-a-skip_ws {𝓁} : json-impl-Cursor-a-skip_ws-given {𝓁, _}
+json-impl-Cursor-a-skip_ws = record {
+  loop-self = λ now.
+      (now.self.old.bytes.now ≡ now.args.self.old.bytes.now)
+      × (now.args.self.old.pos ≤ now.self.old.pos)
+      × (now.self.old.pos ≤ length now.self.old.bytes.now);
+  loop-self-measure = λ now. length now.self.bytes.now - now.self.pos;
+}
+
+abbrev pub json-impl-Cursor-a-parse_hex4 {𝓁} : json-impl-Cursor-a-parse_hex4-given {𝓁, _}
+json-impl-Cursor-a-parse_hex4 = record {
+  loop-k = λ now.
+      (now.k ≤ 4)
+      × (now.self.old.pos + 4 ≤ length now.self.old.bytes.now)
+      × (now.self.old.bytes.now ≡ now.args.self.old.bytes.now)
+      × (now.self.old.pos ≡ now.args.self.old.pos);
+  loop-k-measure = λ now. 4 - now.k;
+}
+
+abbrev pub json-impl-Cursor-a-parse_string {𝓁} : json-impl-Cursor-a-parse_string-given {𝓁, _}
+json-impl-Cursor-a-parse_string = record {
+  loop-self = λ now.
+      (now.self.old.bytes.now ≡ now.args.self.old.bytes.now)
+      × (now.args.self.old.pos < now.self.old.pos)
+      × (now.self.old.pos ≤ length now.self.old.bytes.now);
+  loop-self-measure = λ now. length now.self.bytes.now - now.self.pos;
+}
+
+abbrev pub json-impl-Cursor-a-skip_number {𝓁} : json-impl-Cursor-a-skip_number-given {𝓁, _}
+json-impl-Cursor-a-skip_number = record {
+  loop-self = λ now.
+      (now.self.old.bytes.now ≡ now.args.self.old.bytes.now)
+      × (now.args.self.old.pos < now.self.old.pos)
+      × (now.self.old.pos ≤ length now.self.old.bytes.now);
+  loop-self-measure = λ now. length now.self.bytes.now - now.self.pos;
+  loop-self-then-eq = λ now.
+      (now.self.old.bytes.now ≡ now.args.self.old.bytes.now)
+      × (now.args.self.old.pos < now.self.old.pos)
+      × (now.self.old.pos ≤ length now.self.old.bytes.now)
+      × (now.frac_digits ≤ now.self.old.pos);
+  loop-self-then-eq-measure = λ now. length now.self.bytes.now - now.self.pos;
+  loop-self-then-matches = λ now.
+      (now.self.old.bytes.now ≡ now.args.self.old.bytes.now)
+      × (now.args.self.old.pos < now.self.old.pos)
+      × (now.self.old.pos ≤ length now.self.old.bytes.now)
+      × (now.exp_digits ≤ now.self.old.pos);
+  loop-self-then-matches-measure = λ now. length now.self.bytes.now - now.self.pos;
+}
+
+abbrev pub json-impl-Cursor-a-skip_value {𝓁} : json-impl-Cursor-a-skip_value-given {𝓁, _}
+json-impl-Cursor-a-skip_value = record {
+  loop-state = λ now.
+      (now.self.old.bytes.now ≡ now.args.self.old.bytes.now)
+      × (now.args.self.old.pos ≤ now.self.old.pos)
+      × (now.self.old.pos ≤ length now.self.old.bytes.now)
+      × (now.initial_depth + length now.stack ≤ 64);
+  loop-state-measure = λ now.
+      (length now.self.bytes.now - now.self.pos) * 2 + cond (eqb now.state 5) 1 0;
+}
+
+abbrev pub json-parse_create_request {𝓁} : json-parse_create_request-given {𝓁, _}
+json-parse_create_request = record {
+  loop-cur = λ now.
+      (now.cur.bytes.now ≡ now.body.now)
+      × (now.cur.pos ≤ length now.cur.bytes.now);
+  loop-cur-measure = λ now. length now.cur.bytes.now - now.cur.pos;
+}
+
+abbrev pub json-write_json_string {𝓁} : json-write_json_string-given {𝓁, _}
+json-write_json_string = record {
+  loop-i = λ _. ⊤;
+  loop-i-measure = λ now. length now.bytes - now.i;
+}

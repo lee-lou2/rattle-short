@@ -1,0 +1,52 @@
+-- Pure mathematical specifications for RFC 2104 HMAC-SHA-256 and RFC 8018 PBKDF2-HMAC-SHA-256.
+
+from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌-◌
+from Rattle.codec.specs.Sha256 use Sha256Holds, sha256_digest
+from native.Bool use ltb
+from native.List use length, replicate, take
+from std.Bool use cond
+from std.List use List, [], ◌++◌, ◌∷◌
+
+abbrev pub xor_bytes_spec : List ℕ → List ℕ → List ℕ
+xor_bytes_spec (a ∷ ar) (b ∷ br) = bit_xor a b ∷ xor_bytes_spec ar br
+xor_bytes_spec _ _ = []
+
+abbrev pub xor_with_byte : ℕ → List ℕ → List ℕ
+xor_with_byte _ [] = []
+xor_with_byte k (b ∷ rest) = bit_xor b k ∷ xor_with_byte k rest
+
+abbrev pub hmac_normalize_key : List ℕ → List ℕ
+hmac_normalize_key key =
+    let hashed = cond (ltb 64 (length key)) (sha256_digest key) key in
+    take 64 (hashed ++ replicate (64 - length hashed) 0)
+
+abbrev pub hmac_sha256_spec : List ℕ → List ℕ → List ℕ
+hmac_sha256_spec key msg =
+    let k0 = hmac_normalize_key key in
+    let ipad = xor_with_byte 0x36 k0 in
+    let opad = xor_with_byte 0x5c k0 in
+    sha256_digest (opad ++ sha256_digest (ipad ++ msg))
+
+abbrev pub pbkdf2_iter : ℕ → List ℕ → List ℕ → List ℕ → List ℕ
+pbkdf2_iter zero _ _ acc = acc
+pbkdf2_iter (suc rem) pwd prev acc =
+    let next = hmac_sha256_spec pwd prev in
+    pbkdf2_iter rem pwd next (xor_bytes_spec acc next)
+
+-- 32-byte derived key (block index INT_32_BE(1) = [0, 0, 0, 1]), for SCRAM-SHA-256.
+abbrev pub pbkdf2_hmac_sha256_spec : List ℕ → List ℕ → ℕ → List ℕ
+pbkdf2_hmac_sha256_spec pwd salt zero = []
+pbkdf2_hmac_sha256_spec pwd salt (suc rem) =
+    let u1 = hmac_sha256_spec pwd (salt ++ [ 0, 0, 0, 1 ]) in
+    pbkdf2_iter rem pwd u1 u1
+
+-- Streaming HMAC-SHA-256 state predicate: cached post-block-0 ipad/opad states.
+abbrev pub HmacHolds :
+    List ℕ
+    → List ℕ → List ℕ → ℕ → ℕ
+    → List ℕ → List ℕ → ℕ → ℕ
+    → List ℕ → Type 0
+HmacHolds key ist iblk iblen itb ost oblk oblen otb msg =
+    let k0 = hmac_normalize_key key in
+    Sha256Holds ist iblk iblen itb (xor_with_byte 0x36 k0 ++ msg)
+    × Sha256Holds ost oblk oblen otb (xor_with_byte 0x5c k0)

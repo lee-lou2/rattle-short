@@ -1,0 +1,831 @@
+-- Formal AnTT theorems for MD5 padding, compression, streaming composition, and `pg_md5_password`.
+-- Zero holes, zero axioms, zero `proved = False`.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Md5 {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.codec.crate.contracts {𝓁} use md5-MD5_IV-value, md5-MD5_K-value, md5-MD5_S-value
+from Rattle.codec.crate.needs {𝓁} use
+    md5-compress-load-preserved-goal,
+    md5-compress-returns-goal,
+    md5-compress-rounds-init-goal,
+    md5-compress-rounds-preserved-goal,
+    md5-impl-Md5-finalize-pad_hi-init-goal,
+    md5-impl-Md5-finalize-pad_hi-preserved-goal,
+    md5-impl-Md5-finalize-pad_lo-init-goal,
+    md5-impl-Md5-finalize-pad_lo-preserved-goal,
+    md5-impl-Md5-finalize-write_len-init-goal,
+    md5-impl-Md5-finalize-write_len-preserved-goal,
+    md5-impl-Md5-finalize-write_out-preserved-goal,
+    md5-impl-Md5-finalize-returns-goal,
+    md5-impl-Md5-update-copy-preserved-goal,
+    md5-impl-Md5-update-feed-preserved-goal,
+    md5-impl-Md5-update-returns-goal,
+    md5-md5-returns-goal,
+    md5-pg_md5_password-loop-i-init-goal,
+    md5-pg_md5_password-loop-i-preserved-goal,
+    md5-pg_md5_password-returns-goal
+from Rattle.codec.specs.Hex use hex_encode_spec
+from Rattle.codec.specs.Md5 use
+    Md5Core, Md5Holds, U32_MOD, U64_MOD, add32, add_words4, load_le32_words, md5_compress,
+    md5_digest, md5_f, md5_g, md5_iv, md5_k, md5_pad, md5_pad_zeros, md5_process_fuel, md5_round,
+    md5_rounds, md5_s, not32, pg_md5_password_spec, rotl32, words_to_le_bytes
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next, take_next, written_next
+from Rattle.core.specs.Numbers.Bits use little_endian, of_little_endian
+from native.Bits use bit_and-two-pow-sub-one
+from native.Bool use eq_of_all_below, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.Decide use dec_lt
+from native.List use
+    drop, drop-append_of_le, drop-drop, drop-set-add, drop_of_length-le, elements, ext_get_or,
+    get_elem?, get_elem?-eq-get_or, get_or, get_or-append, get_or-append_right, get_or-drop,
+    get_or-replicate, get_or-set-ne, get_or-set_same, get_or-take, length, length-append,
+    length-take_of_le, lengths, replicate, set, take, take-append-drop, take-append_of_le,
+    take-length, take-replicate, take-set_of_le
+from native.Nat use mod-add-mod, mod-eq_of_lt, mod-mul-mod, suc-add, zero-add
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use some as Some
+from std.Path use Path, ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+cond_true : {P Q : Type 0} {b : Bool} → b ≡ true → cond b P Q → P
+cond_true {P} {Q} p h = subst (λ x. cond x P Q) p h
+
+cond_false : {P Q : Type 0} {b : Bool} → b ≡ false → cond b P Q → Q
+cond_false {P} {Q} p h = subst (λ x. cond x P Q) p h
+
+to_cond_true : {P Q : Type 0} {b : Bool} → b ≡ true → P → cond b P Q
+to_cond_true {P} {Q} p h = subst (λ x. cond x P Q) (sym p) h
+
+to_cond_false : {P Q : Type 0} {b : Bool} → b ≡ false → Q → cond b P Q
+to_cond_false {P} {Q} p h = subst (λ x. cond x P Q) (sym p) h
+
+take_nil : (n : ℕ) → Path (List ℕ) (take n []) []
+take_nil zero = refl
+take_nil (suc _) = refl
+
+drop_nil : (n : ℕ) → Path (List ℕ) (drop n []) []
+drop_nil zero = refl
+drop_nil (suc _) = refl
+
+take_add : (a b : ℕ) (xs : List ℕ) → take (a + b) xs ≡ take a xs ++ take b (drop a xs)
+take_add zero b xs =
+    ap (λ n. take n xs) (zero-add b)
+take_add (suc a) b [] =
+    take_nil (suc a + b)
+    ∙ sym (ap (λ xs. xs ++ take b (drop (suc a) [])) (take_nil (suc a))
+           ∙ ap (λ ys. take b ys) (drop_nil (suc a))
+           ∙ take_nil b)
+take_add (suc a) b (x ∷ xs) =
+    ap (λ n. take n (x ∷ xs)) (suc-add a b)
+    ∙ ap (λ ys. x ∷ ys) (take_add a b xs)
+
+take4_drop :
+    (xs : List ℕ) (off a b c d : ℕ)
+    → get_elem? xs off ≡ Some a → get_elem? xs (off + 1) ≡ Some b
+    → get_elem? xs (off + 2) ≡ Some c → get_elem? xs (off + 3) ≡ Some d
+    → take 4 (drop off xs) ≡ [ a, b, c, d ]
+take4_drop xs off a b c d e0 e1 e2 e3 =
+    let p1 : (off + 1) + 1 ≡ off + 2 = omega in
+    let p2 : (off + 2) + 1 ≡ off + 3 = omega in
+    ap (take 4) (drop_next xs off e0)
+    ∙ ap (λ ys. a ∷ take 3 ys) (drop_next xs (off + 1) e1)
+    ∙ ap (λ ys. a ∷ b ∷ take 2 ys) (ap (λ m. drop m xs) p1 ∙ drop_next xs (off + 2) e2)
+    ∙ ap (λ ys. a ∷ b ∷ c ∷ take 1 ys) (ap (λ m. drop m xs) p2 ∙ drop_next xs (off + 3) e3)
+
+get_elem?_drop :
+    (xs : List ℕ) (m i b : ℕ)
+    → m + i < length xs
+    → get_elem? xs (m + i) ≡ Some b
+    → get_elem? (drop m xs) i ≡ Some b
+get_elem?_drop xs m i b hlt e =
+    let h_d : i < length (drop m xs) = omega (hlt, lengths) in
+    let e1 = get_elem?-eq-get_or xs 0 {n = m + i} hlt in
+    let e2 = get_elem?-eq-get_or (drop m xs) 0 {n = i} h_d in
+    e2 ∙ ap Some (get_or-drop m xs i 0 ∙ grind only (e, e1))
+
+pub md5_pad_aligned : (msg : List ℕ) → length (md5_pad msg) % 64 ≡ 0
+unfolding md5_pad md5_pad_zeros
+md5_pad_aligned msg = omega (lengths)
+
+pub md5_iv_eq_spec : md5-MD5_IV-value ≡ md5_iv
+unfolding md5_iv
+md5_iv_eq_spec = refl
+
+pub md5_s_eq_spec : (i : ℕ) → i < 64 → get_or md5-MD5_S-value i 0 ≡ get_or md5_s i 0
+unfolding md5_s
+md5_s_eq_spec = eq_of_all_below 64 _ (λ i. get_or md5_s i 0) refl
+
+pub md5_k_eq_spec : (i : ℕ) → i < 64 → get_or md5-MD5_K-value i 0 ≡ get_or md5_k i 0
+unfolding md5_k
+md5_k_eq_spec = eq_of_all_below 64 _ (λ i. get_or md5_k i 0) refl
+
+pub md5_process_append :
+    (k1 k2 : ℕ) (st p1 p2 : List ℕ)
+    → length p1 ≡ k1 * 64
+    → length p2 ≡ k2 * 64
+    → md5_process_fuel (k1 + k2) st (p1 ++ p2)
+      ≡ md5_process_fuel k2 (md5_process_fuel k1 st p1) p2
+unfolding md5_process_fuel
+md5_process_append zero k2 st [] p2 _ _ =
+    ap (λ n. md5_process_fuel n st p2) (zero-add k2)
+md5_process_append zero k2 st (_ ∷ _) _ len _ = absurd (omega len)
+md5_process_append (suc k1) k2 st p1 p2 len1 len2 =
+    let sk : suc k1 + k2 ≡ suc (k1 + k2) = suc-add k1 k2 in
+    let h_ge : 64 ≤ length p1 = omega len1 in
+    let f1 : ltb (length (p1 ++ p2)) 64 ≡ false =
+      (ltb-eq-false_iff (length (p1 ++ p2)) 64).1 (omega (h_ge, lengths)) in
+    let f2 : ltb (length p1) 64 ≡ false = (ltb-eq-false_iff (length p1) 64).1 h_ge in
+    let ht : take 64 (p1 ++ p2) ≡ take 64 p1 = take-append_of_le 64 p1 p2 h_ge in
+    let hd : drop 64 (p1 ++ p2) ≡ drop 64 p1 ++ p2 = drop-append_of_le 64 p1 p2 h_ge in
+    let len_d : length (drop 64 p1) ≡ k1 * 64 = omega (len1, lengths) in
+    let ih = md5_process_append k1 k2 (md5_compress st (take 64 p1)) (drop 64 p1) p2 len_d len2 in
+    let rhs_step : md5_process_fuel k2 (cond (ltb (length p1) 64) st (md5_process_fuel k1 (md5_compress st (take 64 p1)) (drop 64 p1))) p2
+                   ≡ md5_process_fuel k2 (md5_process_fuel k1 (md5_compress st (take 64 p1)) (drop 64 p1)) p2 =
+      ap (λ x. md5_process_fuel k2 x p2)
+         (subst (λ b. cond b st (md5_process_fuel k1 (md5_compress st (take 64 p1)) (drop 64 p1))
+                      ≡ md5_process_fuel k1 (md5_compress st (take 64 p1)) (drop 64 p1)) (sym f2) refl) in
+    ap (λ n. md5_process_fuel n st (p1 ++ p2)) sk
+    ∙ subst (λ b. cond b st (md5_process_fuel (k1 + k2) (md5_compress st (take 64 (p1 ++ p2))) (drop 64 (p1 ++ p2)))
+                  ≡ md5_process_fuel (k1 + k2) (md5_compress st (take 64 p1)) (drop 64 p1 ++ p2)) (sym f1)
+        (ap (λ blk. md5_process_fuel (k1 + k2) (md5_compress st blk) (drop 64 (p1 ++ p2))) ht
+         ∙ ap (md5_process_fuel (k1 + k2) (md5_compress st (take 64 p1))) hd)
+    ∙ ih
+    ∙ sym rhs_step
+
+pub md5_process_snoc :
+    (k : ℕ) (st pfx blk : List ℕ)
+    → length pfx ≡ k * 64
+    → length blk ≡ 64
+    → md5_process_fuel (suc k) st (pfx ++ blk)
+      ≡ md5_compress (md5_process_fuel k st pfx) blk
+unfolding md5_process_fuel
+md5_process_snoc k st pfx blk lp lb =
+    let sk : suc k ≡ k + 1 = omega in
+    let st' = md5_process_fuel k st pfx in
+    let f : ltb (length blk) 64 ≡ false =
+      (ltb-eq-false_iff (length blk) 64).1 (omega lb) in
+    let tail : cond (ltb (length blk) 64) st' (md5_compress st' (take 64 blk))
+               ≡ md5_compress st' blk =
+      subst (λ b. cond b st' (md5_compress st' (take 64 blk)) ≡ md5_compress st' blk)
+        (sym f)
+        (ap (md5_compress st') (ap (λ n. take n blk) (sym lb) ∙ take-length blk)) in
+    ap (λ n. md5_process_fuel n st (pfx ++ blk)) sk
+    ∙ md5_process_append k 1 st pfx blk lp (omega lb)
+    ∙ tail
+
+load_le32_words_snoc :
+    (i : ℕ) (bs : List ℕ)
+    → i * 4 + 4 ≤ length bs
+    → load_le32_words (suc i) bs
+      ≡ load_le32_words i bs ++ [ of_little_endian (take 4 (drop (i * 4) bs)) ]
+unfolding load_le32_words
+load_le32_words_snoc zero bs _ = refl
+load_le32_words_snoc (suc i) bs h =
+    let ieq : 4 + i * 4 ≡ suc i * 4 = omega in
+    let deq : drop (i * 4) (drop 4 bs) ≡ drop (suc i * 4) bs =
+      drop-drop (i * 4) 4 bs ∙ ap (λ n. drop n bs) ieq in
+    ap (λ r. of_little_endian (take 4 bs) ∷ r)
+       (load_le32_words_snoc i (drop 4 bs) (omega (h, lengths))
+        ∙ ap (λ xs. load_le32_words i (drop 4 bs) ++ [ of_little_endian (take 4 xs) ]) deq)
+
+pub words_to_le_bytes_append :
+    (xs ys : List ℕ) → words_to_le_bytes (xs ++ ys) ≡ words_to_le_bytes xs ++ words_to_le_bytes ys
+unfolding words_to_le_bytes
+words_to_le_bytes_append [] ys = refl
+words_to_le_bytes_append (w ∷ xs) ys =
+    ap (λ r. little_endian 4 w ++ r) (words_to_le_bytes_append xs ys)
+    ∙ sym (append_assoc (little_endian 4 w) (words_to_le_bytes xs) (words_to_le_bytes ys))
+
+md5_core_append_lt64 :
+    (st blk : List ℕ) (blen : ℕ) (s extra : List ℕ) (blk' : List ℕ)
+    → Md5Core st blk blen s
+    → blen + length extra < 64
+    → take blen blk' ≡ take blen blk
+    → take (length extra) (drop blen blk') ≡ extra
+    → Md5Core st blk' (blen + length extra) (s ++ extra)
+md5_core_append_lt64 st blk blen s extra blk' core hlt hkeep hcopy =
+    let full = length s / 64 * 64 in
+    let hfull_le : full ≤ length s = omega core.0 in
+    let full_eq : length (s ++ extra) / 64 * 64 ≡ full = omega (core.0, hlt, lengths) in
+    let div_eq : length (s ++ extra) / 64 ≡ length s / 64 = omega (core.0, hlt, lengths) in
+    let tail_eq : take (blen + length extra) blk' ≡ drop (length (s ++ extra) / 64 * 64) (s ++ extra) =
+      take_add blen (length extra) blk'
+      ∙ ap (λ xs. xs ++ take (length extra) (drop blen blk')) hkeep
+      ∙ ap (λ ys. take blen blk ++ ys) hcopy
+      ∙ ap (λ xs. xs ++ extra) core.1
+      ∙ sym (drop-append_of_le full s extra hfull_le)
+      ∙ ap (λ n. drop n (s ++ extra)) (sym full_eq) in
+    let pfx_eq : take full s ≡ take (length (s ++ extra) / 64 * 64) (s ++ extra) =
+      sym (take-append_of_le full s extra hfull_le)
+      ∙ ap (λ n. take n (s ++ extra)) (sym full_eq) in
+    (omega (core.0, hlt, lengths),
+     tail_eq,
+     core.2
+     ∙ ap (md5_process_fuel (length s / 64) md5_iv) pfx_eq
+     ∙ ap (λ n. md5_process_fuel n md5_iv (take (length (s ++ extra) / 64 * 64) (s ++ extra))) (sym div_eq))
+
+md5_core_append_eq64 :
+    (st blk : List ℕ) (blen : ℕ) (s extra : List ℕ) (blk' : List ℕ)
+    → length blk' ≡ 64
+    → Md5Core st blk blen s
+    → blen + length extra ≡ 64
+    → take blen blk' ≡ take blen blk
+    → take (length extra) (drop blen blk') ≡ extra
+    → Md5Core (md5_compress st blk') blk' 0 (s ++ extra)
+md5_core_append_eq64 st blk blen s extra blk' lb core heq hkeep hcopy =
+    let k = length s / 64 in
+    let full = k * 64 in
+    let pfx = take full s in
+    let blk_split : take blen blk' ++ take (length extra) (drop blen blk') ≡ blk' =
+      sym (take_add blen (length extra) blk')
+      ∙ ap (λ n. take n blk') (heq ∙ sym lb)
+      ∙ take-length blk' in
+    let s_eq : s ++ extra ≡ pfx ++ blk' =
+      ap (λ xs. xs ++ extra) (sym (take-append-drop full s))
+      ∙ append_assoc pfx (drop full s) extra
+      ∙ ap (λ ys. pfx ++ (ys ++ extra)) (sym core.1)
+      ∙ ap (λ ys. pfx ++ ys) (ap (λ xs. xs ++ extra) (sym hkeep) ∙ ap (λ xs. take blen blk' ++ xs) (sym hcopy) ∙ blk_split) in
+    let div_eq : length (s ++ extra) / 64 ≡ suc k = omega (core.0, heq, lengths) in
+    let full_eq : length (s ++ extra) / 64 * 64 ≡ length (s ++ extra) = omega (core.0, heq, lengths) in
+    (omega (core.0, heq, lengths),
+     sym (ap (λ n. drop n (s ++ extra)) full_eq ∙ drop_of_length-le (s ++ extra) omega),
+     ap (λ st0. md5_compress st0 blk') core.2
+     ∙ sym (md5_process_snoc k md5_iv pfx blk' (omega (core.0, lengths)) lb)
+     ∙ ap (md5_process_fuel (suc k) md5_iv) (sym s_eq ∙ sym (take-length (s ++ extra)) ∙ ap (λ n. take n (s ++ extra)) (sym full_eq))
+     ∙ ap (λ n. md5_process_fuel n md5_iv (take (length (s ++ extra) / 64 * 64) (s ++ extra))) (sym div_eq))
+
+-- ---- compress goals
+
+pub md5-compress-load-preserved : md5-compress-load-preserved-goal
+md5-compress-load-preserved k =
+    let i = k.load.i in
+    let off = k.off.result in
+    let bs = k.args.block.now in
+    let quad : take 4 (drop (i * 4) bs) ≡ [ k.element-block.value, k.element-block-2.value, k.element-block-3.value, k.element-block-4.value ] =
+      ap (λ m. take 4 (drop m bs)) (sym k.off.is)
+      ∙ take4_drop bs off k.element-block.value k.element-block-2.value k.element-block-3.value k.element-block-4.value
+          k.element-block.is k.element-block-2.is k.element-block-3.is k.element-block-4.is in
+    let w_val : k.from_le_bytes-m.result ≡ of_little_endian (take 4 (drop (i * 4) bs)) =
+      k.from_le_bytes-m.ensures.value.0 ∙ ap of_little_endian (sym quad) in
+    let m' = set k.load.m i k.from_le_bytes-m.result in
+    let si : i + 1 ≡ suc i = omega in
+    (omega (k.i.is, k.load-test.is),
+     ap (λ j. take j m') k.i.is
+     ∙ written_next k.load.m i k.from_le_bytes-m.result (omega (k.ranges-load.m-length, k.load-test.is))
+     ∙ ap (λ xs. xs ++ [ k.from_le_bytes-m.result ]) k.load.invariant.1
+     ∙ ap (λ v. load_le32_words i bs ++ [ v ]) w_val
+     ∙ sym (load_le32_words_snoc i bs (omega (k.ranges.block-length, k.load-test.is)))
+     ∙ sym (ap (λ n. load_le32_words n bs) si)
+     ∙ sym (ap (λ j. load_le32_words j bs) k.i.is))
+
+pub md5-compress-rounds-init : md5-compress-rounds-init-goal
+md5-compress-rounds-init k =
+    let i_eq : k.load.i ≡ 16 = omega (k.load.invariant.0, k.load-test.is) in
+    let m_eq : k.load.m ≡ load_le32_words 16 k.args.block.now =
+      sym (ap (λ n. take n k.load.m) (i_eq ∙ sym k.ranges-load.m-length) ∙ take-length k.load.m)
+      ∙ k.load.invariant.1
+      ∙ ap (λ n. load_le32_words n k.args.block.now) i_eq in
+    let st_eq : [ k.element-state.value, k.element-state-2.value, k.element-state-3.value, k.element-state-4.value ] ≡ k.args.state.old =
+      grind only (k.ranges.state-length, k.element-state.is, k.element-state-2.is, k.element-state-3.is, k.element-state-4.is) in
+    (omega,
+     ap (λ m. md5_rounds 64 0 [ k.element-state.value, k.element-state-2.value, k.element-state-3.value, k.element-state-4.value ] m) m_eq
+     ∙ ap (λ st. md5_rounds 64 0 st (load_le32_words 16 k.args.block.now)) st_eq)
+
+pub md5-compress-rounds-preserved : md5-compress-rounds-preserved-goal
+unfolding md5_rounds md5_round md5_f md5_g not32 add32 rotl32
+md5-compress-rounds-preserved k =
+    let r = k.rounds.r in
+    let k_eq : k.element-value.value ≡ get_or md5_k r 0 =
+      let ge = get_elem?-eq-get_or md5-MD5_K-value 0 {n = r} (omega k.rounds-test.is) in
+      grind_qf (k.element-value.is, ge, md5_k_eq_spec r k.rounds-test.is) in
+    let s_eq : k.element-value-2.value ≡ get_or md5_s r 0 =
+      let ge = get_elem?-eq-get_or md5-MD5_S-value 0 {n = r} (omega k.rounds-test.is) in
+      grind_qf (k.element-value-2.is, ge, md5_s_eq_spec r k.rounds-test.is) in
+    let m_eq : k.element-m.value ≡ get_or k.load.m k.if-r-lt16.value-field-1 0 =
+      let g_lt : k.if-r-lt16.value-field-1 < 16 =
+        grind only (k.rounds-test.is, k.if-r-lt16.branch, bit_and-two-pow-sub-one 4) in
+      let ge = get_elem?-eq-get_or k.load.m 0 {n = k.if-r-lt16.value-field-1} (omega (k.ranges-load.m-length, g_lt)) in
+      grind_qf (k.element-m.is, ge) in
+    let step_eq : [ k.rounds.d, k.wrapping_add-b.result, k.rounds.b, k.rounds.c ]
+                  ≡ md5_round r [ k.rounds.a, k.rounds.b, k.rounds.c, k.rounds.d ] k.load.m =
+      grind only (k.if-r-lt16.branch, k.ranges-rounds.b, k.ranges-rounds.d,
+                  k.wrapping_add.ensures.value, k.wrapping_add-2.ensures.value,
+                  k.wrapping_add-tmp.ensures.value, k.wrapping_add-b.ensures.value,
+                  k.rotate_left.ensures.value, k_eq, s_eq, m_eq,
+                  bit_and-two-pow-sub-one 4, mod-eq_of_lt, U32_MOD) in
+    let sr : k.r.result ≡ suc r = omega k.r.is in
+    let rem_eq : 64 - r ≡ suc (64 - k.r.result) = omega (k.r.is, k.rounds-test.is) in
+    (omega (k.r.is, k.rounds-test.is),
+     ap (λ st. md5_rounds (64 - k.r.result) k.r.result st k.load.m) step_eq
+     ∙ ap (λ j. md5_rounds (64 - k.r.result) j (md5_round r [ k.rounds.a, k.rounds.b, k.rounds.c, k.rounds.d ] k.load.m) k.load.m) sr
+     ∙ sym (ap (λ n. md5_rounds n r [ k.rounds.a, k.rounds.b, k.rounds.c, k.rounds.d ] k.load.m) rem_eq)
+     ∙ k.rounds.invariant.1)
+
+pub md5-compress-returns : md5-compress-returns-goal
+unfolding md5_compress add_words4 add32
+md5-compress-returns k =
+    let r_eq : k.rounds.r ≡ 64 = omega (k.rounds.invariant.0, k.rounds-test.is) in
+    let rem_zero : 64 - k.rounds.r ≡ 0 = omega r_eq in
+    let fin_eq : [ k.rounds.a, k.rounds.b, k.rounds.c, k.rounds.d ]
+                 ≡ md5_rounds 64 0 k.args.state.old (load_le32_words 16 k.args.block.now) =
+      sym (ap (λ n. md5_rounds n k.rounds.r [ k.rounds.a, k.rounds.b, k.rounds.c, k.rounds.d ] k.load.m) rem_zero)
+      ∙ k.rounds.invariant.1 in
+    grind only (k.end-state, k.ranges.state-length, k.element-state.is, k.element-state-5.is,
+                k.element-state-6.is, k.element-state-7.is,
+                k.wrapping_add-state.ensures.value, k.wrapping_add-state-2.ensures.value,
+                k.wrapping_add-state-3.ensures.value, k.wrapping_add-state-4.ensures.value,
+                fin_eq, U32_MOD)
+
+-- ---- Md5::update goals
+
+pub md5-impl-Md5-update-copy-preserved : md5-impl-Md5-update-copy-preserved-goal
+md5-impl-Md5-update-copy-preserved k =
+    let inv = k.copy.invariant in
+    let j = k.copy.j in
+    let blen = k.feed.self-block_len in
+    let blk' = set k.copy.self-block (blen + j) k.element-data.value in
+    let h_keep : take blen blk' ≡ take blen k.feed.self-block =
+      take-set_of_le blen k.copy.self-block (blen + j) k.element-data.value omega ∙ inv.7 in
+    let h_drop : drop blen blk' ≡ set (drop blen k.copy.self-block) j k.element-data.value =
+      drop-set-add blen k.copy.self-block j k.element-data.value in
+    let h_copy : take (j + 1) (drop blen blk') ≡ take (j + 1) (drop k.feed.idx k.args.data.now) =
+      ap (take (j + 1)) h_drop
+      ∙ written_next (drop blen k.copy.self-block) j k.element-data.value (omega (k.ranges-copy.self-block-length, inv.3, k.copy-test.is, lengths))
+      ∙ ap (λ xs. xs ++ [ k.element-data.value ]) inv.8
+      ∙ sym (take_next (drop k.feed.idx k.args.data.now) j
+               (get_elem?_drop k.args.data.now k.feed.idx j k.element-data.value
+                  (omega (k.copy-test.is, inv.1, inv.2)) k.element-data.is)) in
+    (omega (k.j.is, k.copy-test.is),
+     inv.1, inv.2, inv.3, inv.4, inv.5, inv.6, h_keep,
+     ap (λ m. take m (drop blen blk')) k.j.is ∙ h_copy ∙ sym (ap (λ m. take m (drop k.feed.idx k.args.data.now)) k.j.is))
+
+pub md5-impl-Md5-update-feed-preserved : md5-impl-Md5-update-feed-preserved-goal
+md5-impl-Md5-update-feed-preserved k =
+    let fi = k.feed.invariant in
+    let ci = k.copy.invariant in
+    let j_eq : k.copy.j ≡ k.if-avail-space.take_n = omega (ci.0, k.copy-test.is) in
+    let extra = take k.if-avail-space.take_n (drop k.feed.idx k.args.data.now) in
+    let ex_len : length extra ≡ k.if-avail-space.take_n =
+      length-take_of_le k.if-avail-space.take_n (drop k.feed.idx k.args.data.now) (omega (ci.1, ci.2, lengths)) in
+    let h_copy : take (length extra) (drop k.feed.self-block_len k.copy.self-block) ≡ extra =
+      ap (λ m. take m (drop k.feed.self-block_len k.copy.self-block)) (ex_len ∙ sym j_eq)
+      ∙ ci.8
+      ∙ ap (λ m. take m (drop k.feed.idx k.args.data.now)) j_eq in
+    (omega (k.idx.is, ci.1),
+     fi.1,
+     omega (k.if-block_len-eq64.branch, ci.3),
+     fi.3,
+     λ s hs.
+       let core = fi.4 s hs in
+       let step = elim k.if-block_len-eq64.branch as (λ _. Md5Core k.if-block_len-eq64.self-state k.copy.self-block k.if-block_len-eq64.self-block_len (s ++ take k.feed.idx k.args.data.now ++ extra)) [
+         | inl w ↦
+             let eq64 = md5_core_append_eq64 k.feed.self-state k.feed.self-block k.feed.self-block_len
+                          (s ++ take k.feed.idx k.args.data.now) extra k.copy.self-block
+                          k.ranges-copy.self-block-length core (omega (ex_len, w.if-block_len-eq64.is)) ci.7 h_copy in
+             grind only (w.self-state-is, w.self-block_len-is, w.compress.ensures.value, eq64)
+         | inr w ↦
+             let lt64 = md5_core_append_lt64 k.feed.self-state k.feed.self-block k.feed.self-block_len
+                          (s ++ take k.feed.idx k.args.data.now) extra k.copy.self-block
+                          core (omega (ex_len, ci.3, w.if-block_len-eq64.is)) ci.7 h_copy in
+             grind only (w.self-state-is, w.self-block_len-is, ex_len, lt64)
+       ] in
+       let s_eq : s ++ take k.feed.idx k.args.data.now ++ extra ≡ s ++ take k.idx.result k.args.data.now =
+         append_assoc s (take k.feed.idx k.args.data.now) extra
+         ∙ ap (λ ys. s ++ ys) (sym (take_add k.feed.idx k.if-avail-space.take_n k.args.data.now) ∙ sym (ap (λ n. take n k.args.data.now) k.idx.is)) in
+       subst (Md5Core k.if-block_len-eq64.self-state k.copy.self-block k.if-block_len-eq64.self-block_len) s_eq step)
+
+pub md5-impl-Md5-update-returns : md5-impl-Md5-update-returns-goal
+md5-impl-Md5-update-returns k =
+    λ s hs.
+      let idx_eq : k.feed.idx ≡ length k.args.data.now =
+        omega (k.feed.invariant.0, k.feed.invariant.1, k.feed-test.is) in
+      let core = k.feed.invariant.4 s hs.0 in
+      let tb : k.wrapping_add-total_bytes.result ≡ length (s ++ k.args.data.now) % U64_MOD =
+        k.wrapping_add-total_bytes.ensures.value
+        ∙ ap (λ x. (x + k.len-len.result) % U64_MOD) hs.1
+        ∙ mod-add-mod (length s) U64_MOD k.len-len.result
+        ∙ ap (λ n. (length s + n) % U64_MOD) k.len-len.ensures.value
+        ∙ sym (ap (λ n. n % U64_MOD) (length-append s k.args.data.now)) in
+      grind only (k.end-self, idx_eq, core, tb, take-length)
+
+-- ---- Md5::finalize goals
+
+pub md5-impl-Md5-finalize-pad_hi-init : md5-impl-Md5-finalize-pad_hi-init-goal
+md5-impl-Md5-finalize-pad_hi-init k =
+    (omega (k.ranges.self-block_len, k.if-block_len-gt56.is),
+     omega, omega k.if-block_len-gt56.is, refl,
+     written_next k.args.self.block k.args.self.block_len 128 (omega (k.ranges.self-block-length, k.if-block_len-gt56.is)),
+     λ j h1 h2. absurd (omega (h1, h2)))
+
+pub md5-impl-Md5-finalize-pad_hi-preserved : md5-impl-Md5-finalize-pad_hi-preserved-goal
+md5-impl-Md5-finalize-pad_hi-preserved k =
+    let inv = k.pad_hi.invariant in
+    let bl = k.pad_hi.self-block_len in
+    let blk' = set k.pad_hi.self-block bl 0 in
+    (omega k.pad_hi-test.is,
+     omega inv.1, inv.2, inv.3,
+     take-set_of_le (k.args.self.block_len + 1) k.pad_hi.self-block bl 0 (omega inv.1) ∙ inv.4,
+     λ j h1 h2.
+       elim (dec_lt j bl) [
+         | yes hjb ↦ get_or-set-ne k.pad_hi.self-block bl j 0 0 (omega hjb) ∙ inv.5 j h1 hjb
+         | no hge ↦
+             let jeq : j ≡ bl = omega (hge, h2) in
+             ap (λ x. get_or blk' x 0) jeq
+             ∙ get_or-set_same k.pad_hi.self-block bl 0 0 (omega (k.ranges-pad_hi.self-block-length, k.pad_hi-test.is))
+       ])
+
+replicate_snoc : (n a : ℕ) → replicate n a ++ [ a ] ≡ replicate (suc n) a
+unfolding replicate
+replicate_snoc zero a = refl
+replicate_snoc (suc n) a = ap (λ xs. a ∷ xs) (replicate_snoc n a)
+
+pad_block_eq :
+    (blk orig : List ℕ) (bl n : ℕ)
+    → n ≤ length blk
+    → bl ≤ length orig
+    → bl < n
+    → take (bl + 1) blk ≡ take bl orig ++ [ 0x80 ]
+    → ((j : ℕ) → bl + 1 ≤ j → j < n → get_or blk j 0 ≡ 0)
+    → take n blk ≡ take bl orig ++ [ 0x80 ] ++ replicate (n - (bl + 1)) 0
+pad_block_eq blk orig bl n hblk horig hlt hpref hzero =
+    let pfx = take bl orig ++ [ 0x80 ] in
+    let pfx_len : length pfx ≡ bl + 1 = omega (horig, lengths) in
+    let rhs = pfx ++ replicate (n - (bl + 1)) 0 in
+    let lhs_len : length (take n blk) ≡ n = length-take_of_le n blk hblk in
+    let rhs_len : length rhs ≡ n = omega (pfx_len, hlt, lengths) in
+    ext_get_or 0 (take n blk) rhs (lhs_len ∙ sym rhs_len)
+      λ j hj.
+        let hj_n : j < n = omega (lhs_len, hj) in
+        let tl : get_or (take n blk) j 0 ≡ get_or blk j 0 = get_or-take n blk j 0 hj_n in
+        elim (dec_lt j (bl + 1)) [
+          | yes hjp ↦
+              tl
+              ∙ sym (get_or-take (bl + 1) blk j 0 hjp)
+              ∙ ap (λ xs. get_or xs j 0) hpref
+              ∙ sym (get_or-append pfx (replicate (n - (bl + 1)) 0) 0 j (omega (pfx_len, hjp)))
+          | no hnj ↦
+              let hge : bl + 1 ≤ j = omega hnj in
+              let hr_len : length pfx ≤ j = omega (pfx_len, hge) in
+              tl
+              ∙ hzero j hge hj_n
+              ∙ sym (get_or-replicate 0 0 (n - (bl + 1)) (omega (pfx_len, hge, hj_n)))
+              ∙ sym (get_or-append_right pfx (replicate (n - (bl + 1)) 0) 0 j hr_len)
+        ]
+
+pub md5-impl-Md5-finalize-pad_lo-init : md5-impl-Md5-finalize-pad_lo-init-goal
+unfolding replicate
+md5-impl-Md5-finalize-pad_lo-init k =
+    elim k.if-block_len-gt56.branch [
+      | inl w ↦
+          let inv = w.pad_hi.invariant in
+          let bl_eq : w.pad_hi.self-block_len ≡ 64 = omega (inv.0, w.pad_hi-test.is) in
+          let hlt_f : ltb k.args.self.block_len 56 ≡ false =
+            (ltb-eq-false_iff k.args.self.block_len 56).1 inv.2 in
+          let sub_eq : 64 - (k.args.self.block_len + 1) ≡ 63 - k.args.self.block_len = omega in
+          let blk_eq : w.pad_hi.self-block ≡ take k.args.self.block_len k.args.self.block ++ [ 0x80 ] ++ replicate (63 - k.args.self.block_len) 0 =
+            sym (take-length w.pad_hi.self-block)
+            ∙ ap (λ m. take m w.pad_hi.self-block) w.ranges-pad_hi.self-block-length
+            ∙ pad_block_eq w.pad_hi.self-block k.args.self.block k.args.self.block_len 64
+                (omega w.ranges-pad_hi.self-block-length)
+                (omega k.ranges.self-block-length)
+                (omega (inv.0, inv.1, bl_eq))
+                inv.4
+                (λ j h1 h2. inv.5 j h1 (omega (bl_eq, h2)))
+            ∙ ap (λ m. take k.args.self.block_len k.args.self.block ++ [ 0x80 ] ++ replicate m 0) sub_eq in
+          (omega w.self-block_len-is,
+           omega (inv.0, inv.1, bl_eq),
+           to_cond_false hlt_f
+             (w.self-state-is ∙ w.compress.ensures.value
+              ∙ ap (λ st. md5_compress st w.pad_hi.self-block) inv.3
+              ∙ ap (md5_compress k.args.self.state) blk_eq,
+              ap (λ m. take m k.if-block_len-gt56.self-block) w.self-block_len-is
+              ∙ ap (λ m. replicate m 0) (sym w.self-block_len-is)))
+      | inr w ↦
+          let hlt_t : ltb k.args.self.block_len 56 ≡ true =
+            (ltb-eq-true_iff k.args.self.block_len 56).1 (omega w.if-block_len-gt56.is) in
+          (omega (w.self-block_len-is, w.if-block_len-gt56.is),
+           omega w.if-block_len-gt56.is,
+           to_cond_true hlt_t
+             (w.self-state-is,
+              omega w.self-block_len-is,
+              ap (λ xs. take (k.args.self.block_len + 1) xs) w.self-block-is
+              ∙ written_next k.args.self.block k.args.self.block_len 128 (omega (k.ranges.self-block-length, w.if-block_len-gt56.is)),
+              λ j h1 h2. absurd (omega (h1, h2, w.self-block_len-is))))
+    ]
+
+pub md5-impl-Md5-finalize-pad_lo-preserved : md5-impl-Md5-finalize-pad_lo-preserved-goal
+md5-impl-Md5-finalize-pad_lo-preserved k =
+    let inv = k.pad_lo.invariant in
+    let bl = k.pad_lo.self-block_len in
+    let blk' = set k.pad_lo.self-block bl 0 in
+    let body : cond (ltb k.args.self.block_len 56)
+                 ((k.if-block_len-gt56.self-state ≡ k.args.self.state)
+                  × (k.args.self.block_len < bl + 1)
+                  × (take (k.args.self.block_len + 1) blk' ≡ take k.args.self.block_len k.args.self.block ++ [ 0x80 ])
+                  × ((j : ℕ) → k.args.self.block_len + 1 ≤ j → j < bl + 1 → get_or blk' j 0 ≡ 0))
+                 ((k.if-block_len-gt56.self-state
+                   ≡ md5_compress k.args.self.state (take k.args.self.block_len k.args.self.block ++ [ 0x80 ] ++ replicate (63 - k.args.self.block_len) 0))
+                  × (take (bl + 1) blk' ≡ replicate (bl + 1) 0)) =
+      elim (dec_lt k.args.self.block_len 56) [
+        | yes hlt ↦
+            let hlt_t : ltb k.args.self.block_len 56 ≡ true = (ltb-eq-true_iff k.args.self.block_len 56).1 hlt in
+            let p = cond_true hlt_t inv.2 in
+            to_cond_true hlt_t
+              (p.0,
+               omega p.1,
+               take-set_of_le (k.args.self.block_len + 1) k.pad_lo.self-block bl 0 (omega p.1) ∙ p.2,
+               λ j h1 h2.
+                 elim (dec_lt j bl) [
+                   | yes hjb ↦ get_or-set-ne k.pad_lo.self-block bl j 0 0 (omega hjb) ∙ p.3 j h1 hjb
+                   | no hge ↦
+                       let jeq : j ≡ bl = omega (hge, h2) in
+                       ap (λ x. get_or blk' x 0) jeq ∙ get_or-set_same k.pad_lo.self-block bl 0 0 (omega (k.ranges-pad_lo.self-block-length, k.pad_lo-test.is))
+                 ])
+        | no hge ↦
+            let hlt_f : ltb k.args.self.block_len 56 ≡ false = (ltb-eq-false_iff k.args.self.block_len 56).1 (omega hge) in
+            let p = cond_false hlt_f inv.2 in
+            let b1 : bl + 1 ≡ suc bl = omega in
+            to_cond_false hlt_f
+              (p.0,
+               written_next k.pad_lo.self-block bl 0 (omega (k.ranges-pad_lo.self-block-length, k.pad_lo-test.is))
+               ∙ ap (λ xs. xs ++ [ 0 ]) p.1
+               ∙ replicate_snoc bl 0
+               ∙ ap (λ m. replicate m 0) (sym b1))
+      ] in
+    (omega k.pad_lo-test.is, inv.1, body)
+
+pub md5-impl-Md5-finalize-write_len-init : md5-impl-Md5-finalize-write_len-init-goal
+md5-impl-Md5-finalize-write_len-init k =
+    let inv = k.pad_lo.invariant in
+    let bl_eq : k.pad_lo.self-block_len ≡ 56 = omega (inv.0, k.pad_lo-test.is) in
+    let lb_eq : k.to_le_bytes-len_bytes.result ≡ little_endian 8 ((k.args.self.total_bytes * 8) % U64_MOD) =
+      k.to_le_bytes-len_bytes.ensures.value ∙ ap (little_endian 8) k.wrapping_mul-bit_len.ensures.value in
+    let mid : cond (ltb k.args.self.block_len 56)
+                ((k.if-block_len-gt56.self-state ≡ k.args.self.state)
+                 × (take 56 k.pad_lo.self-block ≡ take k.args.self.block_len k.args.self.block ++ [ 0x80 ] ++ replicate (55 - k.args.self.block_len) 0))
+                ((k.if-block_len-gt56.self-state
+                  ≡ md5_compress k.args.self.state (take k.args.self.block_len k.args.self.block ++ [ 0x80 ] ++ replicate (63 - k.args.self.block_len) 0))
+                 × (take 56 k.pad_lo.self-block ≡ replicate 56 0)) =
+      elim (dec_lt k.args.self.block_len 56) [
+        | yes hlt ↦
+            let hlt_t : ltb k.args.self.block_len 56 ≡ true = (ltb-eq-true_iff k.args.self.block_len 56).1 hlt in
+            let p = cond_true hlt_t inv.2 in
+            let sub_eq : 56 - (k.args.self.block_len + 1) ≡ 55 - k.args.self.block_len = omega in
+            to_cond_true hlt_t
+              (p.0,
+               pad_block_eq k.pad_lo.self-block k.args.self.block k.args.self.block_len 56
+                 (omega k.ranges-pad_lo.self-block-length)
+                 (omega k.ranges.self-block-length)
+                 hlt p.2
+                 (λ j h1 h2. p.3 j h1 (omega (bl_eq, h2)))
+               ∙ ap (λ m. take k.args.self.block_len k.args.self.block ++ [ 0x80 ] ++ replicate m 0) sub_eq)
+        | no hge ↦
+            let hlt_f : ltb k.args.self.block_len 56 ≡ false = (ltb-eq-false_iff k.args.self.block_len 56).1 (omega hge) in
+            let p = cond_false hlt_f inv.2 in
+            to_cond_false hlt_f
+              (p.0,
+               ap (λ m. take m k.pad_lo.self-block) (sym bl_eq) ∙ p.1 ∙ ap (λ m. replicate m 0) bl_eq)
+      ] in
+    (omega, omega inv.1, lb_eq, mid, refl)
+
+pub md5-impl-Md5-finalize-write_len-preserved : md5-impl-Md5-finalize-write_len-preserved-goal
+md5-impl-Md5-finalize-write_len-preserved k =
+    let inv = k.write_len.invariant in
+    let i = k.write_len.i in
+    let blk' = set k.write_len.self-block (56 + i) k.element-len_bytes.value in
+    (omega (k.i.is, k.write_len-test.is),
+     inv.1, inv.2,
+     rw (take-set_of_le 56 k.write_len.self-block (56 + i) k.element-len_bytes.value omega) inv.3,
+     ap (λ m. take m (drop 56 blk')) k.i.is
+     ∙ ap (take (i + 1)) (drop-set-add 56 k.write_len.self-block i k.element-len_bytes.value)
+     ∙ written_next (drop 56 k.write_len.self-block) i k.element-len_bytes.value (omega (k.ranges-write_len.self-block-length, k.write_len-test.is, lengths))
+     ∙ ap (λ xs. xs ++ [ k.element-len_bytes.value ]) inv.4
+     ∙ sym (take_next k.to_le_bytes-len_bytes.result i k.element-len_bytes.is)
+     ∙ sym (ap (λ m. take m k.to_le_bytes-len_bytes.result) k.i.is))
+
+pub md5-impl-Md5-finalize-write_out-preserved : md5-impl-Md5-finalize-write_out-preserved-goal
+md5-impl-Md5-finalize-write_out-preserved k =
+    grind only (k.write_out.invariant, k.write_out-test.is, k.w.is, k.off.is,
+                k.element-self-state.is, k.to_le_bytes-b.ensures.value,
+                k.element-b.is, k.element-b-2.is, k.element-b-3.is, k.element-b-4.is,
+                k.ranges-write_out.out-length, words_to_le_bytes_append,
+                take_next, written_next, append_assoc, lengths)
+
+replicate_add : (a b v : ℕ) → replicate (a + b) v ≡ replicate a v ++ replicate b v
+unfolding replicate
+replicate_add zero b v = ap (λ n. replicate n v) (zero-add b)
+replicate_add (suc a) b v =
+    ap (λ n. replicate n v) (suc-add a b) ∙ ap (λ xs. v ∷ xs) (replicate_add a b v)
+
+len_le8 : (x : ℕ) → length (little_endian 8 x) ≡ 8
+unfolding little_endian
+len_le8 _ = refl
+
+add_words4_len : (xs ys : List ℕ) → length xs ≡ 4 → length ys ≡ 4 → length (add_words4 xs ys) ≡ 4
+unfolding add_words4
+add_words4_len (_ ∷ _ ∷ _ ∷ _ ∷ []) (_ ∷ _ ∷ _ ∷ _ ∷ []) _ _ = refl
+add_words4_len [] _ hx _ = absurd (omega hx)
+add_words4_len (_ ∷ []) _ hx _ = absurd (omega hx)
+add_words4_len (_ ∷ _ ∷ []) _ hx _ = absurd (omega hx)
+add_words4_len (_ ∷ _ ∷ _ ∷ []) _ hx _ = absurd (omega hx)
+add_words4_len (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _) _ hx _ = absurd (omega hx)
+add_words4_len (_ ∷ _ ∷ _ ∷ _ ∷ []) [] _ hy = absurd (omega hy)
+add_words4_len (_ ∷ _ ∷ _ ∷ _ ∷ []) (_ ∷ []) _ hy = absurd (omega hy)
+add_words4_len (_ ∷ _ ∷ _ ∷ _ ∷ []) (_ ∷ _ ∷ []) _ hy = absurd (omega hy)
+add_words4_len (_ ∷ _ ∷ _ ∷ _ ∷ []) (_ ∷ _ ∷ _ ∷ []) _ hy = absurd (omega hy)
+add_words4_len (_ ∷ _ ∷ _ ∷ _ ∷ []) (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _) _ hy = absurd (omega hy)
+
+md5_round_len : (r : ℕ) (st m : List ℕ) → length st ≡ 4 → length (md5_round r st m) ≡ 4
+unfolding md5_round
+md5_round_len _ (_ ∷ _ ∷ _ ∷ _ ∷ []) _ _ = refl
+md5_round_len _ [] _ h = absurd (omega h)
+md5_round_len _ (_ ∷ []) _ h = absurd (omega h)
+md5_round_len _ (_ ∷ _ ∷ []) _ h = absurd (omega h)
+md5_round_len _ (_ ∷ _ ∷ _ ∷ []) _ h = absurd (omega h)
+md5_round_len _ (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _) _ h = absurd (omega h)
+
+md5_rounds_len : (rem r : ℕ) (st m : List ℕ) → length st ≡ 4 → length (md5_rounds rem r st m) ≡ 4
+unfolding md5_rounds
+md5_rounds_len zero _ _ _ h = h
+md5_rounds_len (suc rem) r st m h =
+    md5_rounds_len rem (suc r) (md5_round r st m) m (md5_round_len r st m h)
+
+md5_compress_len : (st blk : List ℕ) → length st ≡ 4 → length (md5_compress st blk) ≡ 4
+unfolding md5_compress
+md5_compress_len st blk h =
+    add_words4_len st (md5_rounds 64 0 st (load_le32_words 16 blk)) h
+      (md5_rounds_len 64 0 st (load_le32_words 16 blk) h)
+
+md5_process_len : (fuel : ℕ) (st bs : List ℕ) → length st ≡ 4 → length (md5_process_fuel fuel st bs) ≡ 4
+unfolding md5_process_fuel
+md5_process_len zero _ _ h = h
+md5_process_len (suc fuel) st bs h =
+    elim (ltb (length bs) 64) as (λ b. length (cond b st (md5_process_fuel fuel (md5_compress st (take 64 bs)) (drop 64 bs))) ≡ 4) [
+      | true ↦ h
+      | false ↦ md5_process_len fuel (md5_compress st (take 64 bs)) (drop 64 bs) (md5_compress_len st (take 64 bs) h)
+    ]
+
+pub md5-impl-Md5-finalize-returns : md5-impl-Md5-finalize-returns-goal
+unfolding md5_digest md5_pad md5_pad_zeros
+md5-impl-Md5-finalize-returns k =
+    λ s hs.
+      let w_eq : k.write_out.w ≡ 4 = omega (k.write_out.invariant.0, k.write_out-test.is) in
+      let i_eq : k.write_len.i ≡ 8 = omega (k.write_len.invariant.0, k.write_len-test.is) in
+      let bit_eq : (k.args.self.total_bytes * 8) % U64_MOD ≡ (length s * 8) % U64_MOD =
+        ap (λ x. (x * 8) % U64_MOD) hs.1 ∙ mod-mul-mod (length s) 8 U64_MOD in
+      let bl = k.args.self.block_len in
+      let st0 = k.args.self.state in
+      let blk0 = k.args.self.block in
+      let blk_fin = k.write_len.self-block in
+      let full = length s / 64 * 64 in
+      let pfx = take full s in
+      let tail = little_endian 8 ((length s * 8) % U64_MOD) in
+      let len_bytes_eq : k.to_le_bytes-len_bytes.result ≡ tail =
+        k.write_len.invariant.2 ∙ ap (little_endian 8) bit_eq in
+      let tail_len : length tail ≡ 8 = len_le8 ((length s * 8) % U64_MOD) in
+      let drp56_len : length (drop 56 blk_fin) ≡ 8 = omega (k.ranges-write_len.self-block-length, lengths) in
+      let tail8 : drop 56 blk_fin ≡ tail =
+        sym (take-length (drop 56 blk_fin))
+        ∙ ap (λ m. take m (drop 56 blk_fin)) drp56_len
+        ∙ ap (λ m. take m (drop 56 blk_fin)) (sym i_eq)
+        ∙ k.write_len.invariant.4
+        ∙ ap (λ m. take m k.to_le_bytes-len_bytes.result) i_eq
+        ∙ ap (take 8) len_bytes_eq
+        ∙ ap (λ m. take m tail) (sym tail_len)
+        ∙ take-length tail in
+      let blk_fin_eq : blk_fin ≡ take 56 blk_fin ++ tail =
+        sym (take-append-drop 56 blk_fin) ∙ ap (λ xs. take 56 blk_fin ++ xs) tail8 in
+      let s_eq : s ≡ pfx ++ take bl blk0 =
+        sym (take-append-drop full s) ∙ ap (λ xs. pfx ++ xs) (sym hs.0.1) in
+      let pfx_len : length pfx ≡ (length s / 64) * 64 = omega (hs.0.0, lengths) in
+      let st_fin_eq : k.borrow-compress-2.new ≡ md5_process_fuel (length (md5_pad s) / 64) md5_iv (md5_pad s) =
+        let blk_fin_len : length blk_fin ≡ 64 = k.ranges-write_len.self-block-length in
+        elim (dec_lt bl 56) [
+          | yes hlt ↦
+              let lt_t : ltb bl 56 ≡ true = (ltb-eq-true_iff bl 56).1 hlt in
+              let p = cond_true lt_t k.write_len.invariant.3 in
+              let z_eq : (55 + 64 - length s % 64) % 64 ≡ 55 - bl = omega (hs.0.0, hlt) in
+              let pad_eq : (s ++ [ 0x80 ] ++ replicate ((55 + 64 - length s % 64) % 64) 0 ++ tail) ≡ pfx ++ blk_fin =
+                ap (λ z. s ++ [ 0x80 ] ++ replicate z 0 ++ tail) z_eq
+                ∙ ap (λ x. x ++ [ 0x80 ] ++ replicate (55 - bl) 0 ++ tail) s_eq
+                ∙ ap (λ x. x ++ replicate (55 - bl) 0 ++ tail) (append_assoc pfx (take bl blk0) [ 0x80 ])
+                ∙ ap (λ x. x ++ tail) (append_assoc pfx (take bl blk0 ++ [ 0x80 ]) (replicate (55 - bl) 0))
+                ∙ append_assoc pfx (take bl blk0 ++ [ 0x80 ] ++ replicate (55 - bl) 0) tail
+                ∙ ap (λ x. pfx ++ x) (ap (λ y. y ++ tail) (sym p.1) ∙ sym blk_fin_eq) in
+              let div_eq : length (s ++ [ 0x80 ] ++ replicate ((55 + 64 - length s % 64) % 64) 0 ++ tail) / 64
+                           ≡ suc (length s / 64) =
+                ap (λ xs. length xs / 64) pad_eq ∙ omega (pfx_len, blk_fin_len, lengths) in
+              k.compress-2.ensures.value
+              ∙ ap (λ st. md5_compress st blk_fin) (p.0 ∙ hs.0.2)
+              ∙ sym (md5_process_snoc (length s / 64) md5_iv pfx blk_fin pfx_len blk_fin_len)
+              ∙ ap (λ n. md5_process_fuel n md5_iv (pfx ++ blk_fin)) (sym div_eq)
+              ∙ ap (md5_process_fuel (length (s ++ [ 0x80 ] ++ replicate ((55 + 64 - length s % 64) % 64) 0 ++ tail) / 64) md5_iv) (sym pad_eq)
+          | no hge ↦
+              let lt_f : ltb bl 56 ≡ false = (ltb-eq-false_iff bl 56).1 (omega hge) in
+              let p = cond_false lt_f k.write_len.invariant.3 in
+              let blk1 = take bl blk0 ++ [ 0x80 ] ++ replicate (63 - bl) 0 in
+              let blk1_len : length blk1 ≡ 64 = omega (k.ranges.self-block-length, k.write_len.invariant.1, hge, lengths) in
+              let z_eq : (55 + 64 - length s % 64) % 64 ≡ (63 - bl) + 56 =
+                omega (hs.0.0, hge, k.write_len.invariant.1) in
+              let pad_eq : (s ++ [ 0x80 ] ++ replicate ((55 + 64 - length s % 64) % 64) 0 ++ tail) ≡ (pfx ++ blk1) ++ blk_fin =
+                ap (λ z. s ++ [ 0x80 ] ++ replicate z 0 ++ tail) z_eq
+                ∙ ap (λ rs. s ++ [ 0x80 ] ++ rs ++ tail) (replicate_add (63 - bl) 56 0)
+                ∙ ap (λ x. x ++ [ 0x80 ] ++ (replicate (63 - bl) 0 ++ replicate 56 0) ++ tail) s_eq
+                ∙ ap (λ x. x ++ (replicate (63 - bl) 0 ++ replicate 56 0) ++ tail) (append_assoc pfx (take bl blk0) [ 0x80 ])
+                ∙ ap (λ x. x ++ tail) (sym (append_assoc (pfx ++ (take bl blk0 ++ [ 0x80 ])) (replicate (63 - bl) 0) (replicate 56 0)))
+                ∙ ap (λ x. (x ++ replicate 56 0) ++ tail) (append_assoc pfx (take bl blk0 ++ [ 0x80 ]) (replicate (63 - bl) 0))
+                ∙ append_assoc (pfx ++ blk1) (replicate 56 0) tail
+                ∙ ap (λ x. (pfx ++ blk1) ++ x) (ap (λ y. y ++ tail) (sym p.1) ∙ sym blk_fin_eq) in
+              let div_eq : length (s ++ [ 0x80 ] ++ replicate ((55 + 64 - length s % 64) % 64) 0 ++ tail) / 64
+                           ≡ suc (suc (length s / 64)) =
+                ap (λ xs. length xs / 64) pad_eq ∙ omega (pfx_len, blk1_len, blk_fin_len, lengths) in
+              k.compress-2.ensures.value
+              ∙ ap (λ st. md5_compress st blk_fin) (p.0 ∙ ap (λ st. md5_compress st blk1) hs.0.2 ∙ sym (md5_process_snoc (length s / 64) md5_iv pfx blk1 pfx_len blk1_len))
+              ∙ sym (md5_process_snoc (suc (length s / 64)) md5_iv (pfx ++ blk1) blk_fin (omega (pfx_len, blk1_len, lengths)) blk_fin_len)
+              ∙ ap (λ n. md5_process_fuel n md5_iv ((pfx ++ blk1) ++ blk_fin)) (sym div_eq)
+              ∙ ap (md5_process_fuel (length (s ++ [ 0x80 ] ++ replicate ((55 + 64 - length s % 64) % 64) 0 ++ tail) / 64) md5_iv) (sym pad_eq)
+        ] in
+      let out_len16 : length k.write_out.out ≡ 16 = k.ranges-write_out.out-length in
+      let st_fin_len : length k.borrow-compress-2.new ≡ 4 =
+        ap length st_fin_eq ∙ md5_process_len (length (md5_pad s) / 64) md5_iv (md5_pad s) refl in
+      sym (take-length k.write_out.out)
+      ∙ ap (λ m. take m k.write_out.out) out_len16
+      ∙ ap (λ w. take (w * 4) k.write_out.out) (sym w_eq)
+      ∙ k.write_out.invariant.1
+      ∙ ap (λ w. words_to_le_bytes (take w k.borrow-compress-2.new)) w_eq
+      ∙ ap words_to_le_bytes (ap (λ m. take m k.borrow-compress-2.new) (sym st_fin_len) ∙ take-length k.borrow-compress-2.new)
+      ∙ ap words_to_le_bytes st_fin_eq
+
+-- ---- md5 & pg_md5_password goals
+
+pub md5-md5-returns : md5-md5-returns-goal
+md5-md5-returns k =
+    let h0 = k.new-h.ensures.value in
+    let h1 = k.update.ensures.value [] h0 in
+    k.finalize.ensures.value ([] ++ k.args.data.now) h1
+
+pub md5-pg_md5_password-loop-i-init : md5-pg_md5_password-loop-i-init-goal
+md5-pg_md5_password-loop-i-init k =
+    let out0 = set (set (set (replicate 35 0) 0 109) 1 100) 2 53 in
+    let pref : take 3 out0 ≡ [ 109, 100, 53 ] =
+      ext_get_or 0 (take 3 out0) [ 109, 100, 53 ] (omega lengths)
+        λ j hj. grind only (hj, lengths, elements) in
+    (omega, pref, refl)
+
+pub md5-pg_md5_password-loop-i-preserved : md5-pg_md5_password-loop-i-preserved-goal
+md5-pg_md5_password-loop-i-preserved k =
+    let i = k.loop-i.i in
+    let v = k.element-outer_hex.value in
+    let out' = set k.loop-i.out (3 + i) v in
+    let pref_ok : take 3 out' ≡ [ 109, 100, 53 ] =
+      take-set_of_le 3 k.loop-i.out (3 + i) v omega ∙ k.loop-i.invariant.1 in
+    let dropped : drop 3 out' ≡ set (drop 3 k.loop-i.out) i v =
+      drop-set-add 3 k.loop-i.out i v in
+    let dlen : i < length (drop 3 k.loop-i.out) = omega (k.ranges-loop-i.out-length, k.loop-i-test.is, lengths) in
+    let body_ok : take (i + 1) (drop 3 out') ≡ take (i + 1) k.hex_encode_16-outer_hex.result =
+      ap (take (i + 1)) dropped
+      ∙ written_next (drop 3 k.loop-i.out) i v dlen
+      ∙ ap (λ xs. xs ++ [ v ]) k.loop-i.invariant.2
+      ∙ sym (take_next k.hex_encode_16-outer_hex.result i k.element-outer_hex.is) in
+    (omega (k.i.is, k.loop-i-test.is),
+     pref_ok,
+     ap (λ j. take j (drop 3 out')) k.i.is
+     ∙ body_ok
+     ∙ sym (ap (λ j. take j k.hex_encode_16-outer_hex.result) k.i.is))
+
+pub md5-pg_md5_password-returns : md5-pg_md5_password-returns-goal
+md5-pg_md5_password-returns k =
+    let i_eq : k.loop-i.i ≡ 32 = omega (k.loop-i.invariant.0, k.loop-i-test.is) in
+    let inner0 = k.new-inner.ensures.value in
+    let inner1 = k.update.ensures.value [] inner0 in
+    let inner2 = k.update-2.ensures.value ([] ++ k.args.password.now) inner1 in
+    let inner_d : k.finalize.result ≡ md5_digest (k.args.password.now ++ k.args.user.now) =
+      k.finalize.ensures.value (k.args.password.now ++ k.args.user.now) inner2 in
+    let inner_hex_eq : k.hex_encode_16-inner_hex.result
+                       ≡ hex_encode_spec (md5_digest (k.args.password.now ++ k.args.user.now)) =
+      k.hex_encode_16-inner_hex.ensures.value ∙ ap hex_encode_spec inner_d in
+    let outer0 = k.new-outer.ensures.value in
+    let outer1 = k.update-3.ensures.value [] outer0 in
+    let outer2 = k.update-4.ensures.value ([] ++ k.hex_encode_16-inner_hex.result) outer1 in
+    let outer_d : k.finalize-2.result
+                  ≡ md5_digest (k.hex_encode_16-inner_hex.result ++ k.args.salt.now) =
+      k.finalize-2.ensures.value (k.hex_encode_16-inner_hex.result ++ k.args.salt.now) outer2 in
+    let outer_hex_eq : k.hex_encode_16-outer_hex.result
+                       ≡ hex_encode_spec (md5_digest (hex_encode_spec (md5_digest (k.args.password.now ++ k.args.user.now)) ++ k.args.salt.now)) =
+      k.hex_encode_16-outer_hex.ensures.value
+      ∙ ap hex_encode_spec (outer_d ∙ ap (λ xs. md5_digest (xs ++ k.args.salt.now)) inner_hex_eq) in
+    let dlen : k.loop-i.i ≡ length (drop 3 k.loop-i.out) =
+      omega (i_eq, k.ranges-loop-i.out-length, lengths) in
+    let hlen : k.loop-i.i ≡ length k.hex_encode_16-outer_hex.result =
+      omega (i_eq, k.hex_encode_16-outer_hex.range-length) in
+    let drop_eq : drop 3 k.loop-i.out ≡ k.hex_encode_16-outer_hex.result =
+      sym (ap (λ n. take n (drop 3 k.loop-i.out)) dlen ∙ take-length (drop 3 k.loop-i.out))
+      ∙ k.loop-i.invariant.2
+      ∙ ap (λ n. take n k.hex_encode_16-outer_hex.result) hlen
+      ∙ take-length k.hex_encode_16-outer_hex.result in
+    let spec_outer = hex_encode_spec (md5_digest (hex_encode_spec (md5_digest (k.args.password.now ++ k.args.user.now)) ++ k.args.salt.now)) in
+    sym (take-append-drop 3 k.loop-i.out)
+    ∙ ap (λ xs. take 3 k.loop-i.out ++ xs) (drop_eq ∙ outer_hex_eq)
+    ∙ ap (λ p. p ++ spec_outer) k.loop-i.invariant.1

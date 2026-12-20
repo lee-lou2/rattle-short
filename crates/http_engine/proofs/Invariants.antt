@@ -1,0 +1,174 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.http_engine.specs use all_decimal_digits, is_header_value_safe, no_slash
+from native.List use get_elem?, get_or, length
+from Rattle.http_engine.crate.given use
+    date-format_http_date_crlf-given,
+    db_pool-run_db_worker-given,
+    parser-has_conn_token-given,
+    parser-parse_content_length-given,
+    parser-parse_method-given,
+    parser-parse_request-given,
+    parser-scan_headers-given,
+    parser-trim_ows_span-given,
+    parser-try_parse_fast_get-given,
+    response-is_header_value_safe-given,
+    response-push_json_string-given,
+    response-push_u64_dec-given,
+    router-bytes_eq-given,
+    router-is_single_segment-given,
+    server-parse_cgroup_cpu_max-given,
+    worker-copy_date_to_crlf-given
+
+abbrev pub date-format_http_date_crlf {𝓁} : date-format_http_date_crlf-given {𝓁, _}
+date-format_http_date_crlf = record {
+  loop-i = λ now. (now.i ≤ 37) × (length now.out.old ≡ 39);
+  loop-i-measure = λ now. 37 - now.i;
+}
+
+abbrev pub worker-copy_date_to_crlf {𝓁} : worker-copy_date_to_crlf-given {𝓁, _}
+worker-copy_date_to_crlf = record {
+  loop-i = λ now. (now.i ≤ 37) × (length now.dst.old ≡ 39);
+  loop-i-measure = λ now. 37 - now.i;
+}
+
+abbrev pub db_pool-run_db_worker {𝓁} : db_pool-run_db_worker-given {𝓁, _}
+db_pool-run_db_worker = record {
+  loop-job_opt = λ _. ⊤;
+  loop-q = λ now. now.q.debt.is_owed ≡ false;
+}
+
+abbrev pub server-parse_cgroup_cpu_max {𝓁} : server-parse_cgroup_cpu_max-given {𝓁, _}
+server-parse_cgroup_cpu_max = record {
+  loop-i = λ now. (now.i ≤ now.n) × (now.n ≡ length now.content.now);
+  loop-i-measure = λ now. now.n - now.i;
+  loop-i-2 = λ now. (now.i ≤ now.n) × (now.n ≡ length now.content.now);
+  loop-i-2-measure = λ now. now.n - now.i;
+  loop-i-3 = λ now. (now.i ≤ now.n) × (now.n ≡ length now.content.now);
+  loop-i-3-measure = λ now. now.n - now.i;
+  loop-i-4 = λ now. (now.i ≤ now.n) × (now.n ≡ length now.content.now);
+  loop-i-4-measure = λ now. now.n - now.i;
+}
+
+abbrev pub router-is_single_segment {𝓁} : router-is_single_segment-given {𝓁, _}
+router-is_single_segment = record {
+  loop-i = λ now.
+      (1 ≤ now.i)
+      × (now.i ≤ length now.path.now)
+      × (2 ≤ length now.path.now)
+      × (get_or now.path.now 0 0 ≡ 47)
+      × (no_slash (drop 1 (take now.i now.path.now)) ≡ true);
+  loop-i-measure = λ now. length now.path - now.i;
+}
+
+abbrev pub router-bytes_eq {𝓁} : router-bytes_eq-given {𝓁, _}
+router-bytes_eq = record {
+  loop-i = λ now.
+      (now.i ≤ length now.a.now)
+      × (length now.a.now ≡ length now.b.now)
+      × (take now.i now.a.now ≡ take now.i now.b.now);
+  loop-i-measure = λ now. length now.a - now.i;
+}
+
+abbrev pub response-is_header_value_safe {𝓁} : response-is_header_value_safe-given {𝓁, _}
+response-is_header_value_safe = record {
+  loop-i = λ now.
+      (now.i ≤ length now.value.now)
+      × (is_header_value_safe (take now.i now.value.now) ≡ true);
+  loop-i-measure = λ now. length now.value - now.i;
+}
+
+abbrev pub response-push_u64_dec {𝓁} : response-push_u64_dec-given {𝓁, _}
+response-push_u64_dec = record {
+  loop-v = λ now. now.pos ≤ 20;
+  loop-v-measure = λ now. now.pos;
+}
+
+abbrev pub response-push_json_string {𝓁} : response-push_json_string-given {𝓁, _}
+response-push_json_string = record {
+  loop-i = λ now. now.i ≤ length now.s.now;
+  loop-i-measure = λ now. length now.s - now.i;
+}
+
+abbrev pub parser-trim_ows_span {𝓁} : parser-trim_ows_span-given {𝓁, _}
+parser-trim_ows_span = record {
+  loop-s = λ now. (now.start ≤ now.s) × (now.s ≤ now.e) × (now.e ≤ now.end) × (now.end ≤ length now.buf.now);
+  loop-s-measure = λ now. now.e - now.s;
+  loop-e = λ now. (now.start ≤ now.s) × (now.s ≤ now.e) × (now.e ≤ now.end) × (now.end ≤ length now.buf.now);
+  loop-e-measure = λ now. now.e - now.s;
+}
+
+abbrev pub parser-parse_content_length {𝓁} : parser-parse_content_length-given {𝓁, _}
+parser-parse_content_length = record {
+  loop-i = λ now.
+      (now.i ≤ length now.val.now)
+      × (now.acc ≤ 32768)
+      × (all_decimal_digits (take now.i now.val.now) ≡ true);
+  loop-i-measure = λ now. length now.val - now.i;
+}
+
+abbrev pub parser-has_conn_token {𝓁} : parser-has_conn_token-given {𝓁, _}
+parser-has_conn_token = record {
+  loop-i = λ now. (now.i ≤ now.n) × (now.n ≡ length now.val.now);
+  loop-i-measure = λ now. now.n - now.i;
+  loop-s = λ now. (now.i ≤ now.s) × (now.s ≤ now.n) × (now.n ≡ length now.val.now);
+  loop-s-measure = λ now. now.n - now.s;
+  loop-e = λ now. (now.s ≤ now.e) × (now.e ≤ now.n) × (now.n ≡ length now.val.now);
+  loop-e-measure = λ now. now.n - now.e;
+  loop-te = λ now. (now.s ≤ now.te) × (now.te ≤ now.e) × (now.e ≤ now.n) × (now.n ≡ length now.val.now);
+  loop-te-measure = λ now. now.te - now.s;
+}
+
+abbrev pub parser-parse_method {𝓁} : parser-parse_method-given {𝓁, _}
+parser-parse_method = record {
+  loop-i = λ now. now.i ≤ length now.m.now;
+  loop-i-measure = λ now. length now.m - now.i;
+}
+
+abbrev pub parser-scan_headers {𝓁} : parser-scan_headers-given {𝓁, _}
+parser-scan_headers = record {
+  loop-pos = λ now.
+      (now.pos ≤ now.limit)
+      × (now.limit ≤ 16384)
+      × (now.limit ≤ length now.buf.now)
+      × (now.cl ≤ 32768)
+      × (now.host.start + now.host.len ≤ now.pos)
+      × (now.origin.start + now.origin.len ≤ now.pos)
+      × (now.site.start + now.site.len ≤ now.pos)
+      × (now.xfp.start + now.xfp.len ≤ now.pos)
+      × (now.cf_ip.start + now.cf_ip.len ≤ now.pos)
+      × (now.content_type.start + now.content_type.len ≤ now.pos)
+      × (now.user_agent.start + now.user_agent.len ≤ now.pos);
+  loop-pos-measure = λ now. now.limit - now.pos;
+  loop-colon = λ now. (now.name_start ≤ now.colon) × (now.colon ≤ now.limit) × (now.limit ≤ 16384) × (now.limit ≤ length now.buf.now);
+  loop-colon-measure = λ now. now.limit - now.colon;
+  loop-line_end = λ now. (now.val_raw_start ≤ now.line_end) × (now.line_end ≤ now.limit) × (now.limit ≤ 16384) × (now.limit ≤ length now.buf.now);
+  loop-line_end-measure = λ now. now.limit - now.line_end;
+}
+
+abbrev pub parser-try_parse_fast_get {𝓁} : parser-try_parse_fast_get-given {𝓁, _}
+parser-try_parse_fast_get = record {
+  loop-i = λ now. (5 ≤ now.i) × (now.i ≤ now.key_limit) × (now.key_limit ≤ 21) × (now.key_limit ≤ length now.buf.now);
+  loop-i-measure = λ now. now.key_limit - now.i;
+  loop-qi = λ now. (now.key_end + 1 ≤ now.qi) × (now.qi ≤ now.q_limit) × (now.q_limit ≤ 16384) × (now.q_limit ≤ length now.buf.now);
+  loop-qi-measure = λ now. now.q_limit - now.qi;
+}
+
+abbrev pub parser-parse_request {𝓁} : parser-parse_request-given {𝓁, _}
+parser-parse_request = record {
+  loop-sp1 = λ now. (now.sp1 ≤ now.limit) × (now.limit ≤ 16384) × (now.limit ≤ length now.buf.now);
+  loop-sp1-measure = λ now. now.limit - now.sp1;
+  loop-sp2 = λ now.
+      (now.target_start ≤ now.sp2)
+      × (now.sp2 ≤ now.limit)
+      × (now.limit ≤ 16384)
+      × (now.limit ≤ length now.buf.now)
+      × ((now.path_end ≡ 0) ⊎ ((now.target_start ≤ now.path_end) × (now.path_end ≤ now.sp2)));
+  loop-sp2-measure = λ now. now.limit - now.sp2;
+}

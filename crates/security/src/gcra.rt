@@ -1,0 +1,341 @@
+//! Per-IP GCRA (Generic Cell Rate Algorithm) write rate limiter with IPv6 `/64` masking,
+//! IPv4-mapped canonicalization, trusted-peer `CF-Connecting-IP` extraction, and lazy 60 s pruning.
+//!
+//! All core GCRA arithmetic and key masking are `#[total]` and overflow-free (`u128` nanoseconds).
+//! Sharded across 16 `Mutex` buckets using secret-seeded `DefaultHasher` (HashDoS-safe, no panic).
+
+use std::collections::HashMap;
+use std::hash::{BuildHasher, DefaultHasher, Hash};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::Mutex;
+
+use crate::origin_guard::{is_trusted_peer, is_valid_header_value};
+use crate::ssrf::parse_ip_strict;
+
+pub const RATE_LIMIT_SHARDS: usize = 16;
+pub const PRUNE_INTERVAL_NS: u64 = 60_000_000_000;
+pub const MAX_RATE_LIMIT_RPS: u32 = 1_000_000_000;
+const NANOS_PER_SEC: u128 = 1_000_000_000;
+
+/// Canonical rate-limit bucket key: IPv4 or high 64 bits of non-mapped IPv6 (`/64` subnet).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RateKey {
+    V4(u32),
+    V6Prefix64(u64),
+}
+
+impl RateKey {
+    /// Deterministic shard index in `0..16` (simple avalanche mix over key bits).
+    #[inline]
+    pub fn shard_index(self) -> usize
+        ensures { result < 16 }
+    {
+        let h: u64 = match self {
+            RateKey::V4(v4) => (v4 as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15),
+            RateKey::V6Prefix64(prefix) => prefix.wrapping_mul(0xbf58_476d_1ce4_e5b9),
+        };
+        ((h >> 60) & 0x0f) as usize
+    }
+}
+
+/// Canonicalizes `::ffff:a.b.c.d` to `RateKey::V4(a.b.c.d)` and masks non-mapped IPv6 to `/64`
+/// (zeroing the low 64 bits so rotating host bits cannot bypass rate limits).
+#[inline]
+pub fn limit_key(ip: IpAddr) -> RateKey {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => RateKey::V4(v4.to_bits()),
+        IpAddr::V6(v6) => {
+            let prefix = (v6.to_bits() >> 64) as u64;
+            RateKey::V6Prefix64(prefix)
+        }
+    }
+}
+
+/// Expands a `RateKey` back to `IpAddr` (with low 64 bits provably `0` for IPv6).
+#[inline]
+pub fn limit_key_ip(ip: IpAddr) -> IpAddr
+    ensures { result ≡ specs.gcra.limit_key ip }
+{
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from_bits((v6.to_bits() >> 64) << 64)),
+    }
+}
+
+/// Extracts the GCRA client bucket key from the direct TCP peer and optional `CF-Connecting-IP`.
+/// Trusts `CF-Connecting-IP` ONLY when:
+///   1. `peer` is loopback/private/ULA (canonicalizing IPv4-mapped IPv6),
+///   2. there is at most one `CF-Connecting-IP` header (`!dup_cf_ip`), and
+///   3. it parses strictly via `IpAddr::from_str` (exact parity with `guard.rs`).
+#[inline]
+pub fn extract_client_key(
+    peer: Option<IpAddr>,
+    cf_connecting_ip: Option<&[u8]>,
+    dup_cf_ip: bool,
+) -> RateKey {
+    let Some(peer_ip) = peer else {
+        return RateKey::V4(Ipv4Addr::LOCALHOST.to_bits());
+    };
+    let canon_peer = peer_ip.to_canonical();
+    if is_trusted_peer(canon_peer) && !dup_cf_ip {
+        if let Some(raw) = cf_connecting_ip {
+            if is_valid_header_value(raw) {
+                if let Some(client_ip) = parse_ip_strict(raw) {
+                    return limit_key(client_ip);
+                }
+            }
+        }
+    }
+    limit_key(canon_peer)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GcraDecision {
+    Allow { new_tat_ns: u128 },
+    Deny { retry_after_secs: u64, wait_ns: u128 },
+}
+
+/// Pure, total, overflow-free GCRA transition in monotonic nanoseconds (`u128`).
+///
+/// Matches `tower_governor` semantics:
+/// - `burst_offset = burst * emission_ns`
+/// - Starting from `tat_ns = 0` at fixed `now_ns`, the first `burst` requests succeed and
+///   request `burst + 1` fails with `retry_after_secs >= 1`.
+/// - Rejected requests preserve `tat_ns` (never extend the penalty window).
+#[inline]
+pub fn gcra_step(
+    tat_ns: u128,
+    now_ns: u128,
+    emission_ns: u64,
+    burst: u32,
+) -> GcraDecision
+    requires {
+        (1 ≤ emission_ns)
+        × (emission_ns ≤ 1000000000)
+        × (1 ≤ burst)
+        × (now_ns < 2 ^ 120)
+        × (tat_ns ≤ now_ns + burst * emission_ns)
+    }
+    ensures {
+        elim result [
+          | types.Allow new_tat_ns ↦
+              (specs.gcra.is_allowed tat_ns now_ns emission_ns burst ≡ true)
+              × (new_tat_ns ≡ specs.gcra.new_tat_of tat_ns now_ns emission_ns)
+              × (new_tat_ns ≤ now_ns + burst * emission_ns)
+          | types.Deny retry_after_secs wait_ns ↦
+              (specs.gcra.is_allowed tat_ns now_ns emission_ns burst ≡ false)
+              × (wait_ns ≡ specs.gcra.wait_ns_of tat_ns now_ns emission_ns burst)
+              × (1 ≤ retry_after_secs)
+        ]
+    }
+{
+    let emission = emission_ns as u128;
+    let burst_offset = (burst as u128) * emission;
+    let base = if tat_ns > now_ns { tat_ns } else { now_ns };
+    let new_tat = base + emission;
+    let allow_at = new_tat.saturating_sub(burst_offset);
+    if now_ns >= allow_at {
+        GcraDecision::Allow { new_tat_ns: new_tat }
+    } else {
+        let wait_ns = allow_at - now_ns;
+        let secs_128 = (wait_ns + (NANOS_PER_SEC - 1)) / NANOS_PER_SEC;
+        let retry_after_secs = if secs_128 == 0 {
+            1u64
+        } else if secs_128 > (u64::MAX as u128) {
+            u64::MAX
+        } else {
+            secs_128 as u64
+        };
+        GcraDecision::Deny {
+            retry_after_secs,
+            wait_ns,
+        }
+    }
+}
+
+/// Panic-free secret-seeded `BuildHasher` (avoids `RandomState::new()`'s `abort()` path).
+#[derive(Clone, Copy)]
+struct SeededBuildHasher {
+    key0: u64,
+    key1: u64,
+}
+
+impl BuildHasher for SeededBuildHasher {
+    type Hasher = DefaultHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> DefaultHasher {
+        DefaultHasher::new_with_keys(self.key0, self.key1)
+    }
+}
+
+#[derive(Drop)]
+struct Shard {
+    entries: HashMap<RateKey, u128, SeededBuildHasher>,
+    last_now_ns: u64,
+    last_prune_ns: u64,
+}
+
+impl Shard {
+    fn new(key0: u64, key1: u64) -> Shard {
+        Shard {
+            entries: HashMap::with_hasher(SeededBuildHasher { key0, key1 }),
+            last_now_ns: 0,
+            last_prune_ns: 0,
+        }
+    }
+
+    fn check(&mut self, key: RateKey, raw_now_ns: u64, emission_ns: u64, burst: u32) -> Result<(), u64>
+        requires { (1 ≤ emission_ns) × (emission_ns ≤ 1000000000) × (1 ≤ burst) }
+    {
+        // Clamp `now_ns >= last_now_ns` so `tat_ns <= now_ns + burst * emission_ns` holds
+        // monotonically even if callers observe clock jitter; storing `u64` proves `now_ns < 2^64 < 2^120`.
+        let now_u64 = if raw_now_ns > self.last_now_ns {
+            self.last_now_ns = raw_now_ns;
+            raw_now_ns
+        } else {
+            self.last_now_ns
+        };
+        let now_ns = now_u64 as u128;
+
+        // Lazy idle pruning every 60 s (no extra timer thread needed!).
+        if now_u64.saturating_sub(self.last_prune_ns) >= PRUNE_INTERVAL_NS {
+            self.prune(now_u64);
+        }
+
+        let current_tat = match self.entries.get(&key) {
+            Some(&t) => {
+                let max_tat = now_ns + (burst as u128) * (emission_ns as u128);
+                if t <= max_tat { t } else { max_tat }
+            }
+            None => 0,
+        };
+        match gcra_step(current_tat, now_ns, emission_ns, burst) {
+            GcraDecision::Allow { new_tat_ns } => {
+                let _ = self.entries.insert(key, new_tat_ns);
+                Ok(())
+            }
+            GcraDecision::Deny { retry_after_secs, wait_ns: _ } => Err(retry_after_secs),
+        }
+    }
+
+    fn prune(&mut self, now_u64: u64) {
+        let now_ns = now_u64 as u128;
+        self.entries.retain(|_, tat| *tat > now_ns);
+        self.entries.shrink_to_fit();
+        self.last_prune_ns = now_u64;
+    }
+}
+
+/// Shared cross-core 16-shard GCRA rate limiter (prevents multiplying quota by worker core count).
+#[derive(Drop)]
+pub struct RateLimiter {
+    emission_ns: u64,
+    burst: u32,
+    shards: Vec<Mutex<Shard>>,
+    ghost valid_cfg: { (1 ≤ emission_ns) × (emission_ns ≤ 1000000000) × (1 ≤ burst) },
+}
+
+impl RateLimiter {
+    /// Deterministic panic-free constructor using caller-provided CSPRNG hash keys
+    /// (zero syscalls inside `gcra.rt` — keeps `gcra.rt` strictly `#[total]`!).
+    pub fn new_seeded(
+        rate_per_second: u32,
+        burst_size: u32,
+        hash_key0: u64,
+        hash_key1: u64,
+    ) -> Option<RateLimiter> {
+        if rate_per_second == 0 || rate_per_second > MAX_RATE_LIMIT_RPS || burst_size == 0 {
+            return None;
+        }
+        let emission_ns = (NANOS_PER_SEC as u64) / (rate_per_second as u64);
+        if emission_ns == 0 || emission_ns > (NANOS_PER_SEC as u64) {
+            return None;
+        }
+        let mut shards: Vec<Mutex<Shard>> = Vec::with_capacity(RATE_LIMIT_SHARDS);
+        let mut i = 0;
+        while i < RATE_LIMIT_SHARDS {
+            let k0 = hash_key0.wrapping_add((i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            let k1 = hash_key1 ^ (i as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            shards.push(Mutex::new(Shard::new(k0, k1)));
+            i += 1;
+        }
+        Some(RateLimiter {
+            emission_ns,
+            burst: burst_size,
+            shards,
+        })
+    }
+
+    /// Evaluates one write request for `key` at monotonic `now_ns` (from `CLOCK_MONOTONIC_COARSE`).
+    /// Returns `Ok(())` if allowed, or `Err(retry_after_secs)` (`>= 1`) for HTTP `429`.
+    #[partial]
+    #[never_panics]
+    pub fn check_key(&self, key: RateKey, now_ns: u64) -> Result<(), u64> {
+        let idx = key.shard_index();
+        if idx >= self.shards.len() {
+            return Ok(());
+        }
+        let mut shard = self.shards[idx].lock();
+        shard.check(key, now_ns, self.emission_ns, self.burst)
+    }
+
+    /// Convenience wrapper extracting `CF-Connecting-IP` (trusted peers only) + checking GCRA.
+    #[partial]
+    #[never_panics]
+    pub fn check_request(
+        &self,
+        peer: Option<IpAddr>,
+        cf_connecting_ip: Option<&[u8]>,
+        dup_cf_ip: bool,
+        now_ns: u64,
+    ) -> Result<(), u64> {
+        let key = extract_client_key(peer, cf_connecting_ip, dup_cf_ip);
+        self.check_key(key, now_ns)
+    }
+
+    /// Explicit sweep hook pruning expired entries (`tat <= now_ns`) across all 16 shards.
+    #[partial]
+    #[never_panics]
+    pub fn prune_all(&self, now_ns: u64) {
+        let mut i = 0;
+        while i < self.shards.len() {
+            let mut shard = self.shards[i].lock();
+            let clamped = if now_ns > shard.last_now_ns {
+                shard.last_now_ns = now_ns;
+                now_ns
+            } else {
+                shard.last_now_ns
+            };
+            shard.prune(clamped);
+            i += 1;
+        }
+    }
+}
+
+/// Narrow `getrandom`-only constructor module keeping the rest of `gcra.rt` strictly syscall-free.
+mod gcra_rng {
+    use codec::csprng::try_fill_random;
+    use super::RateLimiter;
+
+    impl RateLimiter {
+        /// Creates a HashDoS-safe 16-shard GCRA limiter seeded via `codec::csprng::try_fill_random`
+        /// (fail-closed `None` if config invalid or CSPRNG unavailable).
+        #[partial]
+        #[never_panics]
+        #[unconfined]
+        pub fn new(rate_per_second: u32, burst_size: u32) -> Option<RateLimiter> {
+            let mut seed = [0u8; 16];
+            if !try_fill_random(&mut seed) {
+                return None;
+            }
+            let k0 = u64::from_le_bytes([
+                seed[0], seed[1], seed[2], seed[3], seed[4], seed[5], seed[6], seed[7],
+            ]);
+            let k1 = u64::from_le_bytes([
+                seed[8], seed[9], seed[10], seed[11], seed[12], seed[13], seed[14], seed[15],
+            ]);
+            RateLimiter::new_seeded(rate_per_second, burst_size, k0, k1)
+        }
+    }
+}

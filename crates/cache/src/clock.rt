@@ -1,0 +1,374 @@
+//! Monotonic coarse clock (`CLOCK_MONOTONIC_COARSE = 6`) plus 1s-cached RFC 7231
+//! `Date: Day, DD Mon YYYY HH:MM:SS GMT\r\n` header buffer (37 bytes) computed via
+//! pure `#[total]` Gregorian civil-date math from `CLOCK_REALTIME = 0`.
+//!
+//! `refresh()` updates `now_ns` via monotonic `fetch_max` and fails closed on any
+//! negative `clock_gettime` return (never moves time backwards or resets to zero).
+//! Workers call `date_header_copy(&mut buf)` only when `now_sec != worker.last_date_sec`,
+//! yielding 0 syscalls, 0 locks, and 0 atomics per HTTP request.
+
+use std::io::{self, Write};
+use std::os::fd::{AsFd, AsRawFd};
+use std::os::linux;
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread::{self, JoinHandle};
+
+pub const CLOCK_REALTIME: u32 = 0;
+pub const CLOCK_MONOTONIC_COARSE: u32 = 6;
+pub const DEFAULT_TICK_MS: u32 = 25;
+pub const HTTP_DATE_HEADER_LEN: usize = 37;
+
+const POLLIN: u16 = 1;
+const NANOS_PER_SEC: u64 = 1_000_000_000;
+const SECS_PER_DAY: u64 = 86_400;
+
+static WEEKDAYS: [u8; 21] = [
+    b'S', b'u', b'n', b'M', b'o', b'n', b'T', b'u', b'e', b'W', b'e', b'd', b'T', b'h', b'u', b'F',
+    b'r', b'i', b'S', b'a', b't',
+];
+static MONTHS: [u8; 36] = [
+    b'J', b'a', b'n', b'F', b'e', b'b', b'M', b'a', b'r', b'A', b'p', b'r', b'M', b'a', b'y', b'J',
+    b'u', b'n', b'J', b'u', b'l', b'A', b'u', b'g', b'S', b'e', b'p', b'O', b'c', b't', b'N', b'o',
+    b'v', b'D', b'e', b'c',
+];
+static EPOCH_DATE: [u8; 37] = [
+    b'D', b'a', b't', b'e', b':', b' ', b'T', b'h', b'u', b',', b' ', b'0', b'1', b' ', b'J', b'a',
+    b'n', b' ', b'1', b'9', b'7', b'0', b' ', b'0', b'0', b':', b'0', b'0', b':', b'0', b'0', b' ',
+    b'G', b'M', b'T', b'\r', b'\n',
+];
+
+#[derive(Clone, Copy, Drop)]
+struct DateSnapshot {
+    last_unix_sec: u64,
+    header: [u8; 37],
+}
+
+#[derive(Drop)]
+struct CoarseClockInner {
+    now_ns: AtomicU64,
+    date: Mutex<DateSnapshot>,
+}
+
+/// Shared monotonic nanosecond cache + 1s-cached RFC 7231 `Date:` header (`Send + Sync`).
+#[derive(Clone, Drop)]
+pub struct CoarseClock {
+    inner: Arc<CoarseClockInner>,
+}
+
+impl CoarseClock {
+    /// Initializes from `CLOCK_MONOTONIC_COARSE` and `CLOCK_REALTIME`.
+    /// Fails closed to monotonic `0` / epoch date only if the kernel refuses `clock_gettime`.
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn new() -> CoarseClock {
+        let initial_ns = read_monotonic_coarse_ns().unwrap_or(0);
+        let initial_rt = read_realtime_secs().unwrap_or(0);
+        let mut header = EPOCH_DATE;
+        format_http_date(initial_rt, &mut header);
+        CoarseClock {
+            inner: Arc::new(CoarseClockInner {
+                now_ns: AtomicU64::new(initial_ns),
+                date: Mutex::new(DateSnapshot {
+                    last_unix_sec: initial_rt,
+                    header,
+                }),
+            }),
+        }
+    }
+
+    /// Initializes from `CLOCK_MONOTONIC_COARSE`, returning `None` if the kernel refuses.
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn try_new() -> Option<CoarseClock> {
+        let initial_ns = read_monotonic_coarse_ns()?;
+        let initial_rt = read_realtime_secs().unwrap_or(0);
+        let mut header = EPOCH_DATE;
+        format_http_date(initial_rt, &mut header);
+        Some(CoarseClock {
+            inner: Arc::new(CoarseClockInner {
+                now_ns: AtomicU64::new(initial_ns),
+                date: Mutex::new(DateSnapshot {
+                    last_unix_sec: initial_rt,
+                    header,
+                }),
+            }),
+        })
+    }
+
+    /// Creates a clock starting at fixed timestamps (deterministic unit tests).
+    #[total]
+    pub fn from_fixed(initial_ns: u64, initial_unix_sec: u64) -> CoarseClock {
+        let mut header = EPOCH_DATE;
+        format_http_date(initial_unix_sec, &mut header);
+        CoarseClock {
+            inner: Arc::new(CoarseClockInner {
+                now_ns: AtomicU64::new(initial_ns),
+                date: Mutex::new(DateSnapshot {
+                    last_unix_sec: initial_unix_sec,
+                    header,
+                }),
+            }),
+        }
+    }
+
+    /// Advances the cached monotonic clock to `max(current, sample_ns)`.
+    #[partial]
+    #[never_panics]
+    pub fn advance_to(&self, sample_ns: u64) -> u64 {
+        let prev = self.inner.now_ns.fetch_max(sample_ns, Ordering::AcqRel);
+        if prev < sample_ns { sample_ns } else { prev }
+    }
+
+    /// Reads `CLOCK_MONOTONIC_COARSE` (every call) and `CLOCK_REALTIME` (updating the
+    /// 37-byte RFC 7231 `Date:` buffer only when the whole second changes).
+    /// Fails closed on syscall errors: never moves monotonic time backwards.
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn refresh(&self) -> u64 {
+        let updated = match read_monotonic_coarse_ns() {
+            Some(sample) => self.advance_to(sample),
+            None => self.inner.now_ns.load(Ordering::Acquire),
+        };
+        if let Some(unix_sec) = read_realtime_secs() {
+            let mut snap = self.inner.date.lock();
+            if unix_sec != snap.last_unix_sec {
+                snap.last_unix_sec = unix_sec;
+                format_http_date(unix_sec, &mut snap.header);
+            }
+        }
+        updated
+    }
+
+    /// Zero-syscall cached monotonic nanosecond load (shared L1 cache line across cores).
+    #[inline]
+    #[total]
+    pub fn now_ns(&self) -> u64 {
+        self.inner.now_ns.load(Ordering::Acquire)
+    }
+
+    /// Copies the 37-byte `Date: Day, DD Mon YYYY HH:MM:SS GMT\r\n` header into `out`.
+    /// Called by epoll workers at most once per second (when `now_sec != last_date_sec`).
+    #[partial]
+    #[never_panics]
+    pub fn date_header_copy(&self, out: &mut [u8; 37]) {
+        let snap = self.inner.date.lock();
+        *out = snap.header;
+    }
+}
+
+/// Reads Linux `CLOCK_MONOTONIC_COARSE` into nanoseconds (`None` on error or invalid timespec).
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn read_monotonic_coarse_ns() -> Option<u64> {
+    let mut bytes = [0u8; 16];
+    let rc = linux::clock_gettime(CLOCK_MONOTONIC_COARSE, &mut bytes);
+    if rc != 0 {
+        return None;
+    }
+    decode_timespec_ns(bytes)
+}
+
+/// Reads Linux `CLOCK_REALTIME` whole Unix seconds (`None` on error or negative/invalid timespec).
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn read_realtime_secs() -> Option<u64> {
+    let mut bytes = [0u8; 16];
+    let rc = linux::clock_gettime(CLOCK_REALTIME, &mut bytes);
+    if rc != 0 {
+        return None;
+    }
+    decode_timespec_secs(bytes)
+}
+
+/// Decodes a little-endian 16-byte Linux `struct timespec` into saturating `u64` nanoseconds.
+/// Rejects negative `tv_sec` and out-of-range `tv_nsec >= 1_000_000_000`.
+#[inline]
+#[total]
+pub fn decode_timespec_ns(bytes: [u8; 16]) -> Option<u64> {
+    let [a, b, c, d, e, f, g, h, i, j, k, l, _, _, _, _] = bytes;
+    let secs = i64::from_le_bytes([a, b, c, d, e, f, g, h]);
+    let nanos = u32::from_le_bytes([i, j, k, l]);
+    if secs < 0 || nanos >= 1_000_000_000 {
+        return None;
+    }
+    let whole = secs.cast_unsigned().saturating_mul(NANOS_PER_SEC);
+    Some(whole.saturating_add(nanos as u64))
+}
+
+/// Decodes whole non-negative Unix seconds from a 16-byte Linux `struct timespec`.
+#[inline]
+#[total]
+pub fn decode_timespec_secs(bytes: [u8; 16]) -> Option<u64> {
+    let [a, b, c, d, e, f, g, h, i, j, k, l, _, _, _, _] = bytes;
+    let secs = i64::from_le_bytes([a, b, c, d, e, f, g, h]);
+    let nanos = u32::from_le_bytes([i, j, k, l]);
+    if secs < 0 || nanos >= 1_000_000_000 {
+        return None;
+    }
+    Some(secs.cast_unsigned())
+}
+
+/// Formats `unix_secs` into `"Date: Day, DD Mon YYYY HH:MM:SS GMT\r\n"` (37 bytes)
+/// using Howard Hinnant's exact Gregorian civil-from-days algorithm (zero alloc, zero libc).
+/// Years above 9999 clamp to 9999 so output width is always strictly 37 bytes.
+#[total]
+pub fn format_http_date(unix_secs: u64, out: &mut [u8; 37]) {
+    let days = unix_secs / SECS_PER_DAY;
+    let rem_secs = unix_secs % SECS_PER_DAY;
+    let hour = (rem_secs / 3600) as u8;
+    let minute = ((rem_secs % 3600) / 60) as u8;
+    let second = (rem_secs % 60) as u8;
+
+    let weekday = ((days.wrapping_add(4)) % 7) as usize;
+    let z = days.saturating_add(719_468);
+    let era = z / 146_097;
+    let doe = z % 146_097; // [0, 146096]
+    let yoe = (doe
+        .saturating_sub(doe / 1460)
+        .saturating_add(doe / 36_524)
+        .saturating_sub(doe / 146_096))
+        / 365; // [0, 399]
+    let y = yoe.saturating_add(era.saturating_mul(400));
+    let doy_sub = (365u64.saturating_mul(yoe))
+        .saturating_add(yoe / 4)
+        .saturating_sub(yoe / 100);
+    let doy = doe.saturating_sub(doy_sub); // [0, 365]
+    let mp = (5u64.saturating_mul(doy).saturating_add(2)) / 153; // [0, 11]
+    let d_raw = doy
+        .saturating_sub((153u64.saturating_mul(mp).saturating_add(2)) / 5)
+        .saturating_add(1);
+    let day = if d_raw > 31 { 31u8 } else { d_raw as u8 };
+    let month_idx = if mp < 10 {
+        mp.saturating_add(2) as usize // 0-based: Mar(2)..Dec(11)
+    } else {
+        mp.saturating_sub(10) as usize // 0-based: Jan(0)..Feb(1)
+    };
+    let year_raw = if mp >= 10 { y.saturating_add(1) } else { y };
+    let year = if year_raw > 9999 { 9999u64 } else { year_raw };
+
+    // "Date: "
+    out[0] = b'D';
+    out[1] = b'a';
+    out[2] = b't';
+    out[3] = b'e';
+    out[4] = b':';
+    out[5] = b' ';
+
+    // Weekday (3 bytes)
+    let wd_off = if weekday < 7 { weekday * 3 } else { 0 };
+    out[6] = WEEKDAYS[wd_off];
+    out[7] = WEEKDAYS[wd_off + 1];
+    out[8] = WEEKDAYS[wd_off + 2];
+
+    // ", DD "
+    out[9] = b',';
+    out[10] = b' ';
+    out[11] = b'0' + (day / 10);
+    out[12] = b'0' + (day % 10);
+    out[13] = b' ';
+
+    // Month (3 bytes)
+    let mo_off = if month_idx < 12 { month_idx * 3 } else { 0 };
+    out[14] = MONTHS[mo_off];
+    out[15] = MONTHS[mo_off + 1];
+    out[16] = MONTHS[mo_off + 2];
+    out[17] = b' ';
+
+    // YYYY
+    out[18] = b'0' + ((year / 1000) % 10) as u8;
+    out[19] = b'0' + ((year / 100) % 10) as u8;
+    out[20] = b'0' + ((year / 10) % 10) as u8;
+    out[21] = b'0' + (year % 10) as u8;
+    out[22] = b' ';
+
+    // HH:MM:SS
+    out[23] = b'0' + (hour / 10);
+    out[24] = b'0' + (hour % 10);
+    out[25] = b':';
+    out[26] = b'0' + (minute / 10);
+    out[27] = b'0' + (minute % 10);
+    out[28] = b':';
+    out[29] = b'0' + (second / 10);
+    out[30] = b'0' + (second % 10);
+
+    // " GMT\r\n"
+    out[31] = b' ';
+    out[32] = b'G';
+    out[33] = b'M';
+    out[34] = b'T';
+    out[35] = b'\r';
+    out[36] = b'\n';
+}
+
+/// Ticker thread loop polling the stop pipe between `CoarseClock::refresh` calls.
+#[partial]
+#[never_panics]
+#[unconfined]
+fn run_ticker(stop_rx: io::PipeReader, period: u32, clock: CoarseClock) {
+    let fd = stop_rx.as_fd().as_raw_fd();
+    let [f0, f1, f2, f3] = fd.to_le_bytes();
+    let [e0, e1] = POLLIN.to_le_bytes();
+    loop {
+        let mut pfd = [f0, f1, f2, f3, e0, e1, 0, 0];
+        let ready = linux::poll(&mut pfd, 1, period);
+        if ready > 0 {
+            break;
+        }
+        clock.refresh();
+    }
+}
+
+/// Background ticker thread refreshing `CoarseClock` every `tick_ms` ms.
+/// Wakes immediately on `stop()` via `std::io::pipe` + `linux::poll` (no sleep delay on `SIGTERM`).
+pub struct CoarseClockTicker {
+    stop_tx: Option<io::PipeWriter>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl CoarseClockTicker {
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn start(clock: CoarseClock, tick_ms: u32) -> io::Result<CoarseClockTicker> {
+        let (stop_rx, stop_tx) = io::pipe()?;
+        let period = if tick_ms == 0 { DEFAULT_TICK_MS } else { tick_ms };
+        let handle = thread::Builder::new().spawn(move || run_ticker(stop_rx, period, clock))?;
+        Ok(CoarseClockTicker {
+            stop_tx: Some(stop_tx),
+            handle: Some(handle),
+        })
+    }
+
+    /// Signals the ticker thread to exit immediately and waits for it to finish.
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn stop(mut self) {
+        if let Some(mut tx) = self.stop_tx.take() {
+            let _ = tx.write(&[1u8]);
+        }
+        if let Some(handle) = self.handle.take() {
+            handle.join();
+        }
+    }
+}
+
+impl Drop for CoarseClockTicker {
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn drop(&mut self) {
+        if let Some(mut tx) = self.stop_tx.take() {
+            let _ = tx.write(&[1u8]);
+        }
+        if let Some(handle) = self.handle.take() {
+            handle.join();
+        }
+    }
+}

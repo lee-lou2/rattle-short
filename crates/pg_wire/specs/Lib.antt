@@ -1,0 +1,127 @@
+pub mod Allows
+pub use Rattle.core.specs.Numbers.Bits as bits
+pub use Rattle.core.specs.Numbers.Int as int
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian
+from Rattle.core.specs.Numbers.Int use Fits, signed, unsigned
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, leb, length, ltb, refl, take, true, ℕ, ℤ, ⊤,
+    ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌≥◌, ◌||◌
+from native.List use get_elem?, get_or
+-- `drop` and `take` come from RattleGenerated.Prelude (native ℕ).
+
+-- ---- Protocol Constants (kept in sync with src/protocol.rt)
+
+abbrev pub MAX_FRAME_LEN : ℕ
+MAX_FRAME_LEN = 16777216
+
+abbrev pub MAX_FRAME_PAYLOAD : ℕ
+MAX_FRAME_PAYLOAD = 16777212
+
+abbrev pub MAX_COLS : ℕ
+MAX_COLS = 1024
+
+-- ---- Frame Header Specification
+
+pub record HeaderSpec : Type 0 where
+  pub tag : ℕ
+  pub payload_len : ℕ
+
+abbrev pub encode_header_spec : ℕ → ℕ → Option (List ℕ)
+encode_header_spec tag payload_len =
+    cond (leb payload_len MAX_FRAME_PAYLOAD)
+      (Some (tag ∷ big_endian 4 (payload_len + 4)))
+      None
+
+abbrev pub decode_header_spec : List ℕ → Option HeaderSpec
+decode_header_spec hdr =
+    elim hdr [
+      | tag ∷ b0 ∷ b1 ∷ b2 ∷ b3 ∷ [] ↦
+          let total = of_big_endian [ b0, b1, b2, b3 ] in
+          cond (leb 4 total && leb total MAX_FRAME_LEN)
+            (Some (record { tag = tag; payload_len = total - 4 }))
+            None
+      | _ ↦ None
+    ]
+
+-- ---- C-String NUL Check Specification
+
+abbrev pub has_nul : List ℕ → Bool
+has_nul [] = false
+has_nul (b ∷ rest) = eqb b 0 || has_nul rest
+
+abbrev pub has_nul_prefix : ℕ → ℕ → List ℕ → Bool
+has_nul_prefix start len bytes = has_nul (take len (drop start bytes))
+
+-- ---- DataRow Bounds Invariant
+
+abbrev pub AllSpansInBounds : ℕ → List (Option (ℕ × ℕ)) → Type 0
+AllSpansInBounds _ [] = ⊤
+AllSpansInBounds limit (None ∷ rest) = AllSpansInBounds limit rest
+AllSpansInBounds limit (Some (s, e) ∷ rest) = (s ≤ e) × (e ≤ limit) × AllSpansInBounds limit rest
+
+-- ---- SCRAM Attribute Validation Specification
+
+abbrev pub is_scram_nonce_byte : ℕ → Bool
+is_scram_nonce_byte b = ltb 32 b && leb b 126 && cond (eqb b 44) false true
+
+abbrev pub all_scram_nonce_bytes : List ℕ → Bool
+all_scram_nonce_bytes [] = true
+all_scram_nonce_bytes (b ∷ rest) = is_scram_nonce_byte b && all_scram_nonce_bytes rest
+
+abbrev pub is_prefix : List ℕ → List ℕ → Bool
+is_prefix [] _ = true
+is_prefix (_ ∷ _) [] = false
+is_prefix (a ∷ rest_p) (b ∷ rest_b) = eqb a b && is_prefix rest_p rest_b
+
+abbrev pub is_ascii_digit : ℕ → Bool
+is_ascii_digit b = leb 48 b && leb b 57
+
+abbrev pub parse_u32_acc : ℕ → List ℕ → Option ℕ
+parse_u32_acc acc [] = Some acc
+parse_u32_acc acc (b ∷ rest) =
+    cond (is_ascii_digit b)
+      (let next = acc * 10 + (b - 48) in
+       cond (leb next 4294967295) (parse_u32_acc next rest) None)
+      None
+
+abbrev pub MAX_SCRAM_ITERS : ℕ
+MAX_SCRAM_ITERS = 1000000
+
+abbrev pub ValidScramIters : ℕ → Type 0
+ValidScramIters n = (1 ≤ n) × (n ≤ MAX_SCRAM_ITERS)
+
+-- ---- Constant-Time 32-Byte Equality Specification
+
+abbrev pub bytes_eq : List ℕ → List ℕ → Bool
+bytes_eq [] [] = true
+bytes_eq [] (_ ∷ _) = false
+bytes_eq (_ ∷ _) [] = false
+bytes_eq (x ∷ xs) (y ∷ ys) = eqb x y && bytes_eq xs ys
+
+abbrev pub bytes_eq_from : List ℕ → List ℕ → ℕ → Bool
+bytes_eq_from a b i = bytes_eq (drop i a) (drop i b)
+
+-- ---- BE Bijection Helper Predicates
+
+abbrev pub U32Roundtrip : ℕ → Type 0
+U32Roundtrip n = (n < 2 ^ 32) → of_big_endian (big_endian 4 n) ≡ n
+
+abbrev pub I32Roundtrip : ℤ → Type 0
+I32Roundtrip x = Fits 32 x → signed 32 (of_big_endian (big_endian 4 (unsigned 32 x))) ≡ x
+
+abbrev pub I64Roundtrip : ℤ → Type 0
+I64Roundtrip x = Fits 64 x → signed 64 (of_big_endian (big_endian 8 (unsigned 64 x))) ≡ x
+
+-- ---- Byte Span Equality (for DataRow / SCRAM parsers)
+
+abbrev pub slice_range : ℕ → ℕ → List ℕ → List ℕ
+slice_range start end xs = take (end - start) (drop start xs)
+
+abbrev pub HeaderRoundtrip : ℕ → ℕ → Type 0
+HeaderRoundtrip tag payload_len =
+    (payload_len ≤ MAX_FRAME_PAYLOAD)
+    → elim (encode_header_spec tag payload_len) [
+        | Some hdr ↦ decode_header_spec hdr ≡ Some (record { tag = tag; payload_len = payload_len })
+        | None ↦ ⊥
+      ]

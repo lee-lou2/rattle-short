@@ -1,0 +1,50 @@
+from Prim.Native.Nat use ℕ, ◌*◌, ◌≤◌
+from RattleGenerated.Prelude use
+    Bool, List, [], eqb, false, length, not, true, ◌&&◌, ◌++◌, ◌||◌, ◌∷◌, ◌≡◌
+from std.Bool use cond
+
+-- Exact Askama HTML escaping:
+--   '&' (38)  -> "&amp;"   (5 bytes)
+--   '<' (60)  -> "&lt;"    (4 bytes)
+--   '>' (62)  -> "&gt;"    (4 bytes)
+--   '"' (34)  -> "&quot;"  (6 bytes)
+--   '\'' (39) -> "&#x27;"  (6 bytes)
+abbrev pub escape_byte : ℕ → List ℕ
+escape_byte b =
+    cond (eqb b 38) [ 38, 97, 109, 112, 59 ]
+      (cond (eqb b 60) [ 38, 108, 116, 59 ]
+        (cond (eqb b 62) [ 38, 103, 116, 59 ]
+          (cond (eqb b 34) [ 38, 113, 117, 111, 116, 59 ]
+            (cond (eqb b 39) [ 38, 35, 120, 50, 55, 59 ]
+              [ b ]))))
+
+abbrev pub escape_bytes : List ℕ → List ℕ
+escape_bytes [] = []
+escape_bytes (b ∷ rest) = escape_byte b ++ escape_bytes rest
+
+-- True iff a byte is none of '<' (60), '>' (62), '"' (34), '\'' (39).
+abbrev pub is_no_html_meta_byte : ℕ → Bool
+is_no_html_meta_byte b =
+    not (eqb b 60 || eqb b 62 || eqb b 34 || eqb b 39)
+
+abbrev pub no_unescaped_specials : List ℕ → Bool
+no_unescaped_specials [] = true
+no_unescaped_specials (b ∷ rest) = is_no_html_meta_byte b && no_unescaped_specials rest
+
+-- Strict entity check: every '&' (38) in `bs` starts one of `&amp;`, `&lt;`, `&gt;`, `&quot;`, `&#x27;`.
+abbrev pub starts_with_bytes : List ℕ → List ℕ → Bool
+starts_with_bytes _ [] = true
+starts_with_bytes [] (_ ∷ _) = false
+starts_with_bytes (a ∷ xs) (b ∷ ys) = eqb a b && starts_with_bytes xs ys
+
+abbrev pub valid_amp_entities : List ℕ → Bool
+valid_amp_entities [] = true
+valid_amp_entities (b ∷ rest) =
+    cond (eqb b 38)
+      ((starts_with_bytes rest [ 97, 109, 112, 59 ]
+        || starts_with_bytes rest [ 108, 116, 59 ]
+        || starts_with_bytes rest [ 103, 116, 59 ]
+        || starts_with_bytes rest [ 113, 117, 111, 116, 59 ]
+        || starts_with_bytes rest [ 35, 120, 50, 55, 59 ])
+       && valid_amp_entities rest)
+      (valid_amp_entities rest)

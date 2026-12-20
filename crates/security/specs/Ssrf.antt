@@ -1,0 +1,105 @@
+from Prim.Native.Nat use zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from RattleGenerated.Prelude use
+    Bool, List, [], drop, eqb, false, inl, inr, leb, length, ltb, not, true, ◌&&◌, ◌||◌, ◌∷◌, ◌≡◌, ◌⊎◌
+from Rattle.std.specs.System.NetRanges use is_in_v4, is_in_v6
+from Rattle.core.specs.Text.Char use eq_ignore_ascii_case, to_ascii_lowercase
+from std.Bool use cond
+
+-- Exact parity with `url-shortener/src/webhook.rs::is_global_ip`.
+-- Blocked IPv4 prefixes:
+--   0/8, 10/8, 100.64/10, 127/8, 169.254/16, 172.16/12,
+--   192.0.0/24, 192.0.2/24, 192.88.99/24, 192.168/16,
+--   198.18/15, 198.51.100/24, 203.0.113/24, 224/4..255.
+abbrev pub is_global_v4_octets : (first second third : ℕ) → Bool
+is_global_v4_octets first second third =
+    not (
+      eqb first 0
+      || eqb first 10
+      || eqb first 127
+      || leb 224 first
+      || (eqb first 100 && leb 64 second && leb second 127)
+      || (eqb first 169 && eqb second 254)
+      || (eqb first 172 && leb 16 second && leb second 31)
+      || (eqb first 192 && eqb second 0 && (eqb third 0 || eqb third 2))
+      || (eqb first 192 && eqb second 88 && eqb third 99)
+      || (eqb first 192 && eqb second 168)
+      || (eqb first 198 && (eqb second 18 || eqb second 19))
+      || (eqb first 198 && eqb second 51 && eqb third 100)
+      || (eqb first 203 && eqb second 0 && eqb third 113)
+    )
+
+abbrev pub is_global_v4 : ℕ → Bool
+is_global_v4 ip =
+    is_global_v4_octets (ip / 2 ^ 24) (ip / 2 ^ 16 % 2 ^ 8) (ip / 2 ^ 8 % 2 ^ 8)
+
+-- IPv6: IPv4-mapped `::ffff:a.b.c.d` delegates to IPv4.
+-- All other addresses must be global unicast `2000::/3`, excluding:
+--   `2001:0::/23` (second in 0..=0x01ff), `2001:db8::/32`, `2002::/16`, `3fff::/16`.
+abbrev pub is_global_v6_head : (first second : ℕ) → Bool
+is_global_v6_head first second =
+    leb 0x2000 first && leb first 0x3fff
+    && not (
+      (eqb first 0x2001 && (leb second 0x01ff || eqb second 0x0db8))
+      || eqb first 0x2002
+      || eqb first 0x3fff
+    )
+
+abbrev pub is_global_v6 : ℕ → Bool
+is_global_v6 ip =
+    cond (eqb (ip / 2 ^ 32) 0xffff)
+      (is_global_v4 (ip % 2 ^ 32))
+      (is_global_v6_head (ip / 2 ^ 112) (ip / 2 ^ 96 % 2 ^ 16))
+
+abbrev pub is_global_ip : ℕ ⊎ ℕ → Bool
+is_global_ip (inl v4) = is_global_v4 v4
+is_global_ip (inr v6) = is_global_v6 v6
+
+-- Fail-closed check over DNS answer list: non-empty and every IP is global.
+abbrev pub all_global_list : List (ℕ ⊎ ℕ) → Bool
+all_global_list [] = true
+all_global_list (ip ∷ rest) = is_global_ip ip && all_global_list rest
+
+abbrev pub all_global_addrs : List (ℕ ⊎ ℕ) → Bool
+all_global_addrs [] = false
+all_global_addrs (ip ∷ rest) = is_global_ip ip && all_global_list rest
+
+-- Strip trailing ASCII dots (`46`).
+abbrev pub strip_trailing_dots_rev : List ℕ → List ℕ
+strip_trailing_dots_rev [] = []
+strip_trailing_dots_rev (b ∷ rest) = cond (eqb b 46) (strip_trailing_dots_rev rest) (b ∷ rest)
+
+abbrev pub contains_byte : ℕ → List ℕ → Bool
+contains_byte _ [] = false
+contains_byte target (b ∷ rest) = eqb b target || contains_byte target rest
+
+abbrev pub has_empty_label_from : Bool → List ℕ → Bool
+has_empty_label_from prev_dot [] = prev_dot
+has_empty_label_from prev_dot (b ∷ rest) =
+    cond (eqb b 46) (prev_dot || has_empty_label_from true rest) (has_empty_label_from false rest)
+
+abbrev pub list_eq_ci : List ℕ → List ℕ → Bool
+list_eq_ci [] [] = true
+list_eq_ci [] (_ ∷ _) = false
+list_eq_ci (_ ∷ _) [] = false
+list_eq_ci (a ∷ xs) (b ∷ bs) = eq_ignore_ascii_case a b && list_eq_ci xs bs
+
+abbrev pub ends_with_ci : List ℕ → List ℕ → Bool
+ends_with_ci haystack needle =
+    cond (ltb (length haystack) (length needle))
+      false
+      (list_eq_ci (drop (length haystack - length needle) haystack) needle)
+
+abbrev pub localhost_bytes : List ℕ
+localhost_bytes = [ 108, 111, 99, 97, 108, 104, 111, 115, 116 ] -- "localhost"
+
+abbrev pub dot_localhost_bytes : List ℕ
+dot_localhost_bytes = [ 46, 108, 111, 99, 97, 108, 104, 111, 115, 116 ] -- ".localhost"
+
+-- Pure domain policy (after trailing dots stripped by caller):
+-- non-empty, contains '.', no leading/empty labels, not "localhost", not "*.localhost" (case-insensitive).
+abbrev pub is_allowed_trimmed_domain : List ℕ → Bool
+is_allowed_trimmed_domain d =
+    contains_byte 46 d
+    && not (has_empty_label_from true d)
+    && not (list_eq_ci d localhost_bytes)
+    && not (ends_with_ci d dot_localhost_bytes)

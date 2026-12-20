@@ -1,0 +1,153 @@
+//! Pure-Rattle RFC 2104 HMAC-SHA-256, streaming `HmacSha256`, `xor_32`, and constant-time equality.
+
+use crate::sha256::{sha256, Sha256};
+
+ghost { from std.List use List, [], ◌++◌, ◌∷◌ };
+
+/// Streaming HMAC-SHA-256 reusing cached post-block-0 `ipad` and `opad` states.
+/// Copying `HmacSha256` after `new(key)` allows PBKDF2-HMAC-SHA-256 to skip re-hashing
+/// the padded key blocks on every iteration (~2x faster).
+#[derive(Clone, Copy)]
+pub struct HmacSha256 {
+    inner: Sha256,
+    opad: Sha256,
+}
+
+impl HmacSha256 {
+    pub fn new(key: &[u8]) -> HmacSha256
+        ensures {
+            specs.HmacHolds key.now
+              result.inner.state result.inner.block result.inner.block_len result.inner.total_bytes
+              result.opad.state result.opad.block result.opad.block_len result.opad.total_bytes
+              []
+        }
+    {
+        let mut k0 = [0u8; 64];
+        if key.len() > 64 {
+            let digest = sha256(key);
+            let mut i: usize = 0;
+            'copy_digest: while i < 32 {
+                k0[i] = digest[i];
+                i += 1;
+            }
+        } else {
+            let mut i: usize = 0;
+            let n = key.len();
+            'copy_key: while i < n {
+                k0[i] = key[i];
+                i += 1;
+            }
+        }
+
+        let mut ipad_block = [0u8; 64];
+        let mut opad_block = [0u8; 64];
+        let mut i: usize = 0;
+        'build_pads: while i < 64 {
+            ipad_block[i] = k0[i] ^ 0x36;
+            opad_block[i] = k0[i] ^ 0x5c;
+            i += 1;
+        }
+
+        let mut inner = Sha256::new();
+        inner.update(&ipad_block);
+        let mut opad = Sha256::new();
+        opad.update(&opad_block);
+        HmacSha256 { inner, opad }
+    }
+
+    #[inline]
+    pub fn update(&mut self, data: &[u8])
+        ensures {
+            (key msg : List ℕ)
+            → specs.HmacHolds key
+                self.old.inner.state self.old.inner.block self.old.inner.block_len self.old.inner.total_bytes
+                self.old.opad.state self.old.opad.block self.old.opad.block_len self.old.opad.total_bytes
+                msg
+            → specs.HmacHolds key
+                self.new.inner.state self.new.inner.block self.new.inner.block_len self.new.inner.total_bytes
+                self.new.opad.state self.new.opad.block self.new.opad.block_len self.new.opad.total_bytes
+                (msg ++ data.now)
+        }
+    {
+        self.inner.update(data);
+    }
+
+    #[inline]
+    pub fn finalize(mut self) -> [u8; 32]
+        ensures {
+            (key msg : List ℕ)
+            → specs.HmacHolds key
+                self.inner.state self.inner.block self.inner.block_len self.inner.total_bytes
+                self.opad.state self.opad.block self.opad.block_len self.opad.total_bytes
+                msg
+            → result ≡ specs.hmac_sha256_spec key msg
+        }
+    {
+        let inner_hash = self.inner.finalize();
+        self.opad.update(&inner_hash);
+        self.opad.finalize()
+    }
+}
+
+pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32]
+    ensures { result ≡ specs.hmac_sha256_spec key.now msg.now }
+{
+    let mut mac = HmacSha256::new(key);
+    mac.update(msg);
+    mac.finalize()
+}
+
+/// Computes `HMAC-SHA-256(key, msg1 || msg2)` with zero concatenation buffer.
+pub fn hmac_sha256_2(key: &[u8], msg1: &[u8], msg2: &[u8]) -> [u8; 32]
+    ensures { result ≡ specs.hmac_sha256_spec key.now (msg1.now ++ msg2.now) }
+{
+    let mut mac = HmacSha256::new(key);
+    mac.update(msg1);
+    mac.update(msg2);
+    mac.finalize()
+}
+
+/// Bytewise XOR of two 32-byte blocks (e.g. SCRAM `ClientProof = ClientKey ^ ClientSignature`).
+#[inline]
+pub fn xor_32(a: &[u8; 32], b: &[u8; 32]) -> [u8; 32]
+    ensures { result ≡ specs.xor_bytes_spec a.now b.now }
+{
+    let mut out = [0u8; 32];
+    let mut i: usize = 0;
+    while i < 32 {
+        out[i] = a[i] ^ b[i];
+        i += 1;
+    }
+    out
+}
+
+/// Branchless constant-time equality check over 32-byte MACs / signatures.
+#[inline]
+pub fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool
+    ensures { result ≡ true ↔ a.now ≡ b.now }
+{
+    let mut diff: u8 = 0;
+    let mut i: usize = 0;
+    while i < 32 {
+        diff |= a[i] ^ b[i];
+        i += 1;
+    }
+    diff == 0
+}
+
+/// Constant-time equality over byte slices (returns `false` immediately if lengths differ).
+pub fn ct_eq_slice(a: &[u8], b: &[u8]) -> bool
+    ensures { result ≡ true ↔ a.now ≡ b.now }
+{
+    let len = a.len();
+    if len != b.len() {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    let mut i: usize = 0;
+    while i < len {
+        diff |= a[i] ^ b[i];
+        i += 1;
+    }
+    diff == 0
+}

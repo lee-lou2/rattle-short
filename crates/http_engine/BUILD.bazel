@@ -1,0 +1,14 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "http_engine",
+    deps = [
+        "//crates/cache",
+        "//crates/codec",
+        "//crates/common",
+        "//crates/pg_wire",
+        "//crates/security",
+        "//crates/views",
+        "@rattle//library/std",
+    ],
+)

@@ -1,0 +1,141 @@
+-- Pure mathematical specification for the Base62 short-key codec (`0-9A-Za-z`).
+-- Covers v1 (5..=15 bytes: prefix(2) + base62(id) + suffix(2)) and legacy
+-- (3..=4 bytes: prefix(1) + base62(id) + suffix(1), id <= 3843).
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, leb, ltb
+from native.List use drop, length, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none as None, some as Some
+from std.Path use ◌≡◌
+
+abbrev pub I64_MAX : ℕ
+I64_MAX = 9223372036854775807
+
+abbrev pub I64_MAX_DIV_62 : ℕ
+I64_MAX_DIV_62 = 148764065110560900
+
+abbrev pub LEGACY_ID_MAX : ℕ
+LEGACY_ID_MAX = 3843
+
+-- Largest multiple of 62 fitting in a byte: 62 * 4 = 248.
+abbrev pub BASE62_ACCEPT_LIMIT : ℕ
+BASE62_ACCEPT_LIMIT = 248
+
+abbrev pub is_within : ℕ → ℕ → ℕ → Bool
+is_within lo hi c = leb lo c && leb c hi
+
+-- Matches `Rattle.core.specs.Text.Char.is_ascii_alphanumeric`.
+abbrev pub is_base62_byte : ℕ → Bool
+is_base62_byte c = is_within 0x30 0x39 c || is_within 0x41 0x5a c || is_within 0x61 0x7a c
+
+abbrev pub base62_digit_value : ℕ → ℕ
+base62_digit_value c =
+    cond (is_within 0x30 0x39 c) (c - 0x30)
+      (cond (is_within 0x41 0x5a c) (c - 0x41 + 10)
+        (cond (is_within 0x61 0x7a c) (c - 0x61 + 36) 0x80))
+
+-- Alias matching the 256-byte LUT entry (invalid sentinel = 0x80).
+abbrev pub base62_lut_val : ℕ → ℕ
+base62_lut_val = base62_digit_value
+
+abbrev pub base62_digit_char : ℕ → ℕ
+base62_digit_char d =
+    cond (ltb d 10) (0x30 + d)
+      (cond (ltb d 36) (0x41 + (d - 10)) (0x61 + (d - 36)))
+
+abbrev pub all_base62 : List ℕ → Bool
+all_base62 [] = true
+all_base62 (b ∷ rest) = is_base62_byte b && all_base62 rest
+
+abbrev pub is_valid_rk_bytes : List ℕ → Bool
+is_valid_rk_bytes bs = (eqb (length bs) 4 || eqb (length bs) 2) && all_base62 bs
+
+-- Mathematical representation of RandomKey (matches V1 / Legacy layout).
+abbrev pub ValidRandomKey : List ℕ → Type 0
+ValidRandomKey bs = is_valid_rk_bytes bs ≡ true
+
+abbrev pub rk_bytes : List ℕ → List ℕ
+rk_bytes bs = bs
+
+abbrev pub rk_pack_u32 : List ℕ → ℕ
+rk_pack_u32 (a ∷ b ∷ c ∷ d ∷ []) = a + 256 * b + 65536 * c + 16777216 * d
+rk_pack_u32 (a ∷ b ∷ []) = a + 256 * b
+rk_pack_u32 _ = 0
+
+-- Structural fuel-bounded Base62 encoder (no leading '0' for n >= 1).
+abbrev pub encode_base62_fuel : ℕ → ℕ → List ℕ → List ℕ
+encode_base62_fuel zero _ acc = acc
+encode_base62_fuel (suc fuel) zero acc = acc
+encode_base62_fuel (suc fuel) (suc n) acc =
+    let v = suc n in
+    encode_base62_fuel fuel (v / 62) (base62_digit_char (v % 62) ∷ acc)
+
+-- 11 digits suffice for all 1 <= id <= i64::MAX (62^11 > i64::MAX).
+abbrev pub encode_base62_digits : ℕ → List ℕ
+encode_base62_digits n = encode_base62_fuel 11 n []
+
+abbrev pub decode_base62_acc : ℕ → List ℕ → Option ℕ
+decode_base62_acc acc [] = Some acc
+decode_base62_acc acc (b ∷ rest) =
+    let d = base62_digit_value b in
+    cond (ltb d 62)
+      (let next = acc * 62 + d in
+       cond (leb next I64_MAX) (decode_base62_acc next rest) None)
+      None
+
+abbrev pub decode_base62_digits : List ℕ → Option ℕ
+decode_base62_digits [] = None
+decode_base62_digits (first ∷ rest) =
+    let d = base62_digit_value first in
+    cond (ltb 0 d && ltb d 62) (decode_base62_acc d rest) None
+
+-- Returns Some (id, rk_bytes) iff `key` is a canonical v1 or legacy short key.
+abbrev pub parse_short_key_spec : List ℕ → Option (ℕ × List ℕ)
+parse_short_key_spec key =
+    let len = length key in
+    cond (leb 5 len && leb len 15)
+      (let mid = take (len - 4) (drop 2 key) in
+       let rk = take 2 key ++ drop (len - 2) key in
+       cond (all_base62 rk)
+         (elim (decode_base62_digits mid) [
+           | Some id ↦ Some (id, rk)
+           | None ↦ None
+         ])
+         None)
+      (cond (leb 3 len && leb len 4)
+        (let mid = take (len - 2) (drop 1 key) in
+         let rk = take 1 key ++ drop (len - 1) key in
+         cond (all_base62 rk)
+           (elim (decode_base62_digits mid) [
+             | Some id ↦ Some (id, rk)
+             | None ↦ None
+           ])
+           None)
+        None)
+
+-- Returns None for id == 0, id > i64::MAX, invalid rk, or Legacy with id > 3843.
+abbrev pub encode_short_key_spec : ℕ → List ℕ → Option (List ℕ)
+encode_short_key_spec id rk =
+    cond (ltb 0 id && leb id I64_MAX && is_valid_rk_bytes rk)
+      (cond (eqb (length rk) 4)
+        (Some (take 2 rk ++ encode_base62_digits id ++ drop 2 rk))
+        (cond (leb id LEGACY_ID_MAX)
+          (Some (take 1 rk ++ encode_base62_digits id ++ drop 1 rk))
+          None))
+      None
+
+-- Rejection-sampling mapping: accepts iff b < 248 (= 62 * 4), zero modulo bias.
+abbrev pub select_base62_byte_spec : ℕ → Option ℕ
+select_base62_byte_spec b =
+    cond (ltb b BASE62_ACCEPT_LIMIT) (Some (base62_digit_char (b % 62))) None
+
+abbrev pub count_preimages_fuel : ℕ → ℕ → ℕ
+count_preimages_fuel zero _ = 0
+count_preimages_fuel (suc k) d =
+    let hit = cond (ltb k BASE62_ACCEPT_LIMIT && eqb (k % 62) d) 1 0 in
+    hit + count_preimages_fuel k d
+
+abbrev pub base62_preimage_count : ℕ → ℕ
+base62_preimage_count d = count_preimages_fuel 256 d

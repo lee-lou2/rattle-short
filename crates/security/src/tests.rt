@@ -1,0 +1,232 @@
+//! Parity and security-hardening unit tests for `crates/security`.
+
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::str::FromStr;
+
+use codec::sha256::dedupe_hash_v2_hex;
+use common::model::LinkFields;
+
+use crate::gcra::{GcraDecision, RateKey, RateLimiter, extract_client_key, gcra_step, limit_key};
+use crate::origin_guard::{OriginGuard, is_trusted_peer};
+use crate::ssrf::{all_global_addrs, is_allowed_domain, is_global_ip};
+use crate::url_validate::{
+    as_dedupe_fields, validate_deep_link, validate_link_fields, validate_text, validate_web_url,
+    validate_webhook_url,
+};
+
+#[partial]
+#[test]
+fn ssrf_blocks_all_non_global_ips_and_accepts_public()
+    panics_only_if { ⊤ }
+{
+    let blocked = [
+        "127.0.0.1", "10.0.0.1", "172.17.0.1", "192.168.0.1", "169.254.169.254",
+        "100.64.0.1", "0.0.0.0", "224.0.0.1", "240.0.0.1", "192.0.0.1",
+        "192.0.2.1", "192.88.99.1", "198.18.0.1", "198.19.0.1", "198.51.100.1",
+        "203.0.113.1", "::1", "::", "fc00::1", "fe80::1", "ff00::1",
+        "2001:0::1", "2001:db8::1", "2002::1", "3fff::1",
+        "::ffff:127.0.0.1", "::ffff:169.254.169.254", "::ffff:10.0.0.1",
+    ];
+    let mut i = 0;
+    while i < blocked.len() {
+        let ip = IpAddr::from_str(blocked[i]).unwrap();
+        assert!(!is_global_ip(ip));
+        i += 1;
+    }
+
+    let allowed = ["1.1.1.1", "8.8.8.8", "2606:4700::1111", "::ffff:8.8.8.8"];
+    let mut j = 0;
+    while j < allowed.len() {
+        let ip = IpAddr::from_str(allowed[j]).unwrap();
+        assert!(is_global_ip(ip));
+        j += 1;
+    }
+
+    assert!(!all_global_addrs(&[]));
+    let mixed = [
+        IpAddr::from_str("8.8.8.8").unwrap(),
+        IpAddr::from_str("127.0.0.1").unwrap(),
+    ];
+    assert!(!all_global_addrs(&mixed));
+}
+
+#[partial]
+#[test]
+fn url_and_deep_link_validation_parity_and_ssrf_bypass_defense()
+    panics_only_if { ⊤ }
+{
+    let bad_both = [
+        "javascript:0",
+        "JavaScript:alert(1)",
+        "data:text/plain,x",
+        "vbscript:0",
+        "file:///tmp/a",
+        "blob:https://example.com/x",
+        "about:blank",
+        "https://example.com/\r\n",
+        "https://example.com/\t",
+        "\nhttps://example.com/",
+        "https://example.com/\0",
+    ];
+    let mut i = 0;
+    while i < bad_both.len() {
+        assert!(validate_web_url(bad_both[i]).is_none());
+        assert!(validate_deep_link(bad_both[i]).is_none());
+        i += 1;
+    }
+    assert!(validate_web_url("ftp://example.com").is_none());
+    assert!(validate_deep_link("myapp:open").is_some());
+    assert!(validate_deep_link("myapp://open").is_some());
+
+    // Canonicalization parity (`dedupe_hash_v2` must match Rust `url::Url::as_str()`).
+    assert_eq!(
+        validate_web_url("https://example.com").as_deref(),
+        Some("https://example.com/")
+    );
+    assert_eq!(
+        validate_web_url("HTTPS://EXAMPLE.COM:443/a/./b/../c").as_deref(),
+        Some("https://example.com/a/c")
+    );
+    assert_eq!(
+        validate_web_url("http://EXAMPLE.COM:80").as_deref(),
+        Some("http://example.com/")
+    );
+    assert_eq!(
+        validate_web_url("https://example.com:/").as_deref(),
+        Some("https://example.com/")
+    );
+
+    // Non-canonical IPv4 / IPv6 / localhost / userinfo SSRF bypasses blocked for webhooks.
+    let bad_hooks = [
+        "http://localhost./",
+        "http://LOCALHOST/",
+        "http://a.localhost",
+        "http://a.LocalHost.",
+        "http://postgres",
+        "https://user@example.com",
+        "http://127.0.0.1/",
+        "http://127.0.0.1./",
+        "http://0177.0.0.1/",
+        "http://2130706433/",
+        "http://0x7f000001/",
+        "http://127.1/",
+        "http://169.254.169.254/",
+        "http://[::ffff:127.0.0.1]/",
+        "http://[::1]/",
+    ];
+    let mut k = 0;
+    while k < bad_hooks.len() {
+        assert!(validate_webhook_url(bad_hooks[k]).is_none());
+        k += 1;
+    }
+    assert!(validate_webhook_url("https://example.com/hook").is_some());
+    assert!(validate_webhook_url("http://8.8.8.8/hook").is_some());
+    assert!(!is_allowed_domain(b"localhost.."));
+    assert!(!is_allowed_domain(b".example.com"));
+    assert!(!is_allowed_domain(b"a..b.com"));
+
+    // Golden 9-field v2 SHA-256 vector matches `url-shortener/src/links.rs`.
+    let raw = LinkFields {
+        default_fallback_url: Some(String::from("https://example.com")),
+        ios_deep_link: None,
+        ios_fallback_url: None,
+        android_deep_link: None,
+        android_fallback_url: None,
+        og_title: None,
+        og_description: None,
+        og_image_url: None,
+        webhook_url: None,
+    };
+    let validated = validate_link_fields(&raw).unwrap();
+    let hash_hex = dedupe_hash_v2_hex(&as_dedupe_fields(&validated)).unwrap();
+    assert_eq!(
+        &hash_hex,
+        b"23816ffeebf1a435bbd72fd2323da9724c70cd4f7837d81cf3a9de93f8fe185a"
+    );
+
+    // OG text NUL rejection & Unicode scalar counting (Korean 3-byte char = 1 scalar).
+    assert!(validate_text("a\0b", 200).is_none());
+    assert!(validate_text("한글", 2).is_some());
+    assert!(validate_text("한글", 1).is_none());
+}
+
+#[partial]
+#[test]
+fn origin_guard_and_gcra_parity()
+    panics_only_if { ⊤ }
+{
+    let strict = OriginGuard::new(&[]);
+    assert!(strict.check(true, None, false, None, false, None, false, None, false, false));
+    assert!(strict.check(false, None, false, None, false, None, false, None, false, false));
+    assert!(strict.check(false, None, false, Some(b"same-origin"), false, None, false, None, false, false));
+    assert!(!strict.check(
+        false, Some(b"https://evil.test"), false, Some(b"cross-site"), false, None, false, None, false, false
+    ));
+    // Duplicate Sec-Fetch-Site rejected.
+    assert!(!strict.check(
+        false, None, false, Some(b"same-origin"), true, None, false, None, false, false
+    ));
+    // Origin fallback matches Host + X-Forwarded-Proto (trusted proxy) and blocks downgrade.
+    assert!(strict.check(
+        false, Some(b"https://u.lou2.kr"), false, None, false,
+        Some(b"u.lou2.kr:443"), false, Some(b"https"), false, true
+    ));
+    assert!(!strict.check(
+        false, Some(b"http://u.lou2.kr"), false, None, false,
+        Some(b"u.lou2.kr"), false, Some(b"https"), false, true
+    ));
+    assert!(!strict.check(
+        false, Some(b"null"), false, None, false,
+        Some(b"u.lou2.kr"), false, None, false, false
+    ));
+
+    // Trusted peer & IPv6 /64 bucketing & IPv4-mapped canonicalization.
+    let v6a = IpAddr::from_str("2001:db8:abcd:0012::1").unwrap();
+    let v6b = IpAddr::from_str("2001:db8:abcd:0012:ffff:ffff:ffff:ffff").unwrap();
+    assert_eq!(limit_key(v6a), limit_key(v6b));
+    let mapped = IpAddr::from_str("::ffff:203.0.113.7").unwrap();
+    let v4 = IpAddr::from_str("203.0.113.7").unwrap();
+    assert_eq!(limit_key(mapped), limit_key(v4));
+    assert!(is_trusted_peer(IpAddr::from_str("::ffff:172.22.0.3").unwrap()));
+    assert!(!is_trusted_peer(IpAddr::from_str("198.51.100.1").unwrap()));
+
+    let trusted_peer = IpAddr::V4(Ipv4Addr::new(172, 22, 0, 3));
+    let public_peer = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
+    assert_eq!(
+        extract_client_key(Some(trusted_peer), Some(b"203.0.113.10"), false),
+        limit_key(IpAddr::from_str("203.0.113.10").unwrap())
+    );
+    assert_eq!(
+        extract_client_key(Some(public_peer), Some(b"203.0.113.10"), false),
+        limit_key(public_peer)
+    );
+
+    // GCRA burst=2, emission=1s.
+    let d1 = gcra_step(0, 0, 1_000_000_000, 2);
+    let tat1 = match d1 {
+        GcraDecision::Allow { new_tat_ns } => new_tat_ns,
+        GcraDecision::Deny { .. } => panic!("req 1 should allow"),
+    };
+    let d2 = gcra_step(tat1, 0, 1_000_000_000, 2);
+    let tat2 = match d2 {
+        GcraDecision::Allow { new_tat_ns } => new_tat_ns,
+        GcraDecision::Deny { .. } => panic!("req 2 should allow"),
+    };
+    let d3 = gcra_step(tat2, 0, 1_000_000_000, 2);
+    match d3 {
+        GcraDecision::Deny { retry_after_secs, wait_ns } => {
+            assert_eq!(retry_after_secs, 1);
+            assert_eq!(wait_ns, 1_000_000_000);
+        }
+        GcraDecision::Allow { .. } => panic!("req 3 should deny"),
+    }
+
+    let limiter = RateLimiter::new_seeded(1, 2, 1, 2).unwrap();
+    let key = RateKey::V4(Ipv4Addr::new(203, 0, 113, 10).to_bits());
+    assert!(limiter.check_key(key, 0).is_ok());
+    assert!(limiter.check_key(key, 0).is_ok());
+    assert_eq!(limiter.check_key(key, 0), Err(1));
+    assert!(limiter.check_key(key, 1_000_000_000).is_ok());
+    limiter.prune_all(70_000_000_000);
+    let _ = Ipv6Addr::LOCALHOST;
+}

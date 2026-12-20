@@ -1,0 +1,95 @@
+-- Formal HTTP/1.1 framing, smuggling-safety, CRLF-freedom, and `nosniff` specifications
+-- for `crates/http_engine`.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+
+-- Optional whitespace: SP (0x20) or HTAB (0x09).
+abbrev pub is_ows : ℕ → Bool
+is_ows b = eqb b 32 || eqb b 9
+
+-- Control byte disallowed inside HTTP header values (allows HTAB = 9).
+abbrev pub is_hdr_value_ctl : ℕ → Bool
+is_hdr_value_ctl b = (ltb b 32 && not (eqb b 9)) || eqb b 127
+
+-- Safe byte for outbound HTTP header values (no CR=13, LF=10, or NUL=0).
+abbrev pub is_header_byte_safe : ℕ → Bool
+is_header_byte_safe b = not (eqb b 13) && not (eqb b 10) && not (eqb b 0)
+
+abbrev pub is_header_value_safe : List ℕ → Bool
+is_header_value_safe [] = true
+is_header_value_safe (b ∷ rest) = is_header_byte_safe b && is_header_value_safe rest
+
+-- Decimal ASCII digit predicate ('0' = 48 .. '9' = 57).
+abbrev pub is_decimal_digit : ℕ → Bool
+is_decimal_digit b = leb 48 b && leb b 57
+
+abbrev pub all_decimal_digits : List ℕ → Bool
+all_decimal_digits [] = true
+all_decimal_digits (b ∷ rest) = is_decimal_digit b && all_decimal_digits rest
+
+-- Byte-list prefix and substring predicates for wire-response safety contracts.
+abbrev pub starts_with_bytes : List ℕ → List ℕ → Bool
+starts_with_bytes [] _ = true
+starts_with_bytes (_ ∷ _) [] = false
+starts_with_bytes (p ∷ ps) (x ∷ xs) = eqb p x && starts_with_bytes ps xs
+
+abbrev pub contains_sublist : List ℕ → List ℕ → Bool
+contains_sublist [] _ = true
+contains_sublist (_ ∷ _) [] = false
+contains_sublist needle (x ∷ xs) =
+    starts_with_bytes needle (x ∷ xs) || contains_sublist needle xs
+
+-- Exact ASCII bytes of "\r\nX-Content-Type-Options: nosniff\r\n".
+abbrev pub nosniff_line : List ℕ
+nosniff_line = [
+  13, 10,
+  88, 45, 67, 111, 110, 116, 101, 110, 116, 45, 84, 121, 112, 101, 45, 79, 112, 116, 105, 111, 110, 115,
+  58, 32,
+  110, 111, 115, 110, 105, 102, 102,
+  13, 10,
+]
+
+abbrev pub has_nosniff : List ℕ → Bool
+has_nosniff wire = contains_sublist nosniff_line wire
+
+-- Exact ASCII bytes of "\r\n\r\n" header terminator.
+abbrev pub crlf_crlf : List ℕ
+crlf_crlf = [ 13, 10, 13, 10 ]
+
+abbrev pub has_crlf_crlf : List ℕ → Bool
+has_crlf_crlf wire = contains_sublist crlf_crlf wire
+
+-- No raw CR, LF, or NUL anywhere in a slice (used for request header values).
+abbrev pub no_crlf_or_nul : List ℕ → Bool
+no_crlf_or_nul = is_header_value_safe
+
+-- Header-block framing invariant for pre-baked responses.
+abbrev pub valid_response_headers : List ℕ → ℕ → Bool
+valid_response_headers wire head_len =
+    leb 4 head_len
+    && leb head_len (length wire)
+    && has_nosniff (take head_len wire)
+    && has_crlf_crlf (take head_len wire)
+
+-- Byte-wise equality helper for pure specs.
+abbrev pub bytes_eq : List ℕ → List ℕ → Bool
+bytes_eq [] [] = true
+bytes_eq (a ∷ rest_a) (b ∷ rest_b) = eqb a b && bytes_eq rest_a rest_b
+bytes_eq _ _ = false
+
+-- Single non-empty path segment predicate: starts with '/' (47), len >= 2, no second '/'.
+abbrev pub no_slash : List ℕ → Bool
+no_slash [] = true
+no_slash (b ∷ rest) = not (eqb b 47) && no_slash rest
+
+abbrev pub is_single_segment : List ℕ → Bool
+is_single_segment (head_b ∷ x ∷ rest) = eqb head_b 47 && not (eqb x 47) && no_slash rest
+is_single_segment _ = false
+
+-- Span bounds predicate.
+abbrev pub span_in_bounds : ℕ → ℕ → ℕ → Bool
+span_in_bounds start len total = leb (start + len) total

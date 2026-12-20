@@ -1,0 +1,541 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian
+from Rattle.core.specs.Numbers.Int use Fits, signed, unsigned
+from Rattle.pg_wire.crate.needs use
+    auth-all_scram_nonce_bytes-loop-i-preserved-goal,
+    auth-all_scram_nonce_bytes-returns-goal,
+    auth-all_scram_nonce_bytes-returns-then-not-is_scram_nonce_byte-goal,
+    pool-impl-PgPool-acquire_with_timeout-poll-ret-requires-clause-buffer_1_form-goal,
+    protocol-contains_nul-loop-i-preserved-goal,
+    protocol-contains_nul-returns-goal,
+    protocol-contains_nul-returns-then-bytes-eq0-goal,
+    protocol-decode_i32_be-returns-clause-roundtrip-goal,
+    protocol-decode_i64_be-returns-clause-roundtrip-goal,
+    protocol-parse_data_row_spans-loop-i-preserved-goal,
+    protocol-parse_decimal_u32-loop-i-preserved-goal,
+    protocol-read_u16_be_at-returns-goal
+from Rattle.pg_wire.specs use
+    AllSpansInBounds, HeaderRoundtrip, MAX_FRAME_LEN, MAX_FRAME_PAYLOAD, all_scram_nonce_bytes,
+    decode_header_spec, encode_header_spec, has_nul, is_ascii_digit, is_scram_nonce_byte,
+    parse_u32_acc
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from RattleIntegers.Integer use difference, ltb_ℤ, modulo, negsuc
+from RattleIntegers.Proofs.Integer use integers
+from RattleSpecs.SystemCalls use next_entry, no_entries
+from native.Bool use eqb-eq-false_iff, leb-eq-true_iff
+from native.List use
+    drop-eq-get_or-cons, elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or,
+    get_or-set_same, length-set, lengths, replicate, set, take-append-drop, take-set_of_le,
+    take-suc, take_of_length-le
+from native.Nat use le_refl, suc-ne-zero, suc_inj
+from native.Numerals use add-one, suc-eq-add-one
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Option use none, some
+from std.Path use ap, ap₂, subst, sym, ◌∙◌
+
+-- ---- Small Structural Helpers ----
+
+some_inj : {A : Type 0} {x y : A} → some x ≡ some y → x ≡ y
+some_inj {x = x} p = ap (λ o. elim o [ | some v ↦ v | none ↦ x ]) p
+
+and-false-r : (b : Bool) → (b && false) ≡ false
+and-false-r false = refl
+and-false-r true = refl
+
+and-assoc : (a b c : Bool) → ((a && b) && c) ≡ (a && (b && c))
+and-assoc false _ _ = refl
+and-assoc true _ _ = refl
+
+or-true-r : (b : Bool) → (b || true) ≡ true
+or-true-r false = refl
+or-true-r true = refl
+
+or-assoc : (a b c : Bool) → ((a || b) || c) ≡ (a || (b || c))
+or-assoc false _ _ = refl
+or-assoc true _ _ = refl
+
+-- ---- Big-Endian Unsigned Codec Bijection Lemmas ----
+
+pub of_be_be_2 : (n : ℕ) → n < 2 ^ 16 → of_big_endian (big_endian 2 n) ≡ n
+unfolding big_endian of_big_endian
+of_be_be_2 n fits = omega
+
+pub of_be_be_4 : (n : ℕ) → n < 2 ^ 32 → of_big_endian (big_endian 4 n) ≡ n
+unfolding big_endian of_big_endian
+of_be_be_4 n fits = omega
+
+pub of_be_be_8 : (n : ℕ) → n < 2 ^ 64 → of_big_endian (big_endian 8 n) ≡ n
+unfolding big_endian of_big_endian
+of_be_be_8 n fits = omega
+
+of_be_lt_4 : (b0 b1 b2 b3 : ℕ)
+    → b0 < 256 → b1 < 256 → b2 < 256 → b3 < 256
+    → of_big_endian [ b0, b1, b2, b3 ] < 2 ^ 32
+unfolding of_big_endian
+of_be_lt_4 b0 b1 b2 b3 h0 h1 h2 h3 = omega
+
+be_of_be_4 : (b0 b1 b2 b3 : ℕ)
+    → b0 < 256 → b1 < 256 → b2 < 256 → b3 < 256
+    → big_endian 4 (of_big_endian [ b0, b1, b2, b3 ]) ≡ [ b0, b1, b2, b3 ]
+unfolding big_endian of_big_endian
+be_of_be_4 b0 b1 b2 b3 h0 h1 h2 h3 =
+    let n = b0 * 256 ^ 3 + (b1 * 256 ^ 2 + (b2 * 256 ^ 1 + (b3 * 256 ^ 0 + 0))) in
+    let e0 : n / 2 ^ (8 * 3) % 256 ≡ b0 = omega in
+    let e1 : n / 2 ^ (8 * 2) % 256 ≡ b1 = omega in
+    let e2 : n / 2 ^ (8 * 1) % 256 ≡ b2 = omega in
+    let e3 : n / 2 ^ (8 * 0) % 256 ≡ b3 = omega in
+    ap₂ ◌∷◌ e0 (ap₂ ◌∷◌ e1 (ap₂ ◌∷◌ e2 (ap₂ ◌∷◌ e3 refl)))
+
+of_be_lt_8 : (b0 b1 b2 b3 b4 b5 b6 b7 : ℕ)
+    → b0 < 256 → b1 < 256 → b2 < 256 → b3 < 256
+    → b4 < 256 → b5 < 256 → b6 < 256 → b7 < 256
+    → of_big_endian [ b0, b1, b2, b3, b4, b5, b6, b7 ] < 2 ^ 64
+unfolding of_big_endian
+of_be_lt_8 b0 b1 b2 b3 b4 b5 b6 b7 h0 h1 h2 h3 h4 h5 h6 h7 = omega
+
+be_of_be_8 : (b0 b1 b2 b3 b4 b5 b6 b7 : ℕ)
+    → b0 < 256 → b1 < 256 → b2 < 256 → b3 < 256
+    → b4 < 256 → b5 < 256 → b6 < 256 → b7 < 256
+    → big_endian 8 (of_big_endian [ b0, b1, b2, b3, b4, b5, b6, b7 ]) ≡ [ b0, b1, b2, b3, b4, b5, b6, b7 ]
+unfolding big_endian of_big_endian
+be_of_be_8 b0 b1 b2 b3 b4 b5 b6 b7 h0 h1 h2 h3 h4 h5 h6 h7 =
+    let n = b0 * 256 ^ 7 + (b1 * 256 ^ 6 + (b2 * 256 ^ 5 + (b3 * 256 ^ 4
+          + (b4 * 256 ^ 3 + (b5 * 256 ^ 2 + (b6 * 256 ^ 1 + (b7 * 256 ^ 0 + 0))))))) in
+    let e0 : n / 2 ^ (8 * 7) % 256 ≡ b0 = omega in
+    let e1 : n / 2 ^ (8 * 6) % 256 ≡ b1 = omega in
+    let e2 : n / 2 ^ (8 * 5) % 256 ≡ b2 = omega in
+    let e3 : n / 2 ^ (8 * 4) % 256 ≡ b3 = omega in
+    let e4 : n / 2 ^ (8 * 3) % 256 ≡ b4 = omega in
+    let e5 : n / 2 ^ (8 * 2) % 256 ≡ b5 = omega in
+    let e6 : n / 2 ^ (8 * 1) % 256 ≡ b6 = omega in
+    let e7 : n / 2 ^ (8 * 0) % 256 ≡ b7 = omega in
+    ap₂ ◌∷◌ e0 (ap₂ ◌∷◌ e1 (ap₂ ◌∷◌ e2 (ap₂ ◌∷◌ e3
+      (ap₂ ◌∷◌ e4 (ap₂ ◌∷◌ e5 (ap₂ ◌∷◌ e6 (ap₂ ◌∷◌ e7 refl)))))))
+
+-- ---- Two's-Complement Signed / Unsigned Bijection Lemmas ----
+
+pub signed_unsigned_32 : (x : ℤ) → Fits 32 x → signed 32 (unsigned 32 x) ≡ x
+unfolding Fits signed unsigned
+signed_unsigned_32 (pos m) fits = grind integers
+signed_unsigned_32 (negsuc m) fits = grind integers
+
+pub unsigned_signed_32 : (n : ℕ) → n < 2 ^ 32 → unsigned 32 (signed 32 n) ≡ n
+unfolding signed unsigned
+unsigned_signed_32 n fits = grind integers
+
+pub signed_unsigned_64 : (x : ℤ) → Fits 64 x → signed 64 (unsigned 64 x) ≡ x
+unfolding Fits signed unsigned
+signed_unsigned_64 (pos m) fits = grind integers
+signed_unsigned_64 (negsuc m) fits = grind integers
+
+pub unsigned_signed_64 : (n : ℕ) → n < 2 ^ 64 → unsigned 64 (signed 64 n) ≡ n
+unfolding signed unsigned
+unsigned_signed_64 n fits = grind integers
+
+pub i32_be_encode_decode : (x : ℤ) → Fits 32 x → signed 32 (of_big_endian (big_endian 4 (unsigned 32 x))) ≡ x
+i32_be_encode_decode x fits =
+    let u_lt : unsigned 32 x < 2 ^ 32 = grind integers in
+    ap (signed 32) (of_be_be_4 (unsigned 32 x) u_lt) ∙ signed_unsigned_32 x fits
+
+pub i64_be_encode_decode : (x : ℤ) → Fits 64 x → signed 64 (of_big_endian (big_endian 8 (unsigned 64 x))) ≡ x
+i64_be_encode_decode x fits =
+    let u_lt : unsigned 64 x < 2 ^ 64 = grind integers in
+    ap (signed 64) (of_be_be_8 (unsigned 64 x) u_lt) ∙ signed_unsigned_64 x fits
+
+be_of_be_4_list : (bs : List ℕ)
+    → length bs ≡ 4
+    → ((i : ℕ) (x : ℕ) → get_elem? bs i ≡ some x → x < 2 ^ 8)
+    → big_endian 4 (unsigned 32 (signed 32 (of_big_endian bs))) ≡ bs
+be_of_be_4_list [] hlen _ = absurd (suc-ne-zero 3 (sym hlen))
+be_of_be_4_list (_ ∷ []) hlen _ = absurd (suc-ne-zero 2 (sym (suc_inj hlen)))
+be_of_be_4_list (_ ∷ _ ∷ []) hlen _ = absurd (suc-ne-zero 1 (sym (suc_inj (suc_inj hlen))))
+be_of_be_4_list (_ ∷ _ ∷ _ ∷ []) hlen _ = absurd (suc-ne-zero 0 (sym (suc_inj (suc_inj (suc_inj hlen)))))
+be_of_be_4_list (b0 ∷ b1 ∷ b2 ∷ b3 ∷ []) _ items =
+    let h0 = items 0 b0 refl in
+    let h1 = items 1 b1 refl in
+    let h2 = items 2 b2 refl in
+    let h3 = items 3 b3 refl in
+    let lt = of_be_lt_4 b0 b1 b2 b3 h0 h1 h2 h3 in
+    ap (big_endian 4) (unsigned_signed_32 (of_big_endian [ b0, b1, b2, b3 ]) lt)
+    ∙ be_of_be_4 b0 b1 b2 b3 h0 h1 h2 h3
+be_of_be_4_list (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ xs) hlen _ =
+    absurd (suc-ne-zero (length xs) (suc_inj (suc_inj (suc_inj (suc_inj hlen)))))
+
+be_of_be_8_list : (bs : List ℕ)
+    → length bs ≡ 8
+    → ((i : ℕ) (x : ℕ) → get_elem? bs i ≡ some x → x < 2 ^ 8)
+    → big_endian 8 (unsigned 64 (signed 64 (of_big_endian bs))) ≡ bs
+be_of_be_8_list [] hlen _ = absurd (suc-ne-zero 7 (sym hlen))
+be_of_be_8_list (_ ∷ []) hlen _ = absurd (suc-ne-zero 6 (sym (suc_inj hlen)))
+be_of_be_8_list (_ ∷ _ ∷ []) hlen _ = absurd (suc-ne-zero 5 (sym (suc_inj (suc_inj hlen))))
+be_of_be_8_list (_ ∷ _ ∷ _ ∷ []) hlen _ = absurd (suc-ne-zero 4 (sym (suc_inj (suc_inj (suc_inj hlen)))))
+be_of_be_8_list (_ ∷ _ ∷ _ ∷ _ ∷ []) hlen _ =
+    absurd (suc-ne-zero 3 (sym (suc_inj (suc_inj (suc_inj (suc_inj hlen))))))
+be_of_be_8_list (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ []) hlen _ =
+    absurd (suc-ne-zero 2 (sym (suc_inj (suc_inj (suc_inj (suc_inj (suc_inj hlen)))))))
+be_of_be_8_list (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ []) hlen _ =
+    absurd (suc-ne-zero 1 (sym (suc_inj (suc_inj (suc_inj (suc_inj (suc_inj (suc_inj hlen))))))))
+be_of_be_8_list (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ []) hlen _ =
+    absurd (suc-ne-zero 0 (sym (suc_inj (suc_inj (suc_inj (suc_inj (suc_inj (suc_inj (suc_inj hlen)))))))))
+be_of_be_8_list (b0 ∷ b1 ∷ b2 ∷ b3 ∷ b4 ∷ b5 ∷ b6 ∷ b7 ∷ []) _ items =
+    let h0 = items 0 b0 refl in
+    let h1 = items 1 b1 refl in
+    let h2 = items 2 b2 refl in
+    let h3 = items 3 b3 refl in
+    let h4 = items 4 b4 refl in
+    let h5 = items 5 b5 refl in
+    let h6 = items 6 b6 refl in
+    let h7 = items 7 b7 refl in
+    let lt = of_be_lt_8 b0 b1 b2 b3 b4 b5 b6 b7 h0 h1 h2 h3 h4 h5 h6 h7 in
+    ap (big_endian 8) (unsigned_signed_64 (of_big_endian [ b0, b1, b2, b3, b4, b5, b6, b7 ]) lt)
+    ∙ be_of_be_8 b0 b1 b2 b3 b4 b5 b6 b7 h0 h1 h2 h3 h4 h5 h6 h7
+be_of_be_8_list (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ xs) hlen _ =
+    absurd (suc-ne-zero (length xs)
+      (suc_inj (suc_inj (suc_inj (suc_inj (suc_inj (suc_inj (suc_inj (suc_inj hlen)))))))))
+
+-- ---- Wire-Frame Header Roundtrip & Rejection Theorems ----
+
+pub frame_header_roundtrip : (tag payload_len : ℕ) → HeaderRoundtrip tag payload_len
+unfolding HeaderRoundtrip encode_header_spec decode_header_spec MAX_FRAME_PAYLOAD MAX_FRAME_LEN big_endian of_big_endian
+frame_header_roundtrip tag payload_len fits = grind
+
+pub frame_header_rejects_oversize : (tag payload_len : ℕ)
+    → MAX_FRAME_PAYLOAD < payload_len
+    → encode_header_spec tag payload_len ≡ None
+unfolding encode_header_spec MAX_FRAME_PAYLOAD
+frame_header_rejects_oversize tag payload_len over = grind
+
+pub frame_header_rejects_short : (tag b0 b1 b2 b3 : ℕ)
+    → of_big_endian [ b0, b1, b2, b3 ] < 4
+    → decode_header_spec [ tag, b0, b1, b2, b3 ] ≡ None
+unfolding decode_header_spec
+frame_header_rejects_short tag b0 b1 b2 b3 short = grind
+
+-- ---- SCRAM Nonce Validation Lemmas ----
+
+all_scram_append : (a b : List ℕ)
+    → all_scram_nonce_bytes (a ++ b) ≡ (all_scram_nonce_bytes a && all_scram_nonce_bytes b)
+all_scram_append [] b = refl
+all_scram_append (x ∷ xs) b =
+    ap (λ r. is_scram_nonce_byte x && r) (all_scram_append xs b)
+    ∙ sym (and-assoc (is_scram_nonce_byte x) (all_scram_nonce_bytes xs) (all_scram_nonce_bytes b))
+
+all_scram_take_suc : (xs : List ℕ) (i : ℕ)
+    → i < length xs
+    → all_scram_nonce_bytes (take i xs) ≡ true
+    → is_scram_nonce_byte (get_or xs i 0) ≡ true
+    → all_scram_nonce_bytes (take (suc i) xs) ≡ true
+all_scram_take_suc xs i hi h_prev h_cur =
+    ap all_scram_nonce_bytes (take-suc xs i 0 hi)
+    ∙ all_scram_append (take i xs) [ get_or xs i 0 ]
+    ∙ ap₂ ◌&&◌ h_prev (ap (λ r. r && true) h_cur)
+
+all_scram_false_at : (xs : List ℕ) (i : ℕ)
+    → i < length xs
+    → is_scram_nonce_byte (get_or xs i 0) ≡ false
+    → all_scram_nonce_bytes xs ≡ false
+all_scram_false_at xs i hi h_false =
+    ap all_scram_nonce_bytes (sym (take-append-drop i xs))
+    ∙ all_scram_append (take i xs) (drop i xs)
+    ∙ ap (λ r. all_scram_nonce_bytes (take i xs) && all_scram_nonce_bytes r) (drop-eq-get_or-cons xs i 0 hi)
+    ∙ ap (λ r. all_scram_nonce_bytes (take i xs) && (r && all_scram_nonce_bytes (drop (suc i) xs))) h_false
+    ∙ and-false-r (all_scram_nonce_bytes (take i xs))
+
+-- ---- C-String NUL Check Lemmas ----
+
+has_nul_append : (a b : List ℕ) → has_nul (a ++ b) ≡ (has_nul a || has_nul b)
+has_nul_append [] b = refl
+has_nul_append (x ∷ xs) b =
+    ap (λ r. eqb x 0 || r) (has_nul_append xs b)
+    ∙ sym (or-assoc (eqb x 0) (has_nul xs) (has_nul b))
+
+has_nul_take_suc : (xs : List ℕ) (i : ℕ)
+    → i < length xs
+    → has_nul (take i xs) ≡ false
+    → eqb (get_or xs i 0) 0 ≡ false
+    → has_nul (take (suc i) xs) ≡ false
+has_nul_take_suc xs i hi h_prev h_cur =
+    ap has_nul (take-suc xs i 0 hi)
+    ∙ has_nul_append (take i xs) [ get_or xs i 0 ]
+    ∙ ap₂ ◌||◌ h_prev (ap (λ r. r || false) h_cur)
+
+has_nul_true_at : (xs : List ℕ) (i : ℕ)
+    → i < length xs
+    → get_or xs i 0 ≡ 0
+    → has_nul xs ≡ true
+has_nul_true_at xs i hi h_zero =
+    ap has_nul (sym (take-append-drop i xs))
+    ∙ has_nul_append (take i xs) (drop i xs)
+    ∙ ap (λ r. has_nul (take i xs) || has_nul r) (drop-eq-get_or-cons xs i 0 hi)
+    ∙ ap (λ r. has_nul (take i xs) || (eqb r 0 || has_nul (drop (suc i) xs))) h_zero
+    ∙ or-true-r (has_nul (take i xs))
+
+-- ---- DataRow Span Bounds Lemmas ----
+
+all_spans_append : (limit : ℕ) (xs ys : List (Option (ℕ × ℕ)))
+    → AllSpansInBounds limit xs
+    → AllSpansInBounds limit ys
+    → AllSpansInBounds limit (xs ++ ys)
+all_spans_append _ [] _ _ hy = hy
+all_spans_append limit (None ∷ xs) ys hx hy = all_spans_append limit xs ys hx hy
+all_spans_append limit (Some (s, e) ∷ xs) ys (hs, he, hrest) hy =
+    (hs, he, all_spans_append limit xs ys hrest hy)
+
+all_spans_take_suc_set : (limit : ℕ) (xs : List (Option (ℕ × ℕ))) (i : ℕ) (v : Option (ℕ × ℕ))
+    → i < length xs
+    → AllSpansInBounds limit (take i xs)
+    → AllSpansInBounds limit [ v ]
+    → AllSpansInBounds limit (take (suc i) (set xs i v))
+all_spans_take_suc_set limit xs i v hi h_prev h_v =
+    let i_lt_set : i < length (set xs i v) = subst (λ n. i < n) (sym (length-set xs i v)) hi in
+    let eq_take : take (suc i) (set xs i v) ≡ take i xs ++ [ v ] =
+      take-suc (set xs i v) i v i_lt_set
+      ∙ ap₂ ◌++◌ (take-set_of_le i xs i v (le_refl i)) (ap (λ r. [ r ]) (get_or-set_same xs i v v hi))
+    in
+    subst (AllSpansInBounds limit) (sym eq_take) (all_spans_append limit (take i xs) [ v ] h_prev h_v)
+
+-- ---- Discharged Theorem Goals ----
+
+pub protocol-decode_i32_be-returns-clause-roundtrip {𝓁} :
+    protocol-decode_i32_be-returns-clause-roundtrip-goal {𝓁}
+protocol-decode_i32_be-returns-clause-roundtrip known =
+    ap (λ x. big_endian 4 (unsigned 32 x)) known.from_be_bytes.ensures.value
+    ∙ be_of_be_4_list known.args.bytes known.ranges.bytes-length known.ranges.bytes-items
+
+pub protocol-decode_i64_be-returns-clause-roundtrip {𝓁} :
+    protocol-decode_i64_be-returns-clause-roundtrip-goal {𝓁}
+protocol-decode_i64_be-returns-clause-roundtrip known =
+    ap (λ x. big_endian 8 (unsigned 64 x)) known.from_be_bytes.ensures.value
+    ∙ be_of_be_8_list known.args.bytes known.ranges.bytes-length known.ranges.bytes-items
+
+pub protocol-read_u16_be_at-returns {𝓁} : protocol-read_u16_be_at-returns-goal {𝓁}
+protocol-read_u16_be_at-returns known =
+    let h_le : known.args.pos + 2 ≤ length known.args.buf.now =
+      omega only (known.if-len-lt2.is, known.len.ensures.value, known.len-else-len-lt2.ensures.value, known.if-pos-len.is)
+    in
+    let h0 : known.args.pos < length known.args.buf.now = omega only h_le in
+    let h1 : known.args.pos + 1 < length known.args.buf.now = omega only h_le in
+    let e0 : known.element-buf.value ≡ get_or known.args.buf.now known.args.pos 0 =
+      some_inj (sym known.element-buf.is ∙ get_elem?-eq-get_or known.args.buf.now 0 h0)
+    in
+    let e1 : known.element-buf-2.value ≡ get_or known.args.buf.now (known.args.pos + 1) 0 =
+      some_inj (sym known.element-buf-2.is ∙ get_elem?-eq-get_or known.args.buf.now 0 h1)
+    in
+    (h_le, known.decode_u16_be.ensures.value ∙ ap of_big_endian (ap₂ ◌∷◌ e0 (ap (λ x. x ∷ []) e1)))
+
+pub auth-all_scram_nonce_bytes-returns-then-not-is_scram_nonce_byte {𝓁} :
+    auth-all_scram_nonce_bytes-returns-then-not-is_scram_nonce_byte-goal {𝓁}
+auth-all_scram_nonce_bytes-returns-then-not-is_scram_nonce_byte known =
+    let hi : known.loop-i.i < length known.args.bytes.now =
+      subst (λ n. known.loop-i.i < n) known.len.ensures.value known.loop-i-test.is
+    in
+    let hb : known.element-bytes.value ≡ get_or known.args.bytes.now known.loop-i.i 0 =
+      some_inj (sym known.element-bytes.is ∙ get_elem?-eq-get_or known.args.bytes.now 0 hi)
+    in
+    let h_false : is_scram_nonce_byte (get_or known.args.bytes.now known.loop-i.i 0) ≡ false =
+      ap is_scram_nonce_byte (sym hb)
+      ∙ sym known.is_scram_nonce_byte.ensures.value
+      ∙ known.if-not-is_scram_nonce_byte.is
+    in
+    sym (all_scram_false_at known.args.bytes.now known.loop-i.i hi h_false)
+
+pub auth-all_scram_nonce_bytes-loop-i-preserved {𝓁} :
+    auth-all_scram_nonce_bytes-loop-i-preserved-goal {𝓁}
+auth-all_scram_nonce_bytes-loop-i-preserved known =
+    let hi : known.loop-i.i < length known.args.bytes.now =
+      subst (λ n. known.loop-i.i < n) known.len.ensures.value known.loop-i-test.is
+    in
+    let hb : known.element-bytes.value ≡ get_or known.args.bytes.now known.loop-i.i 0 =
+      some_inj (sym known.element-bytes.is ∙ get_elem?-eq-get_or known.args.bytes.now 0 hi)
+    in
+    let h_true : is_scram_nonce_byte (get_or known.args.bytes.now known.loop-i.i 0) ≡ true =
+      ap is_scram_nonce_byte (sym hb)
+      ∙ sym known.is_scram_nonce_byte.ensures.value
+      ∙ known.if-not-is_scram_nonce_byte.is
+    in
+    let h_suc : all_scram_nonce_bytes (take (suc known.loop-i.i) known.args.bytes.now) ≡ true =
+      all_scram_take_suc known.args.bytes.now known.loop-i.i hi known.loop-i.invariant.1 h_true
+    in
+    (omega only (hi, known.i.is),
+      ap (λ k. all_scram_nonce_bytes (take k known.args.bytes.now))
+        (known.i.is ∙ add-one known.loop-i.i)
+      ∙ h_suc)
+
+pub auth-all_scram_nonce_bytes-returns {𝓁} : auth-all_scram_nonce_bytes-returns-goal {𝓁}
+auth-all_scram_nonce_bytes-returns known =
+    let h_ge : length known.args.bytes.now ≤ known.loop-i.i =
+      subst (λ n. n ≤ known.loop-i.i) known.len.ensures.value known.loop-i-test.is
+    in
+    sym known.loop-i.invariant.1
+    ∙ ap all_scram_nonce_bytes (take_of_length-le known.args.bytes.now h_ge)
+
+pub protocol-contains_nul-returns-then-bytes-eq0 {𝓁} :
+    protocol-contains_nul-returns-then-bytes-eq0-goal {𝓁}
+protocol-contains_nul-returns-then-bytes-eq0 known =
+    let hi : known.loop-i.i < length known.args.bytes.now =
+      subst (λ n. known.loop-i.i < n) known.len.ensures.value known.loop-i-test.is
+    in
+    let hb : known.element-bytes.value ≡ get_or known.args.bytes.now known.loop-i.i 0 =
+      some_inj (sym known.element-bytes.is ∙ get_elem?-eq-get_or known.args.bytes.now 0 hi)
+    in
+    sym (has_nul_true_at known.args.bytes.now known.loop-i.i hi (sym hb ∙ known.if-bytes-eq0.is))
+
+pub protocol-contains_nul-loop-i-preserved {𝓁} : protocol-contains_nul-loop-i-preserved-goal {𝓁}
+protocol-contains_nul-loop-i-preserved known =
+    let hi : known.loop-i.i < length known.args.bytes.now =
+      subst (λ n. known.loop-i.i < n) known.len.ensures.value known.loop-i-test.is
+    in
+    let hb : known.element-bytes.value ≡ get_or known.args.bytes.now known.loop-i.i 0 =
+      some_inj (sym known.element-bytes.is ∙ get_elem?-eq-get_or known.args.bytes.now 0 hi)
+    in
+    let h_ne : get_or known.args.bytes.now known.loop-i.i 0 ≢ 0 =
+      λ eq0. known.if-bytes-eq0.is (hb ∙ eq0)
+    in
+    let h_false : eqb (get_or known.args.bytes.now known.loop-i.i 0) 0 ≡ false =
+      (eqb-eq-false_iff (get_or known.args.bytes.now known.loop-i.i 0) 0).1 h_ne
+    in
+    let h_suc : has_nul (take (suc known.loop-i.i) known.args.bytes.now) ≡ false =
+      has_nul_take_suc known.args.bytes.now known.loop-i.i hi known.loop-i.invariant.1 h_false
+    in
+    (omega only (hi, known.i.is),
+      ap (λ k. has_nul (take k known.args.bytes.now)) (known.i.is ∙ add-one known.loop-i.i)
+      ∙ h_suc)
+
+pub protocol-contains_nul-returns {𝓁} : protocol-contains_nul-returns-goal {𝓁}
+protocol-contains_nul-returns known =
+    let h_ge : length known.args.bytes.now ≤ known.loop-i.i =
+      subst (λ n. n ≤ known.loop-i.i) known.len.ensures.value known.loop-i-test.is
+    in
+    sym known.loop-i.invariant.1
+    ∙ ap has_nul (take_of_length-le known.args.bytes.now h_ge)
+
+pub protocol-parse_data_row_spans-loop-i-preserved {𝓁} :
+    protocol-parse_data_row_spans-loop-i-preserved-goal {𝓁}
+protocol-parse_data_row_spans-loop-i-preserved known =
+    let inv = known.loop-i.invariant in
+    let h_cc_le = inv.1 in
+    let h_len_eq = inv.2 in
+    let h_spans = inv.4 in
+    let h_i_lt_cc = known.loop-i-test.is in
+    let h_i_lt_out : known.loop-i.i < length known.loop-i.out = omega only (h_i_lt_cc, h_cc_le) in
+    let h_i_new : known.i.result ≤ known.col_count.result = omega only (h_i_lt_cc, known.i.is) in
+    let h_len_new : length known.if-len_i32-eq.out ≡ length known.args.out.old =
+      known.if-len_i32-eq.out-keeps_length ∙ h_len_eq
+    in
+    let h_cc_new : known.col_count.result ≤ length known.if-len_i32-eq.out =
+      subst (λ n. known.col_count.result ≤ n) (sym known.if-len_i32-eq.out-keeps_length) h_cc_le
+    in
+    let h_pos4_raw : known.loop-i.pos + 4 ≤ length known.args.payload.now =
+      subst (λ r. elim r [ | Some _ ↦ known.loop-i.pos + 4 ≤ length known.args.payload.now
+                           | None ↦ length known.args.payload.now < known.loop-i.pos + 4 ])
+        known.in-Some-read_i32_be_at.is
+        known.read_i32_be_at.ensures.value
+    in
+    let h_pos4_le : known.pos.result ≤ length known.args.payload.now =
+      subst (λ p. p ≤ length known.args.payload.now) (sym known.pos.is) h_pos4_raw
+    in
+    let h_idx : suc known.loop-i.i ≡ known.i.result =
+      suc-eq-add-one known.loop-i.i ∙ sym known.i.is
+    in
+    elim known.if-len_i32-eq.branch [
+      | inl w ↦
+          let pos_ok : known.if-len_i32-eq.pos ≤ length known.args.payload.now =
+            subst (λ p. p ≤ length known.args.payload.now) (sym w.pos-is) h_pos4_le
+          in
+          let s0 = all_spans_take_suc_set (length known.args.payload.now) known.loop-i.out known.loop-i.i None
+                     h_i_lt_out h_spans record {} in
+          let s1 = subst (λ k. AllSpansInBounds (length known.args.payload.now) (take k (set known.loop-i.out known.loop-i.i None)))
+                     h_idx s0 in
+          let spans_ok = subst (λ o. AllSpansInBounds (length known.args.payload.now) (take known.i.result o))
+                           (sym w.out-is) s1 in
+          (h_i_new, h_cc_new, h_len_new, pos_ok, spans_ok)
+      | inr w ↦
+          let end_le : w.end.result ≤ length known.args.payload.now =
+            omega only (h_pos4_le, w.len-else-len_i32-lt0.ensures.value, w.if-col_len-len.is, w.end.is)
+          in
+          let pos_le_end : known.pos.result ≤ w.end.result = omega only w.end.is in
+          let pos_ok : known.if-len_i32-eq.pos ≤ length known.args.payload.now =
+            subst (λ p. p ≤ length known.args.payload.now) (sym w.pos-is) end_le
+          in
+          let s0 = all_spans_take_suc_set (length known.args.payload.now) known.loop-i.out known.loop-i.i
+                     (Some (known.pos.result, w.end.result)) h_i_lt_out h_spans (pos_le_end, end_le, record {}) in
+          let s1 = subst (λ k. AllSpansInBounds (length known.args.payload.now) (take k (set known.loop-i.out known.loop-i.i (Some (known.pos.result, w.end.result)))))
+                     h_idx s0 in
+          let spans_ok = subst (λ o. AllSpansInBounds (length known.args.payload.now) (take known.i.result o))
+                           (sym w.out-is) s1 in
+          (h_i_new, h_cc_new, h_len_new, pos_ok, spans_ok)
+    ]
+
+pub protocol-parse_decimal_u32-loop-i-preserved {𝓁} :
+    protocol-parse_decimal_u32-loop-i-preserved-goal {𝓁}
+protocol-parse_decimal_u32-loop-i-preserved known =
+    let inv = known.loop-i.invariant in
+    let h_i_lt : known.loop-i.i < length known.args.bytes.now =
+      subst (λ n. known.loop-i.i < n) known.len.ensures.value known.loop-i-test.is
+    in
+    let h_b_eq : known.element-bytes.value ≡ get_or known.args.bytes.now known.loop-i.i 0 =
+      some_inj (sym known.element-bytes.is ∙ get_elem?-eq-get_or known.args.bytes.now 0 h_i_lt)
+    in
+    let h_drop : drop known.loop-i.i known.args.bytes.now
+               ≡ known.element-bytes.value ∷ drop (suc known.loop-i.i) known.args.bytes.now =
+      drop-eq-get_or-cons known.args.bytes.now known.loop-i.i 0 h_i_lt
+      ∙ ap (λ x. x ∷ drop (suc known.loop-i.i) known.args.bytes.now) (sym h_b_eq)
+    in
+    let h_dig : is_ascii_digit known.element-bytes.value ≡ true =
+      ap₂ ◌&&◌
+        ((leb-eq-true_iff 48 known.element-bytes.value).1 known.if-b-lt48.is)
+        ((leb-eq-true_iff known.element-bytes.value 57).1 known.if-b-gt57.is)
+    in
+    let h_acc_le : leb known.acc.result 4294967295 ≡ true =
+      (leb-eq-true_iff known.acc.result 4294967295).1 known.if-acc.is
+    in
+    let step : parse_u32_acc known.loop-i.acc (drop known.loop-i.i known.args.bytes.now)
+             ≡ parse_u32_acc known.acc.result (drop known.i.result known.args.bytes.now) =
+      ap (parse_u32_acc known.loop-i.acc) h_drop
+      ∙ ap (λ d. cond d
+            (cond (leb (known.loop-i.acc * 10 + (known.element-bytes.value - 48)) 4294967295)
+              (parse_u32_acc (known.loop-i.acc * 10 + (known.element-bytes.value - 48))
+                (drop (suc known.loop-i.i) known.args.bytes.now))
+              None)
+            None) h_dig
+      ∙ ap (λ a. cond (leb a 4294967295)
+            (parse_u32_acc a (drop (suc known.loop-i.i) known.args.bytes.now))
+            None) (sym known.acc.is)
+      ∙ ap (λ c. cond c
+            (parse_u32_acc known.acc.result (drop (suc known.loop-i.i) known.args.bytes.now))
+            None) h_acc_le
+      ∙ ap (λ k. parse_u32_acc known.acc.result (drop k known.args.bytes.now))
+            (suc-eq-add-one known.loop-i.i ∙ sym known.i.is)
+    in
+    (omega only (h_i_lt, known.i.is), known.if-acc.is, sym step ∙ inv.2)
+
+pub pool-impl-PgPool-acquire_with_timeout-poll-ret-requires-clause-buffer_1_form {𝓁} :
+    pool-impl-PgPool-acquire_with_timeout-poll-ret-requires-clause-buffer_1_form-goal {𝓁}
+pool-impl-PgPool-acquire_with_timeout-poll-ret-requires-clause-buffer_1_form _ =
+    next_entry no_entries
+
+pub ruleset default_tactic = (
+    auto,
+    append-nil,
+    append_assoc,
+    of_be_be_2,
+    of_be_be_4,
+    of_be_be_8,
+    signed_unsigned_32,
+    unsigned_signed_32,
+    signed_unsigned_64,
+    unsigned_signed_64,
+    i32_be_encode_decode,
+    i64_be_encode_decode,
+    frame_header_roundtrip,
+    frame_header_rejects_oversize,
+    frame_header_rejects_short,
+)

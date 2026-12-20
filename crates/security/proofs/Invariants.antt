@@ -1,0 +1,362 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.security.crate.given use
+    gcra-impl-RateLimiter-new_seeded-given,
+    origin_guard-eq_ci-given,
+    origin_guard-find_byte-given,
+    origin_guard-impl-OriginGuard-from_origins-given,
+    origin_guard-impl-OriginGuard-is_allowed_origin-given,
+    origin_guard-impl-OriginGuard-new-given,
+    origin_guard-is_valid_header_value-given,
+    origin_guard-origin_matches_host-given,
+    origin_guard-parse_port-given,
+    ssrf-all_global_addrs-given,
+    ssrf-eq_ignore_ascii_case-given,
+    ssrf-is_allowed_domain-given,
+    ssrf-parse_ipv4_strict-given,
+    ssrf-parse_ipv6_strict-given,
+    ssrf-strip_trailing_dots-given,
+    url_validate-count_utf8_scalars-given,
+    url_validate-ends_in_number-given,
+    url_validate-eq_ci-given,
+    url_validate-find_authority_end-given,
+    url_validate-find_byte-given,
+    url_validate-find_path_end-given,
+    url_validate-has_ascii_control-given,
+    url_validate-has_nul-given,
+    url_validate-is_valid_scheme_bytes-given,
+    url_validate-normalize_path-given,
+    url_validate-parse_ipv4_number-given,
+    url_validate-parse_port-given,
+    url_validate-parse_web_url_parts-given,
+    url_validate-parse_whatwg_ipv4-given,
+    url_validate-push_u16_hex_lower-given,
+    url_validate-push_u32_decimal-given,
+    url_validate-rfind_byte-given,
+    url_validate-validate_deep_link-given,
+    url_validate-write_ipv6_canonical-given,
+    webhook-truncate_utf8_chars-given,
+    webhook-webhook_io-push_usize_decimal-given,
+    webhook-webhook_io-send_http_post-given,
+    webhook-webhook_io-write_json_string-given
+from Rattle.security.specs.OriginGuard use is_valid_header_bytes
+from Rattle.security.specs.Ssrf use all_global_list, list_eq_ci
+from Rattle.security.specs.UrlValidate use
+    AllSegBounds, count_scalars, no_ctrl_bytes, no_nul_bytes
+from RattleGenerated.Prelude use
+    drop, length, take, ⊤, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
+
+-- === ssrf ===
+
+abbrev pub ssrf-all_global_addrs {𝓁} : ssrf-all_global_addrs-given {𝓁, _}
+ssrf-all_global_addrs = record {
+  loop-i = λ now.
+      (1 ≤ length now.addrs.now)
+      × (now.i ≤ length now.addrs.now)
+      × (all_global_list (drop now.i now.addrs.now) ≡ all_global_list now.addrs.now);
+  loop-i-measure = λ now. length now.addrs - now.i;
+}
+
+abbrev pub ssrf-strip_trailing_dots {𝓁} : ssrf-strip_trailing_dots-given {𝓁, _}
+ssrf-strip_trailing_dots = record {
+  loop-end = λ now. now.end ≤ length now.host.now;
+  loop-end-measure = λ now. now.end;
+}
+
+abbrev pub ssrf-eq_ignore_ascii_case {𝓁} : ssrf-eq_ignore_ascii_case-given {𝓁, _}
+ssrf-eq_ignore_ascii_case = record {
+  loop-i = λ now.
+      (now.i ≤ length now.a.now)
+      × (length now.a.now ≡ length now.b.now)
+      × (list_eq_ci (drop now.i now.a.now) (drop now.i now.b.now) ≡ list_eq_ci now.a.now now.b.now);
+  loop-i-measure = λ now. length now.a - now.i;
+}
+
+abbrev pub ssrf-is_allowed_domain {𝓁} : ssrf-is_allowed_domain-given {𝓁, _}
+ssrf-is_allowed_domain = record {
+  loop-i = λ _. ⊤;
+  loop-i-measure = λ now. length now.trimmed - now.i;
+}
+
+abbrev pub ssrf-parse_ipv4_strict {𝓁} : ssrf-parse_ipv4_strict-given {𝓁, _}
+ssrf-parse_ipv4_strict = record {
+  loop-i = λ now. (now.idx ≤ 4) × (now.i ≤ length now.bytes.now);
+  loop-i-measure = λ now. length now.bytes - now.i;
+  loop-i-2 = λ now.
+      (now.digits ≤ 3)
+      × (now.val ≤ 255)
+      × (now.i ≤ length now.bytes.now)
+      × (now.i-initial ≤ now.i)
+      × ((now.digits ≡ 0) ⊎ (now.i-initial < now.i));
+  loop-i-2-measure = λ now. length now.bytes - now.i;
+}
+
+abbrev pub ssrf-parse_ipv6_strict {𝓁} : ssrf-parse_ipv6_strict-given {𝓁, _}
+ssrf-parse_ipv6_strict = record {
+  loop-i = λ now.
+      (now.left_len ≤ 8)
+      × (now.right_len ≤ 8)
+      × (now.i ≤ length now.bytes.now);
+  loop-i-measure = λ now. length now.bytes - now.i;
+  loop-i-2 = λ now.
+      (now.digits ≤ 4)
+      × (now.val ≤ 65535)
+      × (now.i ≤ length now.bytes.now)
+      × (now.i-initial ≤ now.i)
+      × ((now.digits ≡ 0) ⊎ (now.i-initial < now.i));
+  loop-i-2-measure = λ now. length now.bytes - now.i;
+  loop-p = λ now. (now.left_len + now.right_len < 8) × (now.p ≤ now.left_len);
+  loop-p-measure = λ now. now.left_len - now.p;
+  loop-q = λ now.
+      (now.left_len + now.right_len < 8)
+      × (now.gap ≡ 8 - (now.left_len + now.right_len))
+      × (now.q ≤ now.right_len);
+  loop-q-measure = λ now. now.right_len - now.q;
+}
+
+-- === url_validate ===
+
+abbrev pub url_validate-has_ascii_control {𝓁} : url_validate-has_ascii_control-given {𝓁, _}
+url_validate-has_ascii_control = record {
+  loop-i = λ now.
+      (now.i ≤ length now.bytes.now)
+      × (no_ctrl_bytes (drop now.i now.bytes.now) ≡ no_ctrl_bytes now.bytes.now);
+  loop-i-measure = λ now. length now.bytes - now.i;
+}
+
+abbrev pub url_validate-has_nul {𝓁} : url_validate-has_nul-given {𝓁, _}
+url_validate-has_nul = record {
+  loop-i = λ now.
+      (now.i ≤ length now.bytes.now)
+      × (no_nul_bytes (drop now.i now.bytes.now) ≡ no_nul_bytes now.bytes.now);
+  loop-i-measure = λ now. length now.bytes - now.i;
+}
+
+abbrev pub url_validate-count_utf8_scalars {𝓁} : url_validate-count_utf8_scalars-given {𝓁, _}
+url_validate-count_utf8_scalars = record {
+  loop-i = λ now.
+      (now.i ≤ length now.bytes.now)
+      × (now.count ≡ count_scalars (take now.i now.bytes.now))
+      × (now.count ≤ now.i);
+  loop-i-measure = λ now. length now.bytes - now.i;
+}
+
+abbrev pub url_validate-eq_ci {𝓁} : url_validate-eq_ci-given {𝓁, _}
+url_validate-eq_ci = record {
+  loop-i = λ now.
+      (now.i ≤ length now.a.now)
+      × (length now.a.now ≡ length now.b.now)
+      × (list_eq_ci (drop now.i now.a.now) (drop now.i now.b.now) ≡ list_eq_ci now.a.now now.b.now);
+  loop-i-measure = λ now. length now.a - now.i;
+}
+
+abbrev pub url_validate-is_valid_scheme_bytes {𝓁} : url_validate-is_valid_scheme_bytes-given {𝓁, _}
+url_validate-is_valid_scheme_bytes = record {
+  loop-i = λ _. ⊤;
+  loop-i-measure = λ now. length now.scheme - now.i;
+}
+
+abbrev pub url_validate-find_byte {𝓁} : url_validate-find_byte-given {𝓁, _}
+url_validate-find_byte = record {
+  loop-i = λ now. now.i ≤ length now.bytes.now;
+  loop-i-measure = λ now. length now.bytes - now.i;
+}
+
+abbrev pub url_validate-rfind_byte {𝓁} : url_validate-rfind_byte-given {𝓁, _}
+url_validate-rfind_byte = record {
+  loop-i = λ now. now.i ≤ length now.bytes.now;
+  loop-i-measure = λ now. now.i;
+}
+
+abbrev pub url_validate-find_authority_end {𝓁} : url_validate-find_authority_end-given {𝓁, _}
+url_validate-find_authority_end = record {
+  loop-i = λ now. now.i ≤ length now.rest.now;
+  loop-i-measure = λ now. length now.rest - now.i;
+}
+
+abbrev pub url_validate-find_path_end {𝓁} : url_validate-find_path_end-given {𝓁, _}
+url_validate-find_path_end = record {
+  loop-i = λ now. now.i ≤ length now.after_auth.now;
+  loop-i-measure = λ now. length now.after_auth - now.i;
+}
+
+abbrev pub url_validate-push_u32_decimal {𝓁} : url_validate-push_u32_decimal-given {𝓁, _}
+url_validate-push_u32_decimal = record {
+  loop-val = λ now. now.len ≤ 10;
+  loop-val-measure = λ now. 10 - now.len;
+  loop-len = λ now. now.len ≤ 10;
+  loop-len-measure = λ now. now.len;
+}
+
+abbrev pub url_validate-push_u16_hex_lower {𝓁} : url_validate-push_u16_hex_lower-given {𝓁, _}
+url_validate-push_u16_hex_lower = record {
+  loop-shift = λ now.
+      (now.shift ≡ 12) ⊎ ((now.shift ≡ 8) ⊎ ((now.shift ≡ 4) ⊎ (now.shift ≡ 0)));
+  loop-shift-measure = λ now. now.shift;
+}
+
+abbrev pub url_validate-write_ipv6_canonical {𝓁} : url_validate-write_ipv6_canonical-given {𝓁, _}
+url_validate-write_ipv6_canonical = record {
+  loop-i = λ now.
+      (now.best_start ≤ 8)
+      × (now.best_len ≤ 8)
+      × (now.best_start + now.best_len ≤ 8)
+      × (now.cur_start ≤ now.i)
+      × (now.cur_start + now.cur_len ≤ now.i)
+      × (now.i ≤ 8);
+  loop-i-measure = λ now. 8 - now.i;
+  loop-j = λ now.
+      (now.j ≤ 8)
+      × (((now.best_len ≡ 0) × (now.best_start ≡ 8))
+         ⊎ ((2 ≤ now.best_len) × (now.best_start + now.best_len ≤ 8)));
+  loop-j-measure = λ now. 8 - now.j;
+}
+
+abbrev pub url_validate-parse_ipv4_number {𝓁} : url_validate-parse_ipv4_number-given {𝓁, _}
+url_validate-parse_ipv4_number = record {
+  loop-i = λ now. now.acc ≤ 4294967295;
+  loop-i-measure = λ now. length now.digits - now.i;
+}
+
+abbrev pub url_validate-ends_in_number {𝓁} : url_validate-ends_in_number-given {𝓁, _}
+url_validate-ends_in_number = record {
+  loop-i = λ _. ⊤;
+  loop-i-measure = λ now. length now.last - now.i;
+  loop-j = λ _. ⊤;
+  loop-j-measure = λ now. length now.last - now.j;
+}
+
+abbrev pub url_validate-parse_whatwg_ipv4 {𝓁} : url_validate-parse_whatwg_ipv4-given {𝓁, _}
+url_validate-parse_whatwg_ipv4 = record {
+  loop-i = λ now.
+      (now.count ≤ 4)
+      × (now.start ≤ now.i)
+      × (now.i ≤ length now.trimmed.now + 1);
+  loop-i-measure = λ now. (length now.trimmed + 1) - now.i;
+  loop-k = λ now. (now.count ≤ 4) × (now.k ≤ now.count);
+  loop-k-measure = λ now. now.count - now.k;
+}
+
+abbrev pub url_validate-parse_port {𝓁} : url_validate-parse_port-given {𝓁, _}
+url_validate-parse_port = record {
+  loop-i = λ now. now.val ≤ 65535;
+  loop-i-measure = λ now. length now.bytes - now.i;
+}
+
+abbrev pub url_validate-normalize_path {𝓁} : url_validate-normalize_path-given {𝓁, _}
+url_validate-normalize_path = record {
+  loop-i = λ _. ⊤;
+  loop-i-measure = λ now. length now.raw_path - now.i;
+  loop-pos = λ now.
+      (now.seg_start ≤ now.pos)
+      × (now.pos ≤ length now.slice.now + 1)
+      × AllSegBounds now.segments (length now.slice.now);
+  loop-pos-measure = λ now. (length now.slice + 1) - now.pos;
+  loop-idx = λ now. AllSegBounds now.segments (length now.slice.now);
+  loop-idx-measure = λ now. length now.segments - now.idx;
+}
+
+abbrev pub url_validate-parse_web_url_parts {𝓁} : url_validate-parse_web_url_parts-given {𝓁, _}
+url_validate-parse_web_url_parts = record {
+  loop-j = λ _. ⊤;
+  loop-j-measure = λ now. length now.host_bytes - now.j;
+  loop-k = λ _. ⊤;
+  loop-k-measure = λ now. length now.host_bytes - now.k;
+}
+
+abbrev pub url_validate-validate_deep_link {𝓁} : url_validate-validate_deep_link-given {𝓁, _}
+url_validate-validate_deep_link = record {
+  loop-i = λ now. now.colon ≤ length now.bytes.now;
+  loop-i-measure = λ now. now.colon - now.i;
+}
+
+-- === origin_guard ===
+
+abbrev pub origin_guard-is_valid_header_value {𝓁} : origin_guard-is_valid_header_value-given {𝓁, _}
+origin_guard-is_valid_header_value = record {
+  loop-i = λ now.
+      (now.i ≤ length now.bytes.now)
+      × (is_valid_header_bytes (drop now.i now.bytes.now) ≡ is_valid_header_bytes now.bytes.now);
+  loop-i-measure = λ now. length now.bytes - now.i;
+}
+
+abbrev pub origin_guard-eq_ci {𝓁} : origin_guard-eq_ci-given {𝓁, _}
+origin_guard-eq_ci = record {
+  loop-i = λ now.
+      (now.i ≤ length now.a.now)
+      × (length now.a.now ≡ length now.b.now)
+      × (list_eq_ci (drop now.i now.a.now) (drop now.i now.b.now) ≡ list_eq_ci now.a.now now.b.now);
+  loop-i-measure = λ now. length now.a - now.i;
+}
+
+abbrev pub origin_guard-find_byte {𝓁} : origin_guard-find_byte-given {𝓁, _}
+origin_guard-find_byte = record {
+  loop-i = λ now. now.i ≤ length now.bytes.now;
+  loop-i-measure = λ now. length now.bytes - now.i;
+}
+
+abbrev pub origin_guard-parse_port {𝓁} : origin_guard-parse_port-given {𝓁, _}
+origin_guard-parse_port = record {
+  loop-i = λ now. now.val ≤ 65535;
+  loop-i-measure = λ now. length now.bytes - now.i;
+}
+
+abbrev pub origin_guard-origin_matches_host {𝓁} : origin_guard-origin_matches_host-given {𝓁, _}
+origin_guard-origin_matches_host = record {
+  loop-i = λ now. (now.i ≤ length now.hh.now) × (now.colon_pos ≤ length now.hh.now);
+  loop-i-measure = λ now. now.i;
+}
+
+abbrev pub origin_guard-impl-OriginGuard-new {𝓁} : origin_guard-impl-OriginGuard-new-given {𝓁, _}
+origin_guard-impl-OriginGuard-new = record {
+  loop-i = λ _. ⊤;
+  loop-i-measure = λ now. length now.cors_origins - now.i;
+}
+
+abbrev pub origin_guard-impl-OriginGuard-from_origins {𝓁} : origin_guard-impl-OriginGuard-from_origins-given {𝓁, _}
+origin_guard-impl-OriginGuard-from_origins = record {
+  loop-i = λ _. ⊤;
+  loop-i-measure = λ now. length now.cors_origins - now.i;
+}
+
+abbrev pub origin_guard-impl-OriginGuard-is_allowed_origin {𝓁} : origin_guard-impl-OriginGuard-is_allowed_origin-given {𝓁, _}
+origin_guard-impl-OriginGuard-is_allowed_origin = record {
+  loop-i = λ _. ⊤;
+  loop-i-measure = λ now. length now.self.allowed_origins - now.i;
+}
+
+-- === gcra ===
+
+abbrev pub gcra-impl-RateLimiter-new_seeded {𝓁} : gcra-impl-RateLimiter-new_seeded-given {𝓁, _}
+gcra-impl-RateLimiter-new_seeded = record {
+  loop-i = λ _. ⊤;
+  loop-i-measure = λ now. 16 - now.i;
+}
+
+-- === webhook ===
+
+abbrev pub webhook-truncate_utf8_chars {𝓁} : webhook-truncate_utf8_chars-given {𝓁, _}
+webhook-truncate_utf8_chars = record {
+  loop-i = λ now. (now.i ≤ length now.bytes.now) × (now.chars ≤ now.i);
+  loop-i-measure = λ now. length now.bytes - now.i;
+}
+
+abbrev pub webhook-webhook_io-write_json_string {𝓁} : webhook-webhook_io-write_json_string-given {𝓁, _}
+webhook-webhook_io-write_json_string = record {
+  loop-i = λ _. ⊤;
+  loop-i-measure = λ now. length now.bytes - now.i;
+}
+
+abbrev pub webhook-webhook_io-push_usize_decimal {𝓁} : webhook-webhook_io-push_usize_decimal-given {𝓁, _}
+webhook-webhook_io-push_usize_decimal = record {
+  loop-n = λ now. now.len ≤ 20;
+  loop-n-measure = λ now. 20 - now.len;
+  loop-len = λ now. now.len ≤ 20;
+  loop-len-measure = λ now. now.len;
+}
+
+abbrev pub webhook-webhook_io-send_http_post {𝓁} : webhook-webhook_io-send_http_post-given {𝓁, _}
+webhook-webhook_io-send_http_post = record {
+  loop-filled = λ now. now.filled ≤ 1024;
+}

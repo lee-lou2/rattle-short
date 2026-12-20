@@ -1,0 +1,39 @@
+//! Formally verified, zero-allocation codec and cryptography crate for `url-shortener-rattle`.
+//!
+//! All 7 pure modules (`short_key`, `hex`, `base64`, `sha256`, `hmac`, `pbkdf2`, `md5`)
+//! are `#![total]` and constrained to `no_more` in `specs/Allows.antt` (zero panics,
+//! zero system calls, zero heap allocations, proven terminating).
+//!
+//! Only `csprng` is `#[partial] #[unconfined]` and granted `calls_named [ "getrandom" ]`.
+
+#![targets("x86_64-linux")]
+#![total]
+
+pub mod base64;
+pub mod csprng;
+pub mod hex;
+pub mod hmac;
+pub mod md5;
+pub mod pbkdf2;
+pub mod sha256;
+pub mod short_key;
+
+#[cfg(test)]
+mod tests;
+
+pub use base64::{
+    base64_decode, base64_encode, base64_encode_18, base64_encode_32, base64_encoded_len,
+};
+pub use csprng::{try_fill_random, try_generate_random_key, try_generate_scram_nonce};
+pub use hex::{hex_encode, hex_encode_16, hex_encode_32};
+pub use hmac::{ct_eq_32, ct_eq_slice, hmac_sha256, hmac_sha256_2, xor_32, HmacSha256};
+pub use md5::{md5, md5_hex, pg_md5_password, Md5};
+pub use pbkdf2::pbkdf2_hmac_sha256;
+pub use sha256::{
+    dedupe_hash_v2, dedupe_hash_v2_hex, sha256, sha256_b64, sha256_crlf_normalized_b64,
+    sha256_hex, DedupeFields, Sha256,
+};
+pub use short_key::{
+    encode_short_key, encode_short_key_into, encode_short_key_raw, parse_short_key,
+    select_base62_byte, EncodedKey, RandomKey,
+};

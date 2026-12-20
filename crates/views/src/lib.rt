@@ -1,0 +1,25 @@
+//! Pure, total, zero-FFI HTML/CSP rendering, strict JSON codec, and redirect wire compiler.
+//!
+//! Zero syscalls, zero threads, zero panics, terminating (`"" -> allocations`).
+
+#![targets("x86_64-linux")]
+#![total]
+
+pub mod csp;
+pub mod html;
+pub mod json;
+pub mod redirect;
+
+#[cfg(test)]
+mod tests;
+
+pub use csp::{
+    INDEX_HTML_0, INDEX_HTML_1, INDEX_HTML_2, PagePolicies, REDIRECT_HTML, check_view_invariants,
+    extract_inline_script_hash, index_html,
+};
+pub use html::{html_escape, write_html_escaped};
+pub use json::{
+    JsonErrorKind, MAX_BODY_BYTES, MAX_JSON_DEPTH, is_json_content_type, parse_create_request,
+    write_json_created, write_json_error, write_json_health, write_json_ready, write_json_string,
+};
+pub use redirect::{RedirectView, build_direct_wire, build_html_wire, render_redirect_html};

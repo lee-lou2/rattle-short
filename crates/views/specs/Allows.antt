@@ -1,0 +1,11 @@
+mod Allows {𝓁} where
+from Prim.Native.String use String
+from RattleDescriptions.Mode {𝓁} use Allowance, allocations, unrestricted
+from std.List use List, [], ◌∷◌
+
+-- `crates/views` is 100% pure: zero syscalls, zero threads, zero panics, terminating.
+abbrev pub allowances : List (String × Allowance)
+allowances = [
+  ("", allocations),
+  ("tests", unrestricted),
+]

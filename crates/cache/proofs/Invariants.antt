@@ -1,0 +1,79 @@
+-- Loop invariants and termination measures for `crates/cache`.
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.cache.crate.given use
+    local-impl-WorkerCache-clear-given, local-impl-WorkerCache-new-given,
+    shard-impl-Flight-wait-given, shard-impl-LinkCache-all_shards_within_budget-given,
+    shard-impl-LinkCache-entry_count-given, shard-impl-LinkCache-new_with_hashers-given,
+    shard-impl-LinkCache-total_bytes-given, shard-impl-ShardState-evict_for_space-given,
+    wire-format_u64_decimal-given, wire-has_no_header_ctrl-given
+from Rattle.cache.specs use clock_measure, hand_in_bounds, pow10, sum_weights
+from Rattle.cache.types use key-LOCAL_SLOTS, key-NUM_SHARDS
+from RattleGenerated.Prelude use false, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌
+from native.List use length
+
+abbrev pub wire-has_no_header_ctrl {𝓁} : wire-has_no_header_ctrl-given {𝓁, _}
+wire-has_no_header_ctrl = record {
+  loop-i = λ now. now.i ≤ length now.bytes.now;
+  loop-i-measure = λ now. length now.bytes - now.i;
+}
+
+abbrev pub wire-format_u64_decimal {𝓁} : wire-format_u64_decimal-given {𝓁, _}
+wire-format_u64_decimal = record {
+  loop-value = λ now.
+      (now.n ≤ 20)
+      × (now.value < pow10 (20 - now.n))
+      × ((now.n ≡ 0) → 0 < now.value);
+  loop-value-measure = λ now. now.value;
+  loop-i = λ now. (now.i ≤ now.n) × (now.n ≤ 20);
+  loop-i-measure = λ now. now.n - now.i;
+}
+
+abbrev pub shard-impl-Flight-wait {𝓁} : shard-impl-Flight-wait-given {𝓁, _}
+shard-impl-Flight-wait = record {
+  loop-guard = λ now. now.guard.debt.is_owed ≡ false;
+}
+
+abbrev pub shard-impl-ShardState-evict_for_space {𝓁} : shard-impl-ShardState-evict_for_space-given {𝓁, _}
+shard-impl-ShardState-evict_for_space = record {
+  loop-self = λ now.
+      (now.self.old.total_bytes ≡ sum_weights now.self.old.slots)
+      × (now.self.old.total_bytes ≤ now.self.old.max_bytes)
+      × (now.incoming ≤ now.self.old.max_bytes)
+      × hand_in_bounds now.self.old.clock_hand now.self.old.slots;
+  loop-self-measure = λ now. clock_measure now.self.slots;
+}
+
+abbrev pub shard-impl-LinkCache-new_with_hashers {𝓁} : shard-impl-LinkCache-new_with_hashers-given {𝓁, _}
+shard-impl-LinkCache-new_with_hashers = record {
+  loop-i = λ now. (now.i ≤ key-NUM_SHARDS) × (length now.shards ≡ now.i);
+}
+
+abbrev pub shard-impl-LinkCache-total_bytes {𝓁} : shard-impl-LinkCache-total_bytes-given {𝓁, _}
+shard-impl-LinkCache-total_bytes = record {
+  loop-i = λ now. now.i ≤ key-NUM_SHARDS;
+}
+
+abbrev pub shard-impl-LinkCache-entry_count {𝓁} : shard-impl-LinkCache-entry_count-given {𝓁, _}
+shard-impl-LinkCache-entry_count = record {
+  loop-i = λ now. now.i ≤ key-NUM_SHARDS;
+}
+
+abbrev pub shard-impl-LinkCache-all_shards_within_budget {𝓁} : shard-impl-LinkCache-all_shards_within_budget-given {𝓁, _}
+shard-impl-LinkCache-all_shards_within_budget = record {
+  loop-i = λ now. now.i ≤ key-NUM_SHARDS;
+}
+
+abbrev pub local-impl-WorkerCache-new {𝓁} : local-impl-WorkerCache-new-given {𝓁, _}
+local-impl-WorkerCache-new = record {
+  loop-i = λ now. (now.i ≤ key-LOCAL_SLOTS) × (length now.slots ≡ now.i);
+  loop-i-measure = λ now. key-LOCAL_SLOTS - now.i;
+}
+
+abbrev pub local-impl-WorkerCache-clear {𝓁} : local-impl-WorkerCache-clear-given {𝓁, _}
+local-impl-WorkerCache-clear = record {
+  loop-i = λ now. (now.i ≤ key-LOCAL_SLOTS) × (length now.self.old.slots ≡ key-LOCAL_SLOTS);
+  loop-i-measure = λ now. key-LOCAL_SLOTS - now.i;
+}

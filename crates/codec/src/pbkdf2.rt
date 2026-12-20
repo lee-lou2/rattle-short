@@ -1,0 +1,37 @@
+//! Pure-Rattle RFC 8018 PBKDF2-HMAC-SHA-256 (32-byte derived key for SCRAM-SHA-256).
+//!
+//! Caches the post-block-0 `ipad` and `opad` SHA-256 states inside `HmacSha256` outside
+//! the iteration loop so each iteration performs only 2 block compressions instead of 4.
+
+use crate::hmac::{xor_32, HmacSha256};
+
+/// Derives a 32-byte key (`dkLen = 32`, block index `INT_32_BE(1)`).
+/// Returns `None` iff `iterations == 0`.
+pub fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32) -> Option<[u8; 32]>
+    ensures {
+        cond (eqb iterations 0)
+          (result ≡ None)
+          (result ≡ Some (specs.pbkdf2_hmac_sha256_spec password.now salt.now iterations))
+    }
+{
+    if iterations == 0 {
+        return None;
+    }
+    let base = HmacSha256::new(password);
+
+    let mut first = base;
+    first.update(salt);
+    first.update(&[0u8, 0, 0, 1]);
+    let mut u = first.finalize();
+    let mut dk = u;
+
+    let mut iter: u32 = 1;
+    while iter < iterations {
+        let mut step = base;
+        step.update(&u);
+        u = step.finalize();
+        dk = xor_32(&dk, &u);
+        iter += 1;
+    }
+    Some(dk)
+}

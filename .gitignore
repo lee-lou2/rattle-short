@@ -1,0 +1,10 @@
+bazel-*
+target/
+dist/
+.collab/
+__pycache__/
+*.pyc
+.DS_Store
+.env
+bench/data/
+bench/rsloadgen

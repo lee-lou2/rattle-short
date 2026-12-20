@@ -1,0 +1,44 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Json ⦃this_target : ThisTarget⦄ where
+
+from Rattle.views.specs.Json use
+    MAX_BODY_BYTES, MAX_JSON_DEPTH, is_safe_json_content_byte, json_err_status
+from RattleGenerated.Prelude use
+    Bool, false, true, ℕ, ◌≡◌
+from std.Path use refl
+
+pub status-payload-too-large : json_err_status 0 ≡ 413
+status-payload-too-large = refl
+
+pub status-unsupported-media-type : json_err_status 1 ≡ 415
+status-unsupported-media-type = refl
+
+pub status-unprocessable-entity : json_err_status 2 ≡ 422
+status-unprocessable-entity = refl
+
+pub status-bad-request : json_err_status 3 ≡ 400
+status-bad-request = refl
+
+pub json-forbids-unescaped-quote : is_safe_json_content_byte 34 ≡ false
+json-forbids-unescaped-quote = refl
+
+pub json-forbids-unescaped-backslash : is_safe_json_content_byte 92 ≡ false
+json-forbids-unescaped-backslash = refl
+
+pub json-forbids-unescaped-nul : is_safe_json_content_byte 0 ≡ false
+json-forbids-unescaped-nul = refl
+
+pub json-forbids-unescaped-lf : is_safe_json_content_byte 10 ≡ false
+json-forbids-unescaped-lf = refl
+
+pub json-forbids-unescaped-cr : is_safe_json_content_byte 13 ≡ false
+json-forbids-unescaped-cr = refl
+
+pub json-allows-space : is_safe_json_content_byte 32 ≡ true
+json-allows-space = refl
+
+pub body-limit-32kib : MAX_BODY_BYTES ≡ 32768
+body-limit-32kib = refl
+
+pub depth-limit-64 : MAX_JSON_DEPTH ≡ 64
+depth-limit-64 = refl

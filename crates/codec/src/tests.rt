@@ -1,0 +1,314 @@
+//! Golden-vector and boundary unit tests for `crates/codec`.
+
+use crate::base64::{base64_decode, base64_encode, base64_encode_18, base64_encode_32};
+use crate::csprng::{try_generate_random_key, try_generate_scram_nonce};
+use crate::hex::{hex_encode_16, hex_encode_32};
+use crate::hmac::{ct_eq_32, hmac_sha256, hmac_sha256_2, xor_32, HmacSha256};
+use crate::md5::{md5_hex, pg_md5_password};
+use crate::pbkdf2::pbkdf2_hmac_sha256;
+use crate::sha256::{
+    dedupe_hash_v2_hex, sha256_b64, sha256_crlf_normalized_b64, sha256_hex, DedupeFields,
+};
+use crate::short_key::{
+    encode_short_key, encode_short_key_raw, parse_short_key, select_base62_byte, RandomKey,
+};
+
+#[test]
+#[partial]
+fn short_key_golden_vectors()
+    panics_only_if { ⊤ }
+{
+    let v1_rk = RandomKey::V1(*b"AbXy");
+    let leg_rk = RandomKey::Legacy(*b"AZ");
+
+    let e62 = encode_short_key(62, v1_rk).unwrap();
+    assert_eq!(e62.as_bytes(), b"Ab10Xy");
+    assert_eq!(parse_short_key(b"Ab10Xy"), Some((62, v1_rk)));
+
+    let e12345 = encode_short_key(12_345, v1_rk).unwrap();
+    assert_eq!(e12345.as_bytes(), b"Ab3D7Xy");
+    assert_eq!(parse_short_key(b"Ab3D7Xy"), Some((12_345, v1_rk)));
+
+    let emax = encode_short_key(i64::MAX, v1_rk).unwrap();
+    assert_eq!(emax.as_bytes(), b"AbAzL8n0Y58m7Xy");
+    assert_eq!(parse_short_key(b"AbAzL8n0Y58m7Xy"), Some((i64::MAX, v1_rk)));
+
+    let e1 = encode_short_key(1, leg_rk).unwrap();
+    assert_eq!(e1.as_bytes(), b"A1Z");
+    assert_eq!(parse_short_key(b"A1Z"), Some((1, leg_rk)));
+
+    let e61 = encode_short_key(61, leg_rk).unwrap();
+    assert_eq!(e61.as_bytes(), b"AzZ");
+    assert_eq!(parse_short_key(b"AzZ"), Some((61, leg_rk)));
+
+    let e132 = encode_short_key(132, leg_rk).unwrap();
+    assert_eq!(e132.as_bytes(), b"A28Z");
+    assert_eq!(parse_short_key(b"A28Z"), Some((132, leg_rk)));
+
+    let e3843 = encode_short_key(3843, leg_rk).unwrap();
+    assert_eq!(e3843.as_bytes(), b"AzzZ");
+    assert_eq!(parse_short_key(b"AzzZ"), Some((3843, leg_rk)));
+
+    // Legacy bijection boundary: id > 3843 must return None.
+    assert_eq!(encode_short_key(3844, leg_rk), None);
+    assert_eq!(encode_short_key(0, v1_rk), None);
+    assert_eq!(encode_short_key(-1, v1_rk), None);
+    assert_eq!(encode_short_key_raw(1, b"\xc3\xa9xy"), None);
+    assert_eq!(RandomKey::from_stored(b"AbX"), None);
+
+    // pack_u32 distinguishes V1 and Legacy cleanly.
+    assert!(v1_rk.pack_u32() != leg_rk.pack_u32());
+}
+
+#[test]
+#[partial]
+fn short_key_rejects_malformed()
+    panics_only_if { ⊤ }
+{
+    assert_eq!(parse_short_key(b""), None);
+    assert_eq!(parse_short_key(b"ab"), None);
+    assert_eq!(parse_short_key(b"A0Z"), None);
+    assert_eq!(parse_short_key(b"A01Z"), None);
+    assert_eq!(parse_short_key(b"Ab0Xy"), None);
+    assert_eq!(parse_short_key(b"Ab0001Xy"), None);
+    assert_eq!(parse_short_key(b"AbAzL8n0Y58m8Xy"), None);
+    assert_eq!(parse_short_key(b"AbAAAAAAAAAAAAXy"), None);
+    assert_eq!(parse_short_key(b"\xc3\xa91Xy"), None);
+    assert_eq!(parse_short_key(b"Ab1-Xy"), None);
+}
+
+#[test]
+#[partial]
+fn base62_rejection_sampling_uniform()
+    panics_only_if { ⊤ }
+{
+    assert!(select_base62_byte(0).is_some());
+    assert!(select_base62_byte(247).is_some());
+    assert_eq!(select_base62_byte(248), None);
+    assert_eq!(select_base62_byte(255), None);
+}
+
+#[test]
+#[partial]
+fn sha256_and_dedupe_golden_vectors()
+    panics_only_if { ⊤ }
+{
+    assert_eq!(
+        sha256_hex(b""),
+        *b"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert_eq!(
+        sha256_hex(b"abc"),
+        *b"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert_eq!(
+        sha256_b64(b"some()\n"),
+        *b"NRB0VfV8RP9GDaH76oPSG4lZSmJ0aKoFuKrSeEj6dsA="
+    );
+    assert_eq!(
+        sha256_crlf_normalized_b64(b"some()\r\n"),
+        *b"NRB0VfV8RP9GDaH76oPSG4lZSmJ0aKoFuKrSeEj6dsA="
+    );
+    assert_eq!(
+        sha256_crlf_normalized_b64(b"some()\r"),
+        *b"NRB0VfV8RP9GDaH76oPSG4lZSmJ0aKoFuKrSeEj6dsA="
+    );
+
+    let baseline = DedupeFields {
+        default_fallback_url: Some(b"https://example.com/"),
+        ios_deep_link: None,
+        ios_fallback_url: None,
+        android_deep_link: None,
+        android_fallback_url: None,
+        og_title: None,
+        og_description: None,
+        og_image_url: None,
+        webhook_url: None,
+    };
+    assert_eq!(
+        dedupe_hash_v2_hex(&baseline),
+        Some(*b"23816ffeebf1a435bbd72fd2323da9724c70cd4f7837d81cf3a9de93f8fe185a")
+    );
+
+    // Boundary ambiguity check: None vs Some("") and cross-field shift must differ.
+    let f_empty = DedupeFields {
+        ios_deep_link: Some(b""),
+        default_fallback_url: Some(b"https://example.com/"),
+        ios_fallback_url: None,
+        android_deep_link: None,
+        android_fallback_url: None,
+        og_title: None,
+        og_description: None,
+        og_image_url: None,
+        webhook_url: None,
+    };
+    assert!(dedupe_hash_v2_hex(&f_empty) != dedupe_hash_v2_hex(&baseline));
+
+    let f_split_1 = DedupeFields {
+        default_fallback_url: Some(b"https://example.com/"),
+        ios_deep_link: Some(b"app:a:https://b"),
+        ios_fallback_url: None,
+        android_deep_link: None,
+        android_fallback_url: None,
+        og_title: None,
+        og_description: None,
+        og_image_url: None,
+        webhook_url: None,
+    };
+    let f_split_2 = DedupeFields {
+        default_fallback_url: Some(b"https://example.com/"),
+        ios_deep_link: Some(b"app:a"),
+        ios_fallback_url: Some(b"https://b"),
+        android_deep_link: None,
+        android_fallback_url: None,
+        og_title: None,
+        og_description: None,
+        og_image_url: None,
+        webhook_url: None,
+    };
+    assert!(dedupe_hash_v2_hex(&f_split_1) != dedupe_hash_v2_hex(&f_split_2));
+}
+
+#[test]
+#[partial]
+fn hmac_and_pbkdf2_rfc_vectors()
+    panics_only_if { ⊤ }
+{
+    let tc2 = hmac_sha256(b"Jefe", b"what do ya want for nothing?");
+    assert_eq!(
+        hex_encode_32(&tc2),
+        *b"5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+    );
+
+    let tc2_split = hmac_sha256_2(b"Jefe", b"what do ya ", b"want for nothing?");
+    assert!(ct_eq_32(&tc2, &tc2_split));
+
+    let mut stream = HmacSha256::new(b"Jefe");
+    stream.update(b"what do ya ");
+    stream.update(b"want for nothing?");
+    assert!(ct_eq_32(&tc2, &stream.finalize()));
+
+    // RFC 4231 TC6 (key.len() == 131 > 64)
+    let long_key = [0xaa_u8; 131];
+    let tc6 = hmac_sha256(
+        &long_key,
+        b"Test Using Larger Than Block-Size Key - Hash Key First",
+    );
+    assert_eq!(
+        hex_encode_32(&tc6),
+        *b"60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+    );
+
+    // RFC 4231 TC7 (key.len() == 131 > 64, data.len() == 152 > 64)
+    let tc7 = hmac_sha256(
+        &long_key,
+        b"This is a test using a larger than block-size key and a larger than block-size data. The key needs to be hashed before being used by the HMAC algorithm.",
+    );
+    assert_eq!(
+        hex_encode_32(&tc7),
+        *b"9b09ffa71b942fcb27635fbcd5b0e944bfdc63644f0713938a7f51535c3a35e2"
+    );
+
+    // xor_32 self-inverse
+    let xored = xor_32(&tc2, &tc6);
+    assert!(ct_eq_32(&xor_32(&xored, &tc6), &tc2));
+
+    assert_eq!(pbkdf2_hmac_sha256(b"password", b"salt", 0), None);
+    let dk1 = pbkdf2_hmac_sha256(b"password", b"salt", 1).unwrap();
+    assert_eq!(
+        hex_encode_32(&dk1),
+        *b"120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"
+    );
+    let dk2 = pbkdf2_hmac_sha256(b"password", b"salt", 2).unwrap();
+    assert_eq!(
+        hex_encode_32(&dk2),
+        *b"ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43"
+    );
+    let dk4096 = pbkdf2_hmac_sha256(b"password", b"salt", 4096).unwrap();
+    assert_eq!(
+        hex_encode_32(&dk4096),
+        *b"c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a"
+    );
+}
+
+#[test]
+#[partial]
+fn md5_and_pg_auth_vectors()
+    panics_only_if { ⊤ }
+{
+    assert_eq!(md5_hex(b""), *b"d41d8cd98f00b204e9800998ecf8427e");
+    assert_eq!(md5_hex(b"a"), *b"0cc175b9c0f1b6a831c399e269772661");
+    assert_eq!(md5_hex(b"abc"), *b"900150983cd24fb0d6963f7d28e17f72");
+    assert_eq!(
+        md5_hex(b"message digest"),
+        *b"f96b697d7cb7938d525a2f31aaf161d0"
+    );
+    assert_eq!(
+        pg_md5_password(b"postgres", b"secret", &[0x01, 0x02, 0x03, 0x04]),
+        *b"md5bb41a296aab6baccb36ff243a562abff"
+    );
+}
+
+#[test]
+#[partial]
+fn base64_encode_decode_strict()
+    panics_only_if { ⊤ }
+{
+    let mut enc = [0u8; 8];
+    assert_eq!(base64_encode(b"f", &mut enc), 4);
+    assert_eq!(enc.as_slice().split_at(4).0, b"Zg==");
+    let mut dec = [0u8; 8];
+    assert_eq!(base64_decode(b"Zg==", &mut dec), Some(1));
+    assert_eq!(dec[0], b'f');
+
+    // Non-zero trailing pad bits MUST be rejected.
+    assert_eq!(base64_decode(b"Zh==", &mut dec), None);
+    assert_eq!(base64_decode(b"AAB=", &mut dec), None);
+    // Unpadded / bad length / bad alphabet / misplaced '=' MUST be rejected.
+    assert_eq!(base64_decode(b"Zg", &mut dec), None);
+    assert_eq!(base64_decode(b"====", &mut dec), None);
+    assert_eq!(base64_decode(b"AA==AAAA", &mut dec), None);
+    // Short output buffer MUST be rejected.
+    let mut tiny = [0u8; 0];
+    assert_eq!(base64_decode(b"Zg==", &mut tiny), None);
+
+    // 32-byte roundtrip
+    let digest = [0x42_u8; 32];
+    let b64 = base64_encode_32(&digest);
+    let mut back = [0u8; 32];
+    assert_eq!(base64_decode(&b64, &mut back), Some(32));
+    assert!(ct_eq_32(&digest, &back));
+
+    // 18-byte SCRAM nonce encoding has no '=' or ','.
+    let nonce = base64_encode_18(&[0xff_u8; 18]);
+    let mut i: usize = 0;
+    while i < 24 {
+        assert!(nonce[i] != b'=' && nonce[i] != b',');
+        i += 1;
+    }
+
+    // hex_encode_16 sanity
+    assert_eq!(
+        hex_encode_16(&[0x00, 0x0f, 0xab, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+            .as_slice()
+            .split_at(8)
+            .0,
+        b"000fabff"
+    );
+}
+
+#[test]
+#[partial]
+#[unconfined]
+fn csprng_produces_valid_keys_and_nonces()
+    panics_only_if { ⊤ }
+{
+    let rk = try_generate_random_key().unwrap();
+    assert!(RandomKey::from_stored(&rk).is_some());
+    let nonce = try_generate_scram_nonce().unwrap();
+    let mut i: usize = 0;
+    while i < 24 {
+        assert!(nonce[i] != b'=' && nonce[i] != b',');
+        i += 1;
+    }
+}

@@ -1,0 +1,34 @@
+-- Specifications for `common` crate contracts.
+
+pub mod Allows
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.common.types use
+    BadRequest, Database, ExpectedJson, Forbidden, Internal, InvalidJson,
+    InvalidJsonFields, MethodNotAllowed, NotFound, PayloadTooLarge, RequestTimeout,
+    ServiceUnavailable, TooManyRequests, error-AppError as AppError
+
+abbrev pub error_status : AppError → ℕ
+error_status (BadRequest _) = 400
+error_status InvalidJsonFields = 422
+error_status InvalidJson = 400
+error_status ExpectedJson = 415
+error_status PayloadTooLarge = 413
+error_status Forbidden = 403
+error_status NotFound = 404
+error_status MethodNotAllowed = 405
+error_status RequestTimeout = 408
+error_status TooManyRequests = 429
+error_status ServiceUnavailable = 503
+error_status Database = 500
+error_status (Internal _) = 500
+
+-- ASCII bytes of "Internal server error"
+abbrev pub internal_error_bytes : List ℕ
+internal_error_bytes = [
+  73, 110, 116, 101, 114, 110, 97, 108, 32, 115, 101, 114, 118, 101, 114, 32, 101, 114, 114, 111, 114,
+]

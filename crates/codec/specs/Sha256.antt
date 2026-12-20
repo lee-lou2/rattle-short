@@ -1,0 +1,188 @@
+-- Pure mathematical FIPS 180-4 SHA-256 specification + v2 9-field dedupe framing.
+-- Bit length is explicitly wrapped modulo 2^64, matching `total_bytes.wrapping_mul(8)`.
+
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use big_endian, little_endian, of_big_endian, rotate_right
+from RattleOwnership.References use RefValue
+from native.Bool use eqb, ltb
+from native.List use drop, get_or, length, replicate, take
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none as None, some as Some
+from std.Path use ◌≡◌
+
+abbrev pub U32_MOD : ℕ
+U32_MOD = 4294967296
+
+abbrev pub U64_MOD : ℕ
+U64_MOD = 18446744073709551616
+
+abbrev pub add32 : ℕ → ℕ → ℕ
+add32 a b = (a + b) % U32_MOD
+
+abbrev pub not32 : ℕ → ℕ
+not32 x = U32_MOD - 1 - x % U32_MOD
+
+abbrev pub rotr32 : ℕ → ℕ → ℕ
+rotr32 x n = rotate_right 32 x n
+
+abbrev pub sha256_iv : List ℕ
+sha256_iv = [
+  0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+  0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19
+]
+
+abbrev pub sha256_k : List ℕ
+sha256_k = [
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5,
+  0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3,
+  0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc,
+  0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+  0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
+  0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3,
+  0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5,
+  0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
+  0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+]
+
+abbrev pub sha256_bit_len_mod64 : ℕ → ℕ
+sha256_bit_len_mod64 n = (n * 8) % U64_MOD
+
+abbrev pub sha256_pad_zeros : ℕ → ℕ
+sha256_pad_zeros len = (55 + 64 - len % 64) % 64
+
+abbrev pub sha256_pad : List ℕ → List ℕ
+sha256_pad msg =
+    msg
+    ++ [ 0x80 ]
+    ++ replicate (sha256_pad_zeros (length msg)) 0
+    ++ big_endian 8 (sha256_bit_len_mod64 (length msg))
+
+abbrev pub sha256_small_s0 : ℕ → ℕ
+sha256_small_s0 x = bit_xor (bit_xor (rotr32 x 7) (rotr32 x 18)) (x / 8)
+
+abbrev pub sha256_small_s1 : ℕ → ℕ
+sha256_small_s1 x = bit_xor (bit_xor (rotr32 x 17) (rotr32 x 19)) (x / 1024)
+
+abbrev pub sha256_big_s0 : ℕ → ℕ
+sha256_big_s0 x = bit_xor (bit_xor (rotr32 x 2) (rotr32 x 13)) (rotr32 x 22)
+
+abbrev pub sha256_big_s1 : ℕ → ℕ
+sha256_big_s1 x = bit_xor (bit_xor (rotr32 x 6) (rotr32 x 11)) (rotr32 x 25)
+
+abbrev pub sha256_ch : ℕ → ℕ → ℕ → ℕ
+sha256_ch e f g = bit_xor (bit_and e f) (bit_and (not32 e) g)
+
+abbrev pub sha256_maj : ℕ → ℕ → ℕ → ℕ
+sha256_maj a b c = bit_xor (bit_xor (bit_and a b) (bit_and a c)) (bit_and b c)
+
+abbrev pub load_be32_words : ℕ → List ℕ → List ℕ
+load_be32_words zero _ = []
+load_be32_words (suc n) bs = of_big_endian (take 4 bs) ∷ load_be32_words n (drop 4 bs)
+
+abbrev pub extend_schedule : ℕ → ℕ → List ℕ → List ℕ
+extend_schedule zero _ w = w
+extend_schedule (suc rem) t w =
+    let w16 = get_or w (t - 16) 0 in
+    let w15 = get_or w (t - 15) 0 in
+    let w7 = get_or w (t - 7) 0 in
+    let w2 = get_or w (t - 2) 0 in
+    let next = add32 (add32 w16 (sha256_small_s0 w15)) (add32 w7 (sha256_small_s1 w2)) in
+    extend_schedule rem (suc t) (w ++ [ next ])
+
+abbrev pub sha256_schedule : List ℕ → List ℕ
+sha256_schedule block = extend_schedule 48 16 (load_be32_words 16 block)
+
+abbrev pub sha256_round : ℕ → List ℕ → ℕ → List ℕ
+sha256_round t (a ∷ b ∷ c ∷ d ∷ e ∷ f ∷ g ∷ h ∷ []) wt =
+    let kt = get_or sha256_k t 0 in
+    let temp1 = add32 (add32 (add32 h (sha256_big_s1 e)) (sha256_ch e f g)) (add32 kt wt) in
+    let temp2 = add32 (sha256_big_s0 a) (sha256_maj a b c) in
+    [ add32 temp1 temp2, a, b, c, add32 d temp1, e, f, g ]
+sha256_round _ st _ = st
+
+abbrev pub sha256_rounds : ℕ → ℕ → List ℕ → List ℕ → List ℕ
+sha256_rounds zero _ st _ = st
+sha256_rounds (suc rem) t st w =
+    sha256_rounds rem (suc t) (sha256_round t st (get_or w t 0)) w
+
+abbrev pub add_words8 : List ℕ → List ℕ → List ℕ
+add_words8 (a ∷ ar) (b ∷ br) = add32 a b ∷ add_words8 ar br
+add_words8 _ _ = []
+
+abbrev pub sha256_compress : List ℕ → List ℕ → List ℕ
+sha256_compress st block =
+    add_words8 st (sha256_rounds 64 0 st (sha256_schedule block))
+
+abbrev pub sha256_process_fuel : ℕ → List ℕ → List ℕ → List ℕ
+sha256_process_fuel zero st _ = st
+sha256_process_fuel (suc fuel) st bs =
+    cond (ltb (length bs) 64)
+      st
+      (sha256_process_fuel fuel (sha256_compress st (take 64 bs)) (drop 64 bs))
+
+abbrev pub words_to_be_bytes : List ℕ → List ℕ
+words_to_be_bytes [] = []
+words_to_be_bytes (w ∷ rest) = big_endian 4 w ++ words_to_be_bytes rest
+
+abbrev pub sha256_digest : List ℕ → List ℕ
+sha256_digest msg =
+    let padded = sha256_pad msg in
+    words_to_be_bytes (sha256_process_fuel (length padded / 64) sha256_iv padded)
+
+-- Streaming state predicates: `s` is the exact byte stream absorbed so far.
+abbrev pub Sha256Core : List ℕ → List ℕ → ℕ → List ℕ → Type 0
+Sha256Core st blk blen s =
+    let full = length s / 64 * 64 in
+    (blen ≡ length s % 64)
+    × (take blen blk ≡ drop full s)
+    × (st ≡ sha256_process_fuel (length s / 64) sha256_iv (take full s))
+
+abbrev pub Sha256Holds : List ℕ → List ℕ → ℕ → ℕ → List ℕ → Type 0
+Sha256Holds st blk blen tbytes s =
+    Sha256Core st blk blen s × (tbytes ≡ length s % U64_MOD)
+
+-- HTML inline script newline normalization: CRLF and bare CR both become LF (0x0a).
+-- Uses a `pending_cr` boolean state so recursion is strictly structural on `rest`
+-- and mirrors the single-pass streaming implementation in `sha256.rt`.
+abbrev pub normalize_crlf_go : Bool → List ℕ → List ℕ
+normalize_crlf_go pending [] = cond pending [ 0x0a ] []
+normalize_crlf_go pending (b ∷ rest) =
+    cond (eqb b 0x0d)
+      (cond pending (0x0a ∷ normalize_crlf_go true rest) (normalize_crlf_go true rest))
+      (cond (eqb b 0x0a)
+        (0x0a ∷ normalize_crlf_go false rest)
+        (cond pending (0x0a ∷ b ∷ normalize_crlf_go false rest) (b ∷ normalize_crlf_go false rest)))
+
+abbrev pub normalize_crlf : List ℕ → List ℕ
+normalize_crlf = normalize_crlf_go false
+
+-- Exact 9-field v2 dedupe framing matching `url-shortener/src/links.rs`.
+abbrev pub OptionalBytes : Type 0
+OptionalBytes = Option (List ℕ)
+
+-- Unwraps `Option<&[u8]>` (`Option (RefValue (List ℕ))`) into `OptionalBytes` for `.rt` contracts.
+abbrev pub unwrap_opt_ref : Option (RefValue (List ℕ)) → OptionalBytes
+unwrap_opt_ref None = None
+unwrap_opt_ref (Some r) = Some r.now
+
+abbrev pub dedupe_frame_field : OptionalBytes → List ℕ
+dedupe_frame_field None = [ 0 ]
+dedupe_frame_field (Some bs) = [ 1 ] ++ little_endian 4 (length bs) ++ bs
+
+abbrev pub dedupe_frame_fields : List OptionalBytes → List ℕ
+dedupe_frame_fields [] = []
+dedupe_frame_fields (f ∷ rest) = dedupe_frame_field f ++ dedupe_frame_fields rest
+
+abbrev pub dedupe_frame_v2 : List OptionalBytes → List ℕ
+dedupe_frame_v2 fields = [ 0x76, 0x32, 0x00 ] ++ dedupe_frame_fields fields
+
+abbrev pub dedupe_hash_v2_spec : List OptionalBytes → List ℕ
+dedupe_hash_v2_spec fields = sha256_digest (dedupe_frame_v2 fields)

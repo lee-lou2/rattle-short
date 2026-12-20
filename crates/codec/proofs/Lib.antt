@@ -1,0 +1,35 @@
+-- Root proof module for `crates/codec`.
+-- Note: `Invariants.antt` is intentionally NOT listed here (AnTT/Rattle convention).
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod ShortKey
+pub mod Hex
+pub mod Base64
+pub mod Sha256
+pub mod Hmac
+pub mod Md5
+
+from Rattle.core.specs.Lemmas.Auto use auto
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    take_next, written_next
+from native.Bits use
+    bit_and-le_left, bit_and-le_right, bit_and-two-pow-sub-one, bit_or-eq-zero_iff,
+    bit_or-lt-two-pow, bit_xor-eq-zero_iff, bit_xor-lt-two-pow
+from native.List use
+    drop-set-add, elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths,
+    replicate, set, take-length, take-set_of_le
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub ruleset default_tactic = (
+    auto, append-nil, append_assoc,
+    elements, lengths,
+    bit_and-le_left, bit_and-le_right, bit_or-lt-two-pow, bit_xor-lt-two-pow
+)

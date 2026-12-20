@@ -1,0 +1,21 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# Zero-FFI standalone x86-64 Linux executable:
+# - No cc_deps, no rust_deps, no axioms -> verified down to x86-64 ELF bytes.
+# - o3 = True + whole_program = True optimizes all crates together as one unit.
+rattle_binary(
+    name = "url_shortener",
+    root = "src/main.rt",
+    o3 = True,
+    whole_program = True,
+    deps = [
+        "//crates/cache",
+        "//crates/codec",
+        "//crates/common",
+        "//crates/http_engine",
+        "//crates/pg_wire",
+        "//crates/security",
+        "//crates/views",
+        "@rattle//library/std",
+    ],
+)

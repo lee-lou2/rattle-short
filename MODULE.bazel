@@ -1,0 +1,8 @@
+module(name = "url_shortener_rattle")
+
+# Clone https://github.com/anthropics/rattle as ../rattle (or override with --override_module=rattle=/path/to/rattle/rattle).
+bazel_dep(name = "rattle")
+local_path_override(
+    module_name = "rattle",
+    path = "../rattle/rattle",
+)

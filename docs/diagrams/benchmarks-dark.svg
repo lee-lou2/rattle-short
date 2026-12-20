@@ -1,0 +1,94 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 560" width="1120" height="560" role="img" aria-labelledby="bench-dark-title bench-dark-desc">
+  <title id="bench-dark-title">Rust vs Rattle Throughput Benchmark (1 Core)</title>
+  <desc id="bench-dark-desc">Grouped bar chart comparing median requests per second and p99 latency between Rust Axum 0.8 and verified Rattle O3 across six URL shortener scenarios on x86_64.</desc>
+  <defs>
+    <clipPath id="bench-dark-clip"><rect x="0.5" y="0.5" width="1119" height="559" rx="10"/></clipPath>
+  </defs>
+  <g clip-path="url(#bench-dark-clip)">
+    <rect width="1120" height="560" fill="#19191a"/>
+    <text x="28" y="29" fill="#7e8cf1" font-size="9" font-weight="600" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" letter-spacing="0.16em">BENCHMARKS · 1-CORE MEDIAN RPS · C=64 · 10000 ROWS</text>
+    <text x="28" y="52" fill="#f9fafb" font-size="20" font-weight="700" font-family="'Asta Sans', 'Inter', -apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Segoe UI', sans-serif" letter-spacing="-0.02em">Rust (Axum 0.8) vs. Rattle (Verified O3)</text>
+    <text x="28" y="68" fill="#d8d8dd" font-size="11" font-family="'Asta Sans', 'Inter', -apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Segoe UI', sans-serif">x86_64 · disjoint taskset CPUs · PostgreSQL 15 · real measured bench/results.json</text>
+    <line x1="0" y1="76" x2="1120" y2="76" stroke="rgba(249,250,251,0.12)" stroke-width="1"/>
+
+    <text x="28" y="262" transform="rotate(-90 28 262)" text-anchor="middle" fill="#d8d8dd" font-size="8.5" font-weight="600" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" letter-spacing="0.12em">REQUESTS / SEC (MEDIAN)</text>
+    <line x1="96" y1="128" x2="96" y2="396" stroke="rgba(249,250,251,0.26)" stroke-width="1"/>
+  <line x1="96" y1="396.0" x2="1076" y2="396.0" stroke="rgba(249,250,251,0.26)" stroke-width="1.0"/>
+  <text x="86" y="399.5" text-anchor="end" fill="#d8d8dd" font-size="9" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">0</text>
+  <line x1="96" y1="329.0" x2="1076" y2="329.0" stroke="rgba(249,250,251,0.08)" stroke-width="0.8"/>
+  <text x="86" y="332.5" text-anchor="end" fill="#d8d8dd" font-size="9" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">30.0k</text>
+  <line x1="96" y1="262.0" x2="1076" y2="262.0" stroke="rgba(249,250,251,0.08)" stroke-width="0.8"/>
+  <text x="86" y="265.5" text-anchor="end" fill="#d8d8dd" font-size="9" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">60.0k</text>
+  <line x1="96" y1="195.0" x2="1076" y2="195.0" stroke="rgba(249,250,251,0.08)" stroke-width="0.8"/>
+  <text x="86" y="198.5" text-anchor="end" fill="#d8d8dd" font-size="9" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">90.0k</text>
+  <line x1="96" y1="128.0" x2="1076" y2="128.0" stroke="rgba(249,250,251,0.08)" stroke-width="0.8"/>
+  <text x="86" y="131.5" text-anchor="end" fill="#d8d8dd" font-size="9" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">120.0k</text>
+
+  <rect x="127.7" y="291.2" width="46.0" height="104.8" rx="3" fill="rgba(148,163,184,0.42)" stroke="#94a3b8" stroke-width="1"/>
+  <text x="150.7" y="284.2" text-anchor="middle" fill="#d8d8dd" font-size="8" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">46.9k</text>
+  <rect x="181.7" y="186.8" width="46.0" height="209.2" rx="3" fill="rgba(126,140,241,0.88)" stroke="#7e8cf1" stroke-width="1"/>
+  <text x="204.7" y="179.8" text-anchor="middle" fill="#7e8cf1" font-size="8" font-weight="600" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">93.7k</text>
+  <text x="177.7" y="416" text-anchor="middle" fill="#f9fafb" font-size="11.5" font-weight="600" font-family="'Asta Sans', 'Inter', -apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Segoe UI', sans-serif">Hot 302</text>
+  <text x="177.7" y="431" text-anchor="middle" fill="#7e8cf1" font-size="9" font-weight="600" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">2.00×</text>
+  <text x="177.7" y="445" text-anchor="middle" fill="#d8d8dd" font-size="8" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">p99 1.63→0.78ms</text>
+  <rect x="291.0" y="299.3" width="46.0" height="96.7" rx="3" fill="rgba(148,163,184,0.42)" stroke="#94a3b8" stroke-width="1"/>
+  <text x="314.0" y="292.3" text-anchor="middle" fill="#d8d8dd" font-size="8" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">43.3k</text>
+  <rect x="345.0" y="199.5" width="46.0" height="196.5" rx="3" fill="rgba(126,140,241,0.88)" stroke="#7e8cf1" stroke-width="1"/>
+  <text x="368.0" y="192.5" text-anchor="middle" fill="#7e8cf1" font-size="8" font-weight="600" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">88.0k</text>
+  <text x="341.0" y="416" text-anchor="middle" fill="#f9fafb" font-size="11.5" font-weight="600" font-family="'Asta Sans', 'Inter', -apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Segoe UI', sans-serif">Hot HTML</text>
+  <text x="341.0" y="431" text-anchor="middle" fill="#7e8cf1" font-size="9" font-weight="600" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">2.03×</text>
+  <text x="341.0" y="445" text-anchor="middle" fill="#d8d8dd" font-size="8" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">p99 1.75→0.87ms</text>
+  <rect x="454.3" y="314.4" width="46.0" height="81.6" rx="3" fill="rgba(148,163,184,0.42)" stroke="#94a3b8" stroke-width="1"/>
+  <text x="477.3" y="307.4" text-anchor="middle" fill="#d8d8dd" font-size="8" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">36.6k</text>
+  <rect x="508.3" y="274.1" width="46.0" height="121.9" rx="3" fill="rgba(126,140,241,0.88)" stroke="#7e8cf1" stroke-width="1"/>
+  <text x="531.3" y="267.1" text-anchor="middle" fill="#7e8cf1" font-size="8" font-weight="600" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">54.6k</text>
+  <text x="504.3" y="416" text-anchor="middle" fill="#f9fafb" font-size="11.5" font-weight="600" font-family="'Asta Sans', 'Inter', -apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Segoe UI', sans-serif">Cold Miss</text>
+  <text x="504.3" y="431" text-anchor="middle" fill="#7e8cf1" font-size="9" font-weight="600" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">1.49×</text>
+  <text x="504.3" y="445" text-anchor="middle" fill="#d8d8dd" font-size="8" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">p99 2.32→3.81ms</text>
+  <rect x="617.7" y="292.7" width="46.0" height="103.3" rx="3" fill="rgba(148,163,184,0.42)" stroke="#94a3b8" stroke-width="1"/>
+  <text x="640.7" y="285.7" text-anchor="middle" fill="#d8d8dd" font-size="8" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">46.2k</text>
+  <rect x="671.7" y="167.5" width="46.0" height="228.5" rx="3" fill="rgba(126,140,241,0.88)" stroke="#7e8cf1" stroke-width="1"/>
+  <text x="694.7" y="160.5" text-anchor="middle" fill="#7e8cf1" font-size="8" font-weight="600" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">102.3k</text>
+  <text x="667.7" y="416" text-anchor="middle" fill="#f9fafb" font-size="11.5" font-weight="600" font-family="'Asta Sans', 'Inter', -apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Segoe UI', sans-serif">Invalid 404</text>
+  <text x="667.7" y="431" text-anchor="middle" fill="#7e8cf1" font-size="9" font-weight="600" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">2.21×</text>
+  <text x="667.7" y="445" text-anchor="middle" fill="#d8d8dd" font-size="8" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">p99 1.58→1.10ms</text>
+  <rect x="781.0" y="381.6" width="46.0" height="14.4" rx="3" fill="rgba(148,163,184,0.42)" stroke="#94a3b8" stroke-width="1"/>
+  <text x="804.0" y="374.6" text-anchor="middle" fill="#d8d8dd" font-size="8" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">6.4k</text>
+  <rect x="835.0" y="373.1" width="46.0" height="22.9" rx="3" fill="rgba(126,140,241,0.88)" stroke="#7e8cf1" stroke-width="1"/>
+  <text x="858.0" y="366.1" text-anchor="middle" fill="#7e8cf1" font-size="8" font-weight="600" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">10.3k</text>
+  <text x="831.0" y="416" text-anchor="middle" fill="#f9fafb" font-size="11.5" font-weight="600" font-family="'Asta Sans', 'Inter', -apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Segoe UI', sans-serif">POST New</text>
+  <text x="831.0" y="431" text-anchor="middle" fill="#7e8cf1" font-size="9" font-weight="600" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">1.59×</text>
+  <text x="831.0" y="445" text-anchor="middle" fill="#d8d8dd" font-size="8" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">p99 13.37→7.47ms</text>
+  <rect x="944.3" y="367.3" width="46.0" height="28.7" rx="3" fill="rgba(148,163,184,0.42)" stroke="#94a3b8" stroke-width="1"/>
+  <text x="967.3" y="360.3" text-anchor="middle" fill="#d8d8dd" font-size="8" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">12.9k</text>
+  <rect x="998.3" y="320.8" width="46.0" height="75.2" rx="3" fill="rgba(126,140,241,0.88)" stroke="#7e8cf1" stroke-width="1"/>
+  <text x="1021.3" y="313.8" text-anchor="middle" fill="#7e8cf1" font-size="8" font-weight="600" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">33.7k</text>
+  <text x="994.3" y="416" text-anchor="middle" fill="#f9fafb" font-size="11.5" font-weight="600" font-family="'Asta Sans', 'Inter', -apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Segoe UI', sans-serif">POST Dup</text>
+  <text x="994.3" y="431" text-anchor="middle" fill="#7e8cf1" font-size="9" font-weight="600" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">2.62×</text>
+  <text x="994.3" y="445" text-anchor="middle" fill="#d8d8dd" font-size="8" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">p99 5.84→3.68ms</text>
+
+  <rect x="56" y="460" width="240" height="42" rx="5" fill="#1e1e21" stroke="rgba(249,250,251,0.12)" stroke-width="0.9"/>
+  <text x="70" y="476" fill="#d8d8dd" font-size="7.5" font-weight="600" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" letter-spacing="0.12em">BINARY SIZE</text>
+  <text x="70" y="493" fill="#f9fafb" font-size="11" font-weight="600" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">9.1 MiB → 637 KiB</text>
+  <rect x="312" y="460" width="240" height="42" rx="5" fill="#1e1e21" stroke="rgba(249,250,251,0.12)" stroke-width="0.9"/>
+  <text x="326" y="476" fill="#d8d8dd" font-size="7.5" font-weight="600" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" letter-spacing="0.12em">IDLE RSS</text>
+  <text x="326" y="493" fill="#f9fafb" font-size="11" font-weight="600" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">16.0 MiB → 1.1 MiB</text>
+  <rect x="568" y="460" width="240" height="42" rx="5" fill="#1e1e21" stroke="rgba(249,250,251,0.12)" stroke-width="0.9"/>
+  <text x="582" y="476" fill="#d8d8dd" font-size="7.5" font-weight="600" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" letter-spacing="0.12em">IMAGE SIZE</text>
+  <text x="582" y="493" fill="#f9fafb" font-size="11" font-weight="600" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">— → —</text>
+  <rect x="824" y="460" width="240" height="42" rx="5" fill="#1e1e21" stroke="rgba(249,250,251,0.12)" stroke-width="0.9"/>
+  <text x="838" y="476" fill="#d8d8dd" font-size="7.5" font-weight="600" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" letter-spacing="0.12em">FFI AXIOMS</text>
+  <text x="838" y="493" fill="#f9fafb" font-size="11" font-weight="600" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">unverified → 0</text>
+
+
+    <line x1="0" y1="516" x2="1120" y2="516" stroke="rgba(249,250,251,0.12)" stroke-width="1"/>
+    <rect x="28" y="534" width="12" height="12" rx="2" fill="rgba(148,163,184,0.42)" stroke="#94a3b8" stroke-width="1"/>
+    <text x="48" y="544" fill="#d8d8dd" font-size="9.5" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">Rust baseline (Axum 0.8 + moka)</text>
+    <rect x="284" y="534" width="12" height="12" rx="2" fill="rgba(126,140,241,0.88)" stroke="#7e8cf1" stroke-width="1"/>
+    <text x="304" y="544" fill="#d8d8dd" font-size="9.5" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">Rattle o3</text>
+    
+    <text x="1092" y="544" text-anchor="end" fill="#d8d8dd" font-size="9" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">Source: bench/results.json (2026-12-20T07:59:09Z)</text>
+  </g>
+  <rect x="0.5" y="0.5" width="1119" height="559" rx="10" fill="none" stroke="rgba(249,250,251,0.14)" stroke-width="1"/>
+</svg>

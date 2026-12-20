@@ -1,0 +1,163 @@
+//! Parity unit tests for `crates/views` (JSON, HTML escaping, CSP hashes, redirect rendering).
+
+use crate::csp::{PagePolicies, REDIRECT_HTML, check_view_invariants, extract_inline_script_hash, index_html};
+use crate::html::html_escape;
+use crate::json::{
+    JsonErrorKind, MAX_BODY_BYTES, is_json_content_type, parse_create_request, write_json_created,
+    write_json_error, write_json_health, write_json_ready, write_json_string,
+};
+use crate::redirect::{RedirectView, build_direct_wire, build_html_wire, render_redirect_html};
+
+#[partial]
+#[test]
+fn views_satisfy_single_script_csp_invariants_and_hash()
+    panics_only_if { ⊤ }
+{
+    let index = index_html();
+    assert!(check_view_invariants(index.as_str()));
+    assert!(check_view_invariants(REDIRECT_HTML));
+
+    let policies = PagePolicies::new().unwrap();
+    assert!(policies.index_csp.starts_with("default-src 'none'; script-src 'sha256-"));
+    assert!(policies.index_csp.contains("frame-ancestors 'none'"));
+    assert!(policies.redirect_csp.contains("frame-ancestors 'none'"));
+
+    let sample = "<script src=\"x\"></script><script>a()</script><script>some()\r\n</script>";
+    assert_eq!(
+        extract_inline_script_hash(sample),
+        Some(*b"NRB0VfV8RP9GDaH76oPSG4lZSmJ0aKoFuKrSeEj6dsA=")
+    );
+}
+
+#[partial]
+#[test]
+fn html_escape_and_redirect_wire_parity()
+    panics_only_if { ⊤ }
+{
+    assert_eq!(
+        html_escape("\"><em>unsafe</em>&'x'"),
+        "&quot;&gt;&lt;em&gt;unsafe&lt;/em&gt;&amp;&#x27;x&#x27;"
+    );
+
+    let policies = PagePolicies::new().unwrap();
+    let view = RedirectView {
+        default_url: "https://example.com/?a=1&b=2",
+        ios_deep_link: Some("myapp://open"),
+        ios_fallback_url: None,
+        android_deep_link: None,
+        android_fallback_url: None,
+        og_title: Some("\"><em>unsafe</em>"),
+        og_description: None,
+        og_image_url: None,
+    };
+    let html = render_redirect_html(&view);
+    let html_str = core::str::from_utf8(html.as_slice()).unwrap();
+    assert!(html_str.contains("myapp://open"));
+    assert!(html_str.contains("og:title"));
+    assert!(!html_str.contains("<em>unsafe</em>"));
+    assert!(html_str.contains("summary"));
+    assert!(!html_str.contains("summary_large_image"));
+    assert!(html_str.contains("https://example.com/?a=1&amp;b=2"));
+
+    let (wire, head_len) = build_html_wire(html.as_slice(), policies.redirect_csp.as_bytes());
+    assert!(head_len >= 2 && head_len <= wire.len());
+    let direct = build_direct_wire(b"https://example.com/");
+    assert!(!direct.is_empty());
+    // CRLF rejected in Location defense-in-depth.
+    assert!(build_direct_wire(b"https://example.com/\r\nX-Injected: 1").is_empty());
+}
+
+#[partial]
+#[test]
+fn strict_json_parser_and_serializer_parity()
+    panics_only_if { ⊤ }
+{
+    assert!(is_json_content_type(Some(b"application/json")));
+    assert!(is_json_content_type(Some(b"Application/JSON; charset=utf-8")));
+    assert!(!is_json_content_type(Some(b"text/plain")));
+    assert!(!is_json_content_type(None));
+
+    // 413 body limit.
+    let big = vec![b'x'; MAX_BODY_BYTES + 1];
+    assert_eq!(
+        parse_create_request(Some(b"application/json"), big.as_slice()),
+        Err(JsonErrorKind::PayloadTooLarge)
+    );
+    // 415 wrong content type.
+    assert_eq!(
+        parse_create_request(Some(b"text/plain"), b"{}"),
+        Err(JsonErrorKind::UnsupportedMediaType)
+    );
+    // 400 malformed syntax, trailing comma, leading zero, lone surrogate, unescaped ctrl.
+    let bad_syntax = [
+        b"{".as_slice(),
+        b"{\"a\":1,}".as_slice(),
+        b"{\"n\":01}".as_slice(),
+        b"{\"s\":\"\\uD800\"}".as_slice(),
+        b"{\"s\":\"a\nb\"}".as_slice(),
+        b"{} trailing".as_slice(),
+    ];
+    let mut i = 0;
+    while i < bad_syntax.len() {
+        assert_eq!(
+            parse_create_request(Some(b"application/json"), bad_syntax[i]),
+            Err(JsonErrorKind::BadRequest)
+        );
+        i += 1;
+    }
+    // 422 wrong root or field type.
+    assert_eq!(
+        parse_create_request(Some(b"application/json"), b"42"),
+        Err(JsonErrorKind::UnprocessableEntity)
+    );
+    assert_eq!(
+        parse_create_request(Some(b"application/json"), b"{\"defaultFallbackUrl\":42}"),
+        Err(JsonErrorKind::UnprocessableEntity)
+    );
+    // \u0000 decodes to NUL byte (rejected downstream by security::validate_text with 400!).
+    let nul_parsed = parse_create_request(
+        Some(b"application/json"),
+        b"{\"defaultFallbackUrl\":\"https://example.com/\",\"ogTitle\":\"a\\u0000b\"}",
+    )
+    .unwrap();
+    assert_eq!(nul_parsed.og_title.as_deref(), Some("a\0b"));
+
+    // Surrogate pair decodes to valid 4-byte UTF-8 emoji.
+    let emoji_parsed = parse_create_request(
+        Some(b"application/json"),
+        b"{\"defaultFallbackUrl\":\"https://example.com/\",\"ogTitle\":\"\\uD83D\\uDE00\",\"ogDescription\":null}",
+    )
+    .unwrap();
+    assert_eq!(emoji_parsed.og_title.as_deref(), Some("😀"));
+    assert!(emoji_parsed.og_description.is_none());
+
+    // Escaping JSON serializers.
+    let mut out = Vec::new();
+    write_json_string(&mut out, "a\"b\\c\r\n\t\0");
+    assert_eq!(out.as_slice(), b"\"a\\\"b\\\\c\\r\\n\\t\\u0000\"");
+
+    let mut err_buf = Vec::new();
+    write_json_error(&mut err_buf, "URL not found");
+    assert_eq!(err_buf.as_slice(), b"{\"error\":\"URL not found\"}");
+
+    let mut created_buf = Vec::new();
+    write_json_created(&mut created_buf, "Ab10Xy", true);
+    assert_eq!(
+        created_buf.as_slice(),
+        b"{\"message\":\"URL shortened successfully\",\"short_key\":\"Ab10Xy\",\"created\":true}"
+    );
+
+    let mut health_buf = Vec::new();
+    write_json_health(&mut health_buf, "0.1.0");
+    assert_eq!(
+        health_buf.as_slice(),
+        b"{\"status\":\"ok\",\"version\":\"0.1.0\",\"engine\":\"rattle\"}"
+    );
+
+    let mut ready_buf = Vec::new();
+    write_json_ready(&mut ready_buf, true);
+    assert_eq!(
+        ready_buf.as_slice(),
+        b"{\"status\":\"ok\",\"database\":\"connected\"}"
+    );
+}

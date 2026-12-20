@@ -1,0 +1,64 @@
+//! Scalar limits, HTTP status codes, and `.rodata` static header/content-type slices.
+//!
+//! Scalar integers use `pub const`; byte arrays/slices use `pub static` so Rattle emits
+//! a single `.rodata` symbol instead of re-evaluating a non-scalar `const` at each use site.
+
+// --- Service defaults & bounds ---
+
+pub const DEFAULT_SERVER_PORT: u16 = 3000;
+pub const DEFAULT_DB_PORT: u16 = 5432;
+pub const DEFAULT_DB_MAX_CONNECTIONS: u32 = 10;
+pub const MAX_DB_CONNECTIONS: u32 = 65_535;
+
+pub const DEFAULT_CACHE_MAX_CAPACITY_BYTES: u64 = 33_554_432; // 32 MiB
+pub const DEFAULT_RATE_LIMIT_PER_SECOND: u32 = 10;
+pub const MAX_RATE_LIMIT_PER_SECOND: u32 = 1_000_000_000;
+pub const DEFAULT_RATE_LIMIT_BURST_SIZE: u32 = 20;
+
+pub const DEFAULT_WORKER_THREADS: u32 = 0; // 0 when unset = auto-detect via available_parallelism()
+pub const DEFAULT_MAX_CONNS_PER_WORKER: u32 = 1024;
+pub const MIN_CONNS_PER_WORKER_LIMIT: u32 = 16;
+pub const MAX_CONNS_PER_WORKER_LIMIT: u32 = 65_536;
+
+pub const DEFAULT_SENTRY_TRACES_BPS: u16 = 1000; // 0.1 = 1000 / 10000 basis points
+pub const MAX_SENTRY_TRACES_BPS: u16 = 10_000;
+
+pub const MAX_BODY_BYTES: usize = 32_768; // 32 KiB
+pub const REQUEST_TIMEOUT_SECS: u64 = 15;
+pub const WEBHOOK_DRAIN_TIMEOUT_SECS: u64 = 5;
+
+pub const MIN_SHORT_KEY_LEN: usize = 3;
+pub const MAX_SHORT_KEY_LEN: usize = 15;
+pub const MAX_OG_TITLE_LEN: usize = 200;
+pub const MAX_OG_DESCRIPTION_LEN: usize = 500;
+
+// --- HTTP status codes ---
+
+pub const HTTP_OK: u16 = 200;
+pub const HTTP_CREATED: u16 = 201;
+pub const HTTP_NO_CONTENT: u16 = 204;
+pub const HTTP_FOUND: u16 = 302;
+pub const HTTP_BAD_REQUEST: u16 = 400;
+pub const HTTP_FORBIDDEN: u16 = 403;
+pub const HTTP_NOT_FOUND: u16 = 404;
+pub const HTTP_METHOD_NOT_ALLOWED: u16 = 405;
+pub const HTTP_REQUEST_TIMEOUT: u16 = 408;
+pub const HTTP_PAYLOAD_TOO_LARGE: u16 = 413;
+pub const HTTP_UNSUPPORTED_MEDIA_TYPE: u16 = 415;
+pub const HTTP_UNPROCESSABLE_ENTITY: u16 = 422;
+pub const HTTP_TOO_MANY_REQUESTS: u16 = 429;
+pub const HTTP_INTERNAL_SERVER_ERROR: u16 = 500;
+pub const HTTP_SERVICE_UNAVAILABLE: u16 = 503;
+
+// --- Static `.rodata` slices (single copy, zero allocation) ---
+
+pub static DEFAULT_DB_HOST: &str = "localhost";
+pub static DEFAULT_DB_USER: &str = "postgres";
+pub static DEFAULT_DB_PASSWORD: &str = "postgres";
+pub static DEFAULT_DB_NAME: &str = "postgres";
+
+pub static CONTENT_TYPE_JSON: &str = "application/json";
+pub static CONTENT_TYPE_HTML_UTF8: &str = "text/html; charset=utf-8";
+pub static CONTENT_TYPE_TEXT_PLAIN: &str = "text/plain; charset=utf-8";
+pub static HEADER_NOSNIFF: &str = "X-Content-Type-Options: nosniff\r\n";
+pub static HEADER_CACHE_NO_CACHE: &str = "Cache-Control: no-cache\r\n";

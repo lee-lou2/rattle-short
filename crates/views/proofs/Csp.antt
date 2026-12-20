@@ -1,0 +1,21 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Csp ⦃this_target : ThisTarget⦄ where
+
+from Rattle.views.specs.Csp use csp_prefix, no_crlf_or_nul, starts_with
+from RattleGenerated.Prelude use Bool, [], false, true, ◌∷◌, ◌≡◌
+from std.Path use refl
+
+pub csp-prefix-no-crlf : no_crlf_or_nul csp_prefix ≡ true
+csp-prefix-no-crlf = refl
+
+pub csp-prefix-matches-self : starts_with csp_prefix csp_prefix ≡ true
+csp-prefix-matches-self = refl
+
+pub crlf-check-rejects-cr : no_crlf_or_nul [ 13 ] ≡ false
+crlf-check-rejects-cr = refl
+
+pub crlf-check-rejects-lf : no_crlf_or_nul [ 10 ] ≡ false
+crlf-check-rejects-lf = refl
+
+pub crlf-check-rejects-nul : no_crlf_or_nul [ 0 ] ≡ false
+crlf-check-rejects-nul = refl

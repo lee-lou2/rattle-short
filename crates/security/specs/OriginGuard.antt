@@ -1,0 +1,50 @@
+from Prim.Native.Nat use ℕ
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, inl, inr, leb, not, true, ◌&&◌, ◌||◌,
+    ◌∷◌, ◌≡◌, ◌⊎◌
+from Rattle.std.specs.System.NetRanges use canonical, is_in_v6, is_loopback, is_private
+
+-- Exact parity with `url-shortener/src/guard.rs::is_trusted_peer`.
+abbrev pub is_trusted_peer_canon : ℕ ⊎ ℕ → Bool
+is_trusted_peer_canon (inl v4) = is_loopback (inl v4) || is_private v4
+is_trusted_peer_canon (inr v6) = is_loopback (inr v6) || is_in_v6 0xfc00 7 v6
+
+abbrev pub is_trusted_peer : ℕ ⊎ ℕ → Bool
+is_trusted_peer ip = is_trusted_peer_canon (canonical ip)
+
+-- `HeaderValue::to_str()` allows HTAB (0x09) and printable ASCII (0x20..=0x7E).
+abbrev pub is_valid_header_byte : ℕ → Bool
+is_valid_header_byte b = eqb b 9 || (leb 0x20 b && leb b 0x7e)
+
+abbrev pub is_valid_header_bytes : List ℕ → Bool
+is_valid_header_bytes [] = true
+is_valid_header_bytes (b ∷ rest) = is_valid_header_byte b && is_valid_header_bytes rest
+
+abbrev pub list_eq_nat : List ℕ → List ℕ → Bool
+list_eq_nat [] [] = true
+list_eq_nat [] (_ ∷ _) = false
+list_eq_nat (_ ∷ _) [] = false
+list_eq_nat (a ∷ xs) (b ∷ bs) = eqb a b && list_eq_nat xs bs
+
+abbrev pub same_origin_bytes : List ℕ
+same_origin_bytes = [ 115, 97, 109, 101, 45, 111, 114, 105, 103, 105, 110 ] -- "same-origin"
+
+abbrev pub none_bytes : List ℕ
+none_bytes = [ 110, 111, 110, 101 ] -- "none"
+
+abbrev pub is_same_or_none_site : List ℕ → Bool
+is_same_or_none_site site = list_eq_nat site same_origin_bytes || list_eq_nat site none_bytes
+
+-- Complete W3C Fetch Metadata decision predicate over single-header values.
+-- Arguments:
+--   is_safe_method, origin_ok, site, site_ok, origin_present, origin_allowed, host_match
+abbrev pub origin_decision :
+    Bool → Bool → Option (List ℕ) → Bool → Bool → Bool → Bool → Bool
+origin_decision true _ _ _ _ _ _ = true
+origin_decision false false _ _ _ _ _ = false
+origin_decision false true _ false _ _ _ = false
+origin_decision false true (Some s) true _ origin_allowed _ =
+    cond (is_same_or_none_site s) true origin_allowed
+origin_decision false true None true false _ _ = true
+origin_decision false true None true true origin_allowed host_match =
+    origin_allowed || host_match

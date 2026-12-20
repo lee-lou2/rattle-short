@@ -1,0 +1,313 @@
+//! Pre-serialized HTTP/1.1 wire-response entries (`302 Found` and `200 OK` HTML).
+//!
+//! Stores `wire: Vec<u8>` and `webhook_url: Option<String>` directly inside
+//! `Arc<CachedLink>` (single refcount allocation — zero `ArcSlice`/`ArcStr` indirection!).
+//!
+//! Strengthened framing invariant: `4 <= head_len <= wire.len()` and the 4 bytes ending
+//! at `head_len` are literally `\r\n\r\n`, guaranteeing safe `HEAD` (`&wire[..head_len]`)
+//! and `Date:` / `Connection: close` / CORS splicing (`&wire[..head_len - 2]`).
+
+use std::string::String;
+use std::vec::Vec;
+
+use codec::short_key::RandomKey;
+
+use crate::key::{entry_weight, matches_packed_key, pack_random_key};
+
+static DIRECT_PREFIX: &str = "HTTP/1.1 302 Found\r\nLocation: ";
+static DIRECT_SUFFIX: &str =
+    "\r\nCache-Control: private, no-cache\r\nX-Content-Type-Options: nosniff\r\nContent-Length: 0\r\n\r\n";
+
+static HTML_PREFIX: &str =
+    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Security-Policy: ";
+static HTML_MID: &str =
+    "\r\nCache-Control: private, no-cache\r\nX-Content-Type-Options: nosniff\r\nContent-Length: ";
+static CORS_PREFIX: &str = "\r\nAccess-Control-Allow-Origin: ";
+static CRLF_CRLF: &str = "\r\n\r\n";
+
+/// Compiled cache entry storing pre-baked HTTP/1.1 wire bytes directly (single `Arc`).
+#[derive(Clone, Drop)]
+pub struct CachedLink {
+    packed_key: u32,
+    wire: Vec<u8>,
+    head_len: usize,
+    is_html: bool,
+    webhook_url: Option<String>,
+    weight: u32,
+    ghost head_bounds: { (4 ≤ head_len) × (head_len ≤ length wire) },
+    ghost head_crlf: { specs.has_crlf_crlf wire head_len ≡ true },
+    ghost direct_full: { is_html ≡ false → head_len ≡ length wire },
+    ghost valid_weight: { types.key-ENTRY_OVERHEAD_BYTES ≤ weight },
+}
+
+impl CachedLink {
+    /// Constructs a `CachedLink` from pre-compiled HTTP/1.1 wire bytes (`views::redirect`).
+    /// Validates `4 <= head_len <= wire.len()`, trailing `\r\n\r\n`, and `head_len == wire.len()`
+    /// when `!is_html`.
+    #[total]
+    pub fn new(
+        random_key: RandomKey,
+        wire: Vec<u8>,
+        head_len: usize,
+        is_html: bool,
+        webhook_url: Option<String>,
+    ) -> Option<CachedLink> {
+        let total_len = wire.len();
+        if head_len < 4 || head_len > total_len {
+            return None;
+        }
+        if !is_html && head_len != total_len {
+            return None;
+        }
+        if !ends_with_crlf_crlf(wire.as_slice(), head_len) {
+            return None;
+        }
+        let webhook_len = match &webhook_url {
+            Some(url) => url.len(),
+            None => 0,
+        };
+        let weight = entry_weight(total_len, webhook_len);
+        Some(CachedLink {
+            packed_key: pack_random_key(random_key),
+            wire,
+            head_len,
+            is_html,
+            webhook_url,
+            weight,
+        })
+    }
+
+    /// Compiles a `302 Found` direct redirect response into a single contiguous `Vec<u8>`.
+    /// Returns `None` if `location` or optional `cors_origin` contains `\r`, `\n`, or `\0`.
+    /// Pass `cors_origin = Some(...)` only for wildcard (`*`) or a single configured origin.
+    #[total]
+    pub fn compile_direct(
+        random_key: RandomKey,
+        location: &[u8],
+        cors_origin: Option<&[u8]>,
+        webhook_url: Option<String>,
+    ) -> Option<CachedLink>
+        ensures non_empty_loc { location.now ≡ [] → result ≡ None }
+    {
+        if location.is_empty() || !has_no_header_ctrl(location) {
+            return None;
+        }
+        if let Some(origin) = cors_origin {
+            if origin.is_empty() || !has_no_header_ctrl(origin) {
+                return None;
+            }
+        }
+        let extra_cors = match cors_origin {
+            Some(origin) => CORS_PREFIX.len().saturating_add(origin.len()),
+            None => 0,
+        };
+        let cap = DIRECT_PREFIX
+            .len()
+            .saturating_add(location.len())
+            .saturating_add(extra_cors)
+            .saturating_add(DIRECT_SUFFIX.len());
+        let mut buf = Vec::with_capacity(cap);
+        buf.extend_from_bytes(DIRECT_PREFIX.as_bytes());
+        buf.extend_from_bytes(location);
+        if let Some(origin) = cors_origin {
+            buf.extend_from_bytes(CORS_PREFIX.as_bytes());
+            buf.extend_from_bytes(origin);
+        }
+        buf.extend_from_bytes(DIRECT_SUFFIX.as_bytes());
+        let head_len = buf.len();
+        CachedLink::new(random_key, buf, head_len, false, webhook_url)
+    }
+
+    /// Compiles a `200 OK` HTML redirect/OG response into a single contiguous `Vec<u8>`.
+    /// Returns `None` if `csp` or optional `cors_origin` contains `\r`, `\n`, or `\0`.
+    #[total]
+    pub fn compile_html(
+        random_key: RandomKey,
+        csp: &[u8],
+        html_body: &[u8],
+        cors_origin: Option<&[u8]>,
+        webhook_url: Option<String>,
+    ) -> Option<CachedLink> {
+        if csp.is_empty() || !has_no_header_ctrl(csp) {
+            return None;
+        }
+        if let Some(origin) = cors_origin {
+            if origin.is_empty() || !has_no_header_ctrl(origin) {
+                return None;
+            }
+        }
+        let mut len_digits = [0u8; 20];
+        let len_count = format_u64_decimal(html_body.len() as u64, &mut len_digits);
+        let extra_cors = match cors_origin {
+            Some(origin) => CORS_PREFIX.len().saturating_add(origin.len()),
+            None => 0,
+        };
+        let cap = HTML_PREFIX
+            .len()
+            .saturating_add(csp.len())
+            .saturating_add(extra_cors)
+            .saturating_add(HTML_MID.len())
+            .saturating_add(len_count)
+            .saturating_add(CRLF_CRLF.len())
+            .saturating_add(html_body.len());
+        let mut buf = Vec::with_capacity(cap);
+        buf.extend_from_bytes(HTML_PREFIX.as_bytes());
+        buf.extend_from_bytes(csp);
+        if let Some(origin) = cors_origin {
+            buf.extend_from_bytes(CORS_PREFIX.as_bytes());
+            buf.extend_from_bytes(origin);
+        }
+        buf.extend_from_bytes(HTML_MID.as_bytes());
+        buf.extend_from_bytes(&len_digits[..len_count]);
+        buf.extend_from_bytes(CRLF_CRLF.as_bytes());
+        let head_len = buf.len();
+        buf.extend_from_bytes(html_body);
+        CachedLink::new(random_key, buf, head_len, true, webhook_url)
+    }
+
+    #[inline]
+    #[total]
+    pub fn packed_key(&self) -> u32
+        ensures { result ≡ self.now.packed_key }
+    {
+        self.packed_key
+    }
+
+    #[inline]
+    #[total]
+    pub fn matches_key(&self, key: RandomKey) -> bool
+        ensures { result ≡ specs.matches_key self.now.packed_key (specs.rk_pack key) }
+    {
+        matches_packed_key(self.packed_key, pack_random_key(key))
+    }
+
+    #[inline]
+    #[total]
+    pub fn matches_packed(&self, provided: u32) -> bool
+        ensures { result ≡ specs.matches_key self.now.packed_key provided }
+    {
+        matches_packed_key(self.packed_key, provided)
+    }
+
+    /// Complete HTTP/1.1 keep-alive response bytes (`GET` without `Date:` splice).
+    #[inline]
+    #[total]
+    pub fn wire_bytes(&self) -> &[u8]
+        ensures { result.now ≡ self.now.wire }
+    {
+        self.wire.as_slice()
+    }
+
+    /// Header-only slice including trailing `\r\n\r\n` (`HEAD`).
+    #[inline]
+    #[total]
+    pub fn head_bytes(&self) -> &[u8]
+        ensures { length result.now ≡ self.now.head_len }
+    {
+        &self.wire.as_slice()[..self.head_len]
+    }
+
+    /// Header bytes up to the final `\r\n` (omits the blank separator line) so `http_engine`
+    /// can splice 1s-cached `Date:` / `Connection: close\r\n\r\n` / CORS headers via a single
+    /// `std::io::send_message(..., MSG_NOSIGNAL)` call with 0 extra cache RAM.
+    #[inline]
+    #[total]
+    pub fn head_prefix_no_crlf(&self) -> &[u8]
+        ensures { length result.now + 2 ≡ self.now.head_len }
+    {
+        &self.wire.as_slice()[..self.head_len - 2]
+    }
+
+    /// Response body slice (empty for `302 Direct`, rendered HTML for `200 OK`).
+    #[inline]
+    #[total]
+    pub fn body_bytes(&self) -> &[u8] {
+        &self.wire.as_slice()[self.head_len..]
+    }
+
+    #[inline]
+    #[total]
+    pub fn head_len(&self) -> usize
+        ensures { (4 ≤ result) × (result ≤ length self.now.wire) }
+    {
+        self.head_len
+    }
+
+    #[inline]
+    #[total]
+    pub fn is_html(&self) -> bool {
+        self.is_html
+    }
+
+    #[inline]
+    #[total]
+    pub fn webhook_url(&self) -> Option<&str> {
+        match &self.webhook_url {
+            Some(url) => Some(url.as_str()),
+            None => None,
+        }
+    }
+
+    #[inline]
+    #[total]
+    pub fn weight(&self) -> u32
+        ensures ge_overhead { types.key-ENTRY_OVERHEAD_BYTES ≤ result }
+    {
+        self.weight
+    }
+}
+
+/// Rejects `\r` (13), `\n` (10), `\0` (0), and all other ASCII control bytes in baked headers.
+#[inline]
+#[total]
+pub fn has_no_header_ctrl(bytes: &[u8]) -> bool {
+    let mut i = 0;
+    let len = bytes.len();
+    while i < len {
+        let b = bytes[i];
+        if b < 0x20 || b == 0x7f {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Verifies `bytes[head_len - 4..head_len] == b"\r\n\r\n"`.
+#[inline]
+#[total]
+pub fn ends_with_crlf_crlf(bytes: &[u8], head_len: usize) -> bool
+    ensures { result ≡ specs.has_crlf_crlf bytes.now head_len }
+{
+    if head_len < 4 || head_len > bytes.len() {
+        return false;
+    }
+    bytes[head_len - 4] == b'\r'
+        && bytes[head_len - 3] == b'\n'
+        && bytes[head_len - 2] == b'\r'
+        && bytes[head_len - 1] == b'\n'
+}
+
+/// Formats `value` as unsigned base-10 ASCII into `out`, returning byte count (`1..=20`).
+#[total]
+pub fn format_u64_decimal(mut value: u64, out: &mut [u8; 20]) -> usize
+    ensures range { (1 ≤ result) × (result ≤ 20) }
+{
+    if value == 0 {
+        out[0] = b'0';
+        return 1;
+    }
+    let mut rev = [0u8; 20];
+    let mut n = 0;
+    while value > 0 && n < 20 {
+        rev[n] = b'0' + (value % 10) as u8;
+        value /= 10;
+        n += 1;
+    }
+    let mut i = 0;
+    while i < n {
+        out[i] = rev[n - 1 - i];
+        i += 1;
+    }
+    n
+}

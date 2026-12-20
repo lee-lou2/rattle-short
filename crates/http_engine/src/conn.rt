@@ -1,0 +1,204 @@
+// Copyright 2026 url-shortener-rattle
+// SPDX-License-Identifier: Apache-2.0
+
+//! Pure, cache-line-compact connection slab metadata and sizing constants.
+//!
+//! Default footprint: `1024 * 2048 B = 2 MiB` inline RX arena per worker
+//! (`2 MiB` on 1-core, `8 MiB` on 4-core, `16 MiB` on 8-core).
+//! Large `POST /v1/urls` requests (> 2 KiB) lazily borrow a 48 KiB buffer from
+//! a small per-worker pool (`LARGE_POOL_INIT_SLOTS = 8`, capped at `64`).
+
+use std::net::IpAddr;
+
+/// Default maximum simultaneous connections per worker thread.
+pub const DEFAULT_MAX_CONNS_PER_WORKER: usize = 1024;
+/// Inline RX buffer bytes per connection slot (~20 pipelined GETs per slot).
+pub const INLINE_RX_CAP: usize = 2048;
+/// Pooled large RX buffer bytes (`16 KiB` headers + `32 KiB` body).
+pub const LARGE_RX_CAP: usize = 49_152;
+/// Initial pre-allocated large buffers per worker (768 KiB idle = 16 * 48 KiB).
+pub const LARGE_POOL_INIT_SLOTS: usize = 16;
+/// Upper bound on lazily allocated large buffers per worker.
+pub const LARGE_POOL_MAX_SLOTS: usize = 64;
+/// Per-worker coalescing TX buffer for pipelined fast-path responses.
+pub const PIPE_TX_CAP: usize = 16_384;
+/// Request read/processing deadline in seconds (matches `http_policy` 15s).
+pub const REQUEST_TIMEOUT_SECS: u64 = 15;
+/// Nanoseconds in one second.
+pub const NS_PER_SEC: u64 = 1_000_000_000;
+
+pub const STATE_FREE: u8 = 0;
+pub const STATE_READING: u8 = 1;
+pub const STATE_WRITING: u8 = 2;
+
+pub const FLAG_CLOSE_AFTER_TX: u8 = 1;
+pub const FLAG_IN_LARGE: u8 = 2;
+pub const FLAG_SENT_100: u8 = 4;
+pub const FLAG_PENDING_DB: u8 = 8;
+pub const FLAG_POST_GUARDS_PASSED: u8 = 16;
+
+pub const NO_FD: u32 = 0xffff_ffff;
+pub const NO_IDX: u32 = 0xffff_ffff;
+
+/// Hot per-connection state separated from byte buffers so timeout sweeps touch
+/// only dense metadata instead of striding across 2 KiB RX buffers.
+#[derive(Clone, Copy)]
+pub struct ConnMeta {
+    pub fd: u32,
+    pub state: u8,
+    pub flags: u8,
+    pub _pad: u16,
+    pub conn_gen: u64,
+    pub large_idx: u32,
+    pub tx_idx: u32,
+    pub rx_off: usize,
+    pub rx_len: usize,
+    pub tx_off: usize,
+    pub deadline_sec: u64,
+    pub peer_ip: Option<IpAddr>,
+}
+
+impl ConnMeta {
+    #[total]
+    pub fn empty() -> ConnMeta {
+        ConnMeta {
+            fd: NO_FD,
+            state: STATE_FREE,
+            flags: 0,
+            _pad: 0,
+            conn_gen: 0,
+            large_idx: NO_IDX,
+            tx_idx: NO_IDX,
+            rx_off: 0,
+            rx_len: 0,
+            tx_off: 0,
+            deadline_sec: 0,
+            peer_ip: None,
+        }
+    }
+
+    #[total]
+    pub fn init_active(fd: u32, conn_gen: u64, peer_ip: Option<IpAddr>, now_sec: u64) -> ConnMeta {
+        ConnMeta {
+            fd,
+            state: STATE_READING,
+            flags: 0,
+            _pad: 0,
+            conn_gen,
+            large_idx: NO_IDX,
+            tx_idx: NO_IDX,
+            rx_off: 0,
+            rx_len: 0,
+            tx_off: 0,
+            deadline_sec: now_sec.saturating_add(REQUEST_TIMEOUT_SECS),
+            peer_ip,
+        }
+    }
+
+    #[total]
+    pub fn is_active(&self) -> bool {
+        self.state != STATE_FREE && self.fd != NO_FD
+    }
+
+    #[total]
+    pub fn is_timed_out(&self, now_sec: u64) -> bool {
+        self.state != STATE_FREE && now_sec >= self.deadline_sec
+    }
+
+    #[total]
+    pub fn refresh_deadline(&mut self, now_sec: u64) {
+        self.deadline_sec = now_sec.saturating_add(REQUEST_TIMEOUT_SECS);
+    }
+
+    #[total]
+    pub fn has_flag(&self, flag: u8) -> bool {
+        (self.flags & flag) != 0
+    }
+
+    #[total]
+    pub fn set_flag(&mut self, flag: u8) {
+        self.flags = self.flags | flag;
+    }
+
+    #[total]
+    pub fn clear_flag(&mut self, flag: u8) {
+        self.flags = self.flags & (0xff - flag);
+    }
+
+    #[total]
+    pub fn unread_len(&self) -> usize {
+        if self.rx_len >= self.rx_off {
+            self.rx_len - self.rx_off
+        } else {
+            0
+        }
+    }
+
+    /// Computes compaction range `(start, end, remaining)` after consuming `consumed` bytes.
+    /// When `rx_off == rx_len`, resets both offsets to 0 with zero memory move.
+    #[total]
+    pub fn advance_rx(&mut self, consumed: usize) {
+        let next = self.rx_off.saturating_add(consumed);
+        if next >= self.rx_len {
+            self.rx_off = 0;
+            self.rx_len = 0;
+        } else {
+            self.rx_off = next;
+        }
+    }
+}
+
+/// Computes `(base, end)` for slot `idx` inside a flat `INLINE_RX_CAP` arena.
+#[total]
+pub fn inline_rx_bounds(idx: usize, arena_len: usize) -> Option<(usize, usize)>
+    ensures {
+        elim result [
+          | Some pair ↦ (pair.0 + 2048 ≡ pair.1) × (pair.1 ≤ arena_len)
+          | None ↦ ⊤
+        ]
+    }
+{
+    let base = idx.checked_mul(INLINE_RX_CAP)?;
+    let end = base.checked_add(INLINE_RX_CAP)?;
+    if end <= arena_len {
+        Some((base, end))
+    } else {
+        None
+    }
+}
+
+/// Computes `(base, end)` for a large pooled buffer slot.
+#[total]
+pub fn large_rx_bounds(idx: usize, pool_len: usize) -> Option<(usize, usize)>
+    ensures {
+        elim result [
+          | Some pair ↦ (pair.0 + 49152 ≡ pair.1) × (pair.1 ≤ pool_len)
+          | None ↦ ⊤
+        ]
+    }
+{
+    let base = idx.checked_mul(LARGE_RX_CAP)?;
+    let end = base.checked_add(LARGE_RX_CAP)?;
+    if end <= pool_len {
+        Some((base, end))
+    } else {
+        None
+    }
+}
+
+/// Compacts unread tail `buf[off..len]` down to `buf[0..len - off]`.
+#[total]
+pub fn compact_rx(buf: &mut [u8], off: usize, len: usize) -> usize
+    requires { off ≤ len × len ≤ length buf.old }
+    ensures { result ≡ len - off }
+{
+    if off == 0 {
+        return len;
+    }
+    if off >= len {
+        return 0;
+    }
+    let rem = len - off;
+    buf.copy_within(off..len, 0);
+    rem
+}

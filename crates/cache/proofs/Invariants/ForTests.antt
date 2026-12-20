@@ -1,0 +1,17 @@
+-- Test-only loop invariants for `crates/cache` (`--tests`).
+
+from RattleGenerated.Prelude use ThisTarget
+mod ForTests ⦃this_target : ThisTarget⦄ where
+
+from Rattle.cache.crate.given use tests-shard_caps_sum_exactly_to_max_capacity-given
+from Rattle.cache.types use key-NUM_SHARDS
+from RattleGenerated.Prelude use ◌*◌, ◌≤◌
+
+abbrev pub tests-shard_caps_sum_exactly_to_max_capacity {𝓁} :
+    tests-shard_caps_sum_exactly_to_max_capacity-given {𝓁, _}
+tests-shard_caps_sum_exactly_to_max_capacity = record {
+  loop-i = λ now.
+      (now.i ≤ key-NUM_SHARDS)
+      × (now.sum_small ≤ now.i * 8)
+      × (now.sum_default ≤ now.i * 262144);
+}

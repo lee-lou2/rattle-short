@@ -1,0 +1,279 @@
+// Copyright 2026 url-shortener-rattle
+// SPDX-License-Identifier: Apache-2.0
+
+//! Thin wrappers around verified `std::os::linux` syscalls and
+//! `std::io::send_message` (zero libc/FFI, `MSG_NOSIGNAL` everywhere).
+
+use core::slice::copy_chunk_at;
+use std::io::{self, IoSlice};
+use std::os::linux;
+
+pub const AF_INET: u32 = 2;
+pub const SOCK_STREAM_NB_CLOEXEC: u32 = 0x8_0801; // SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC
+pub const SOCK_NB_CLOEXEC: u32 = 0x8_0800;        // SOCK_NONBLOCK | SOCK_CLOEXEC
+
+pub const SOL_SOCKET: u32 = 1;
+pub const SO_REUSEADDR: u32 = 2;
+pub const SO_REUSEPORT: u32 = 15;
+pub const SOL_TCP: u32 = 6;
+pub const TCP_NODELAY: u32 = 1;
+pub const TCP_QUICKACK: u32 = 12;
+
+pub const EPOLL_CLOEXEC: u32 = 0x8_0000;
+pub const EPOLL_CTL_ADD: u32 = 1;
+pub const EPOLL_CTL_DEL: u32 = 2;
+pub const EPOLL_CTL_MOD: u32 = 3;
+pub const EPOLLIN: u32 = 0x001;
+pub const EPOLLOUT: u32 = 0x004;
+pub const EPOLLERR: u32 = 0x008;
+pub const EPOLLHUP: u32 = 0x010;
+pub const EPOLLRDHUP: u32 = 0x2000;
+
+pub const EFD_NONBLOCK_CLOEXEC: u32 = 0x8_0800;
+pub const MSG_NOSIGNAL: u32 = 0x4000;
+pub const SHUT_WR: u32 = 1;
+pub const CLOCK_REALTIME: u32 = 0;
+pub const CLOCK_MONOTONIC_COARSE: u32 = 6;
+
+pub const ERR_EINTR: isize = -4;
+pub const ERR_EAGAIN: isize = -11;
+pub const ERR_EPIPE: isize = -32;
+pub const ERR_ECONNRESET: isize = -104;
+
+pub const EPOLL_MAX_EVENTS: usize = 256;
+pub const EPOLL_EVENT_SIZE: usize = 12;
+pub const EPOLL_BUF_LEN: usize = 3072; // 256 * 12
+
+/// Encodes a Linux x86-64 packed `struct epoll_event` (`u32 events`, `u64 data`).
+#[total]
+pub fn encode_epoll_event(events: u32, data: u64) -> [u8; 12] {
+    let e = events.to_le_bytes();
+    let d = data.to_le_bytes();
+    [e[0], e[1], e[2], e[3], d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]]
+}
+
+/// Decodes `(events, data)` from event `idx` inside `epoll_wait`'s output buffer.
+#[total]
+pub fn decode_epoll_event(buf: &[u8; 3072], idx: usize) -> (u32, u64)
+    requires { idx < 256 }
+{
+    let off = idx * 12;
+    let ev_bytes: [u8; 4] = copy_chunk_at(buf.as_slice(), off);
+    let data_bytes: [u8; 8] = copy_chunk_at(buf.as_slice(), off + 4);
+    (u32::from_le_bytes(ev_bytes), u64::from_le_bytes(data_bytes))
+}
+
+/// Encodes an IPv4 `sockaddr_in` (`16` bytes) for `bind(2)`.
+#[total]
+pub fn encode_sockaddr_v4(ip: [u8; 4], port: u16) -> [u8; 16] {
+    let p = port.to_be_bytes();
+    [2, 0, p[0], p[1], ip[0], ip[1], ip[2], ip[3], 0, 0, 0, 0, 0, 0, 0, 0]
+}
+
+/// Creates a non-blocking `SO_REUSEADDR` + `SO_REUSEPORT` + `TCP_NODELAY` IPv4 listener.
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn create_reuseport_listener(bind_ip: [u8; 4], port: u16, backlog: u32) -> Result<u32, isize> {
+    let fd_ans = linux::socket(AF_INET, SOCK_STREAM_NB_CLOEXEC, 0);
+    if fd_ans < 0 {
+        return Err(fd_ans);
+    }
+    let fd = fd_ans as u32;
+    let one: [u8; 4] = [1, 0, 0, 0];
+
+    let r1 = linux::setsockopt_reuseaddr(fd, SOL_SOCKET, SO_REUSEADDR, Some(&one), 4);
+    if r1 < 0 {
+        unsafe { linux::close(fd) };
+        return Err(r1);
+    }
+    let r2 = linux::setsockopt_reuseport(fd, SOL_SOCKET, SO_REUSEPORT, Some(&one), 4);
+    if r2 < 0 {
+        unsafe { linux::close(fd) };
+        return Err(r2);
+    }
+    // Inherited by accepted sockets on Linux (zero per-accept setsockopt overhead).
+    let r3 = linux::setsockopt_nodelay(fd, SOL_TCP, TCP_NODELAY, Some(&one), 4);
+    if r3 < 0 {
+        unsafe { linux::close(fd) };
+        return Err(r3);
+    }
+    let addr = encode_sockaddr_v4(bind_ip, port);
+    let r4 = linux::bind(fd, Some(&addr), 16);
+    if r4 < 0 {
+        unsafe { linux::close(fd) };
+        return Err(r4);
+    }
+    let r5 = linux::listen(fd, backlog);
+    if r5 < 0 {
+        unsafe { linux::close(fd) };
+        return Err(r5);
+    }
+    Ok(fd)
+}
+
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn epoll_create() -> Result<u32, isize> {
+    let ans = linux::epoll_create1(EPOLL_CLOEXEC);
+    if ans < 0 { Err(ans) } else { Ok(ans as u32) }
+}
+
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn epoll_add(epfd: u32, fd: u32, events: u32, data: u64) -> isize {
+    let ev = encode_epoll_event(events, data);
+    linux::epoll_ctl_add(epfd, EPOLL_CTL_ADD, fd, Some(&ev))
+}
+
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn epoll_mod(epfd: u32, fd: u32, events: u32, data: u64) -> isize {
+    let ev = encode_epoll_event(events, data);
+    linux::epoll_ctl_mod(epfd, EPOLL_CTL_MOD, fd, Some(&ev))
+}
+
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn epoll_del(epfd: u32, fd: u32) -> isize {
+    linux::epoll_ctl_del(epfd, EPOLL_CTL_DEL, fd)
+}
+
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn epoll_wait(epfd: u32, buf: &mut [u8; 3072], timeout_ms: u32) -> isize {
+    linux::epoll_wait(epfd, buf.as_mut_slice(), EPOLL_MAX_EVENTS as u32, timeout_ms)
+}
+
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn create_shutdown_eventfd() -> Result<u32, isize> {
+    let ans = linux::eventfd2(0, EFD_NONBLOCK_CLOEXEC);
+    if ans < 0 { Err(ans) } else { Ok(ans as u32) }
+}
+
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn signal_shutdown_eventfd(evfd: u32) {
+    let one: [u8; 8] = [1, 0, 0, 0, 0, 0, 0, 0];
+    let _ = linux::write(evfd, &one);
+}
+
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn drain_eventfd(evfd: u32) {
+    let mut buf: [u8; 8] = [0; 8];
+    let _ = linux::read(evfd, buf.as_mut_slice());
+}
+
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn accept_nonblock(listen_fd: u32, addr: &mut [u8; 128], len_buf: &mut [u8; 4]) -> isize {
+    *len_buf = [128, 0, 0, 0];
+    linux::accept4(listen_fd, addr.as_mut_slice(), len_buf.as_mut_slice(), SOCK_NB_CLOEXEC)
+}
+
+/// Optional `TCP_QUICKACK` hint (gated off by default until A/B benchmark confirms win).
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn set_quickack(fd: u32) {
+    let one: [u8; 4] = [1, 0, 0, 0];
+    let _ = linux::setsockopt_quickack(fd, SOL_TCP, TCP_QUICKACK, Some(&one), 4);
+}
+
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn read_fd(fd: u32, buf: &mut [u8]) -> isize {
+    linux::read(fd, buf)
+}
+
+/// Single-buffer socket send with `MSG_NOSIGNAL` (never raises `SIGPIPE`).
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn send_nosignal(fd: u32, bytes: &[u8]) -> isize {
+    if bytes.len() == 0 {
+        return 0;
+    }
+    linux::sendto(fd, bytes, MSG_NOSIGNAL, None, 0)
+}
+
+/// Scatter-gather socket send (`writev`-equivalent) with `MSG_NOSIGNAL`.
+/// Returns bytes written or `-errno` (matching `sendto` convention).
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn send_iov_nosignal(fd: u32, iovs: &[IoSlice<'_>]) -> isize {
+    if iovs.len() == 0 || iovs.len() > 1024 {
+        return 0;
+    }
+    match io::send_message(fd, iovs, &[], MSG_NOSIGNAL) {
+        Ok(n) => {
+            if n <= 0x7fff_ffff_ffff_ffff {
+                n as isize
+            } else {
+                0x7fff_ffff_ffff_ffff
+            }
+        }
+        Err(errno) => -(errno.0 as isize),
+    }
+}
+
+/// Reads wall-clock Unix seconds (`CLOCK_REALTIME = 0`) once per second for `Date:`.
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn unix_now_secs() -> u64 {
+    let mut ts = [0u8; 16];
+    if linux::clock_gettime(CLOCK_REALTIME, ts.as_mut_slice()) < 0 {
+        return 0;
+    }
+    let sec_bytes: [u8; 8] = copy_chunk_at(ts.as_slice(), 0);
+    let secs = i64::from_le_bytes(sec_bytes);
+    if secs > 0 { secs as u64 } else { 0 }
+}
+
+/// Reads coarse monotonic nanoseconds (`CLOCK_MONOTONIC_COARSE = 6`).
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn monotonic_coarse_ns() -> u64 {
+    let mut ts = [0u8; 16];
+    if linux::clock_gettime(CLOCK_MONOTONIC_COARSE, ts.as_mut_slice()) < 0 {
+        return 0;
+    }
+    let sec_bytes: [u8; 8] = copy_chunk_at(ts.as_slice(), 0);
+    let nsec_bytes: [u8; 8] = copy_chunk_at(ts.as_slice(), 8);
+    let secs = i64::from_le_bytes(sec_bytes);
+    let nsecs = i64::from_le_bytes(nsec_bytes);
+    if secs < 0 || nsecs < 0 {
+        return 0;
+    }
+    (secs as u64).saturating_mul(1_000_000_000).saturating_add(nsecs as u64)
+}
+
+#[partial]
+#[never_panics]
+#[unconfined]
+pub unsafe fn shutdown_and_close_fd(fd: u32) {
+    let _ = linux::shutdown(fd, SHUT_WR);
+    let _ = unsafe { linux::close(fd) };
+}
+
+#[partial]
+#[never_panics]
+#[unconfined]
+pub unsafe fn close_fd(fd: u32) {
+    let _ = unsafe { linux::close(fd) };
+}

@@ -1,0 +1,12 @@
+mod specs {𝓁} where
+
+pub mod Allows
+pub mod Ssrf
+pub mod UrlValidate
+pub mod OriginGuard
+pub mod Gcra
+
+pub use Rattle.security.specs.Ssrf as ssrf
+pub use Rattle.security.specs.UrlValidate as url_validate
+pub use Rattle.security.specs.OriginGuard as origin_guard
+pub use Rattle.security.specs.Gcra as gcra

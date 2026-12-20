@@ -1,0 +1,296 @@
+//! Per-worker direct-mapped L0 micro-cache (`LOCAL_SLOTS = 1024`, Found-only).
+//!
+//! Each `SO_REUSEPORT` epoll worker thread owns one `WorkerCache`:
+//! - Hot `Found` hits take **0 locks, 0 atomics, 0 `Arc` refcount `lock xadd`s, 0 copies**.
+//! - Wrong `random_key` guesses on cached IDs reject in ~5 instructions with 0 locks.
+//! - `Missing` entries are NEVER stored in L0, so `warm()` on any worker is immediately
+//!   visible to every other worker without cross-core epoch invalidation traffic.
+//! - Each slot's `local_expires_ns` is capped to `min(l1_expires_ns, now_ns + 5s)`,
+//!   preserving the strict 60 s manual-takedown bound and bounding evicted `Arc` retention.
+
+use std::sync::Arc;
+use std::vec::Vec;
+
+use codec::short_key::RandomKey;
+
+use crate::key::{
+    FOUND_TTL_NS, LOCAL_SLOTS, SENTINEL_PACKED_KEY, compute_expiry, derive_local_seed,
+    is_expired, local_expires_at, local_slot_of, matches_packed_key, pack_random_key,
+};
+use crate::shard::{CacheLoadError, LinkCache, OwnedLookup, PeekResult};
+use crate::wire::CachedLink;
+
+/// Borrowed handle to a hot `CachedLink` inside `WorkerCache`.
+///
+/// Emit directly via `std::io::send_message(..., MSG_NOSIGNAL)` (with 1s-cached `Date:` header)
+/// or `linux::sendto(..., MSG_NOSIGNAL, None, 0)` with zero refcount operations.
+/// Call `clone_arc()` ONLY on rare partial write / `-EAGAIN`.
+#[derive(Clone, Copy)]
+pub struct HitRef<'a> {
+    entry: &'a Arc<CachedLink>,
+}
+
+impl<'a> HitRef<'a> {
+    /// Borrows the underlying `CachedLink` directly (0 refcount traffic).
+    #[inline]
+    #[total]
+    pub fn link(&self) -> &'a CachedLink {
+        self.entry.as_ref()
+    }
+
+    #[inline]
+    #[total]
+    pub fn wire_bytes(&self) -> &'a [u8] {
+        self.entry.as_ref().wire_bytes()
+    }
+
+    #[inline]
+    #[total]
+    pub fn head_bytes(&self) -> &'a [u8] {
+        self.entry.as_ref().head_bytes()
+    }
+
+    #[inline]
+    #[total]
+    pub fn body_bytes(&self) -> &'a [u8] {
+        self.entry.as_ref().body_bytes()
+    }
+
+    #[inline]
+    #[total]
+    pub fn head_prefix_no_crlf(&self) -> &'a [u8] {
+        self.entry.as_ref().head_prefix_no_crlf()
+    }
+
+    #[inline]
+    #[total]
+    pub fn is_html(&self) -> bool {
+        self.entry.as_ref().is_html()
+    }
+
+    #[inline]
+    #[total]
+    pub fn webhook_url(&self) -> Option<&'a str> {
+        self.entry.as_ref().webhook_url()
+    }
+
+    /// Clones the underlying `Arc<CachedLink>` (only for slow clients hitting `-EAGAIN`).
+    #[inline]
+    #[total]
+    pub fn clone_arc(&self) -> Arc<CachedLink> {
+        self.entry.clone()
+    }
+}
+
+/// Result of `WorkerCache::lookup_fast` (never blocks on PG or `Condvar::wait`).
+#[derive(Clone, Copy)]
+pub enum FastLookup<'a> {
+    Hit(HitRef<'a>),
+    /// Cached negative entry (15 s TTL) OR wrong `random_key` (0 PG query!).
+    NotFound,
+    /// Absent or expired in both L0 and L1 — dispatch to DB worker pool!
+    ColdMiss,
+}
+
+/// Result of `WorkerCache::get_or_load`.
+#[derive(Clone, Copy)]
+pub enum WorkerLoad<'a> {
+    Hit(HitRef<'a>),
+    NotFound,
+}
+
+#[derive(Drop)]
+struct LocalSlot {
+    id: i64,
+    local_expires_ns: u64,
+    packed_key: u32,
+    entry: Option<Arc<CachedLink>>,
+}
+
+/// Thread-local L0 micro-cache wrapping a shared `LinkCache` (not `Sync`, 0 locks on hit).
+#[derive(Drop)]
+pub struct WorkerCache {
+    slots: Vec<LocalSlot>,
+    l1: LinkCache,
+    local_seed: u64,
+    ghost has_all_slots: { length slots ≡ types.key-LOCAL_SLOTS },
+}
+
+impl WorkerCache {
+    /// Allocates a 1024-slot direct-mapped L0 cache (~48 KiB) attached to `l1`.
+    #[total]
+    pub fn new(l1: LinkCache) -> WorkerCache {
+        let local_seed = derive_local_seed(l1.shard_seed());
+        let mut slots = Vec::with_capacity(LOCAL_SLOTS);
+        let mut i = 0;
+        while i < LOCAL_SLOTS {
+            slots.push(LocalSlot {
+                id: 0,
+                local_expires_ns: 0,
+                packed_key: SENTINEL_PACKED_KEY,
+                entry: None,
+            });
+            i += 1;
+        }
+        WorkerCache {
+            slots,
+            l1,
+            local_seed,
+        }
+    }
+
+    #[inline]
+    #[total]
+    pub fn l1(&self) -> &LinkCache {
+        &self.l1
+    }
+
+    #[inline]
+    #[total]
+    fn install_slot(
+        &mut self,
+        idx: usize,
+        id: i64,
+        entry: Arc<CachedLink>,
+        l1_expires_ns: u64,
+        now_ns: u64,
+    )
+        requires { idx < types.key-LOCAL_SLOTS }
+    {
+        let packed_key = entry.packed_key();
+        let local_exp = local_expires_at(l1_expires_ns, now_ns);
+        self.slots[idx] = LocalSlot {
+            id,
+            local_expires_ns: local_exp,
+            packed_key,
+            entry: Some(entry),
+        };
+    }
+
+    /// Installs a `Found` entry returned by the DB worker pool into this worker's L0
+    /// (capped to `min(now_ns + FOUND_TTL_NS, now_ns + LOCAL_REFRESH_NS)` = `now_ns + 5s`).
+    #[inline]
+    #[total]
+    pub fn install_local(&mut self, id: i64, link: Arc<CachedLink>, now_ns: u64) {
+        let idx = local_slot_of(self.local_seed, id);
+        let l1_exp = compute_expiry(now_ns, FOUND_TTL_NS);
+        self.install_slot(idx, id, link, l1_exp, now_ns);
+    }
+
+    /// Installs a `Found` entry with an explicit L1 expiry timestamp (preserves exact takedown bound).
+    #[inline]
+    #[total]
+    pub fn install_local_with_expiry(
+        &mut self,
+        id: i64,
+        link: Arc<CachedLink>,
+        l1_expires_ns: u64,
+        now_ns: u64,
+    ) {
+        let idx = local_slot_of(self.local_seed, id);
+        self.install_slot(idx, id, link, l1_expires_ns, now_ns);
+    }
+
+    /// Pure L0-only probe (`&self`, ZERO locks, ZERO atomics, ZERO `Arc::clone`).
+    #[inline]
+    #[total]
+    pub fn probe_l0(&self, id: i64, key: RandomKey, now_ns: u64) -> Option<FastLookup<'_>> {
+        let idx = local_slot_of(self.local_seed, id);
+        let slot = &self.slots[idx];
+        match &slot.entry {
+            Some(arc) if slot.id == id && !is_expired(now_ns, slot.local_expires_ns) => {
+                if matches_packed_key(slot.packed_key, pack_random_key(key)) {
+                    Some(FastLookup::Hit(HitRef { entry: arc }))
+                } else {
+                    Some(FastLookup::NotFound)
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Primary epoll hot-path lookup: checks L0 (0 locks, 0 atomics), falling back to L1 `peek`.
+    /// Never blocks on PostgreSQL or singleflight `Condvar::wait`.
+    #[partial]
+    #[never_panics]
+    pub fn lookup_fast(&mut self, id: i64, key: RandomKey, now_ns: u64) -> FastLookup<'_> {
+        let idx = local_slot_of(self.local_seed, id);
+        let is_l0_live = {
+            let slot = &self.slots[idx];
+            slot.entry.is_some() && slot.id == id && !is_expired(now_ns, slot.local_expires_ns)
+        };
+        if is_l0_live {
+            let slot = &self.slots[idx];
+            if !matches_packed_key(slot.packed_key, pack_random_key(key)) {
+                return FastLookup::NotFound;
+            }
+            if let Some(ref arc) = slot.entry {
+                return FastLookup::Hit(HitRef { entry: arc });
+            }
+        }
+        // L0 miss or 5 s refresh expired: consult shared L1 (1 short shard lock, NO PG).
+        match self.l1.peek(id, key, now_ns) {
+            PeekResult::Found { entry, expires_at_ns } => {
+                self.install_slot(idx, id, entry, expires_at_ns, now_ns);
+                match &self.slots[idx].entry {
+                    Some(arc) => FastLookup::Hit(HitRef { entry: arc }),
+                    None => FastLookup::ColdMiss,
+                }
+            }
+            PeekResult::NotFound => FastLookup::NotFound,
+            PeekResult::ColdMiss => FastLookup::ColdMiss,
+        }
+    }
+
+    /// Convenience blocking lookup (tests / sync callers): L0 -> L1 -> singleflight.
+    #[partial]
+    #[never_panics]
+    pub fn get_or_load<E, F>(
+        &mut self,
+        id: i64,
+        key: RandomKey,
+        now_ns: u64,
+        loader: F,
+    ) -> Result<WorkerLoad<'_>, CacheLoadError<E>>
+    where
+        F: FnOnce(i64) -> Result<Option<CachedLink>, E> + Drop,
+        E: Send + Sync + Drop,
+        requires { F-FnOnce.pre loader id }
+    {
+        let idx = local_slot_of(self.local_seed, id);
+        let is_l0_live = {
+            let slot = &self.slots[idx];
+            slot.entry.is_some() && slot.id == id && !is_expired(now_ns, slot.local_expires_ns)
+        };
+        if is_l0_live {
+            let slot = &self.slots[idx];
+            if !matches_packed_key(slot.packed_key, pack_random_key(key)) {
+                return Ok(WorkerLoad::NotFound);
+            }
+            if let Some(ref arc) = slot.entry {
+                return Ok(WorkerLoad::Hit(HitRef { entry: arc }));
+            }
+        }
+        match self.l1.get_or_load(id, key, now_ns, loader)? {
+            OwnedLookup::Hit { entry, expires_at_ns } => {
+                self.install_slot(idx, id, entry, expires_at_ns, now_ns);
+                match &self.slots[idx].entry {
+                    Some(arc) => Ok(WorkerLoad::Hit(HitRef { entry: arc })),
+                    None => Ok(WorkerLoad::NotFound),
+                }
+            }
+            OwnedLookup::NotFound => Ok(WorkerLoad::NotFound),
+        }
+    }
+
+    /// Clears all L0 slots (drops pinned `Arc` handles immediately).
+    #[total]
+    pub fn clear(&mut self) {
+        let mut i = 0;
+        while i < LOCAL_SLOTS {
+            self.slots[i].entry = None;
+            self.slots[i].local_expires_ns = 0;
+            i += 1;
+        }
+    }
+}

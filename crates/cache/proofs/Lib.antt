@@ -1,0 +1,269 @@
+-- Formal proofs for `crates/cache` (zero axioms, zero holes).
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from Rattle.alloc.specs.Vec use swap_remove
+from Rattle.cache.crate.needs use clock-run_ticker-poll-ready-requires-clause-buffer_1_form-goal
+from Rattle.cache.specs use
+    hand_in_bounds, is_expired, local_expires, local_slot_of, matches_key, pow10,
+    shard_max_bytes, shard_of, sum_freq, sum_weights
+from Rattle.cache.types use key-LOCAL_REFRESH_NS, key-LOCAL_SLOTS, key-NUM_SHARDS, shard-CacheSlot
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_bound, at_set_other, at_set_same, has_some, same_or_not
+from Rattle.core.specs.Numbers.Bits use of_little_endian
+from RattleGenerated.Prelude use
+    Bool, List, Some, [], cond, eqb, false, inl, inr, leb, length, ltb, min, refl, true, ℕ,
+    ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌
+from RattleSpecs.SystemCalls use next_entry, no_entries
+from native.List use get_elem?, get_elem?-eq-get_or, get_or, length-set, set, take
+from native.Nat use div-lt_iff_lt-mul, mul_comm
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- Linux `poll` precondition for the background ticker stop-pipe descriptor.
+pub clock-run_ticker-poll-ready-requires-clause-buffer_1_form {𝓁} :
+    clock-run_ticker-poll-ready-requires-clause-buffer_1_form-goal {𝓁}
+clock-run_ticker-poll-ready-requires-clause-buffer_1_form _ = next_entry no_entries
+
+-- Shard index bound: ((id * seed) % 2^64) / 2^57 < 128 unconditionally.
+pub shard_of-lt-128 : (seed id : ℕ) → shard_of seed id < key-NUM_SHARDS
+unfolding shard_of
+shard_of-lt-128 seed id = omega
+
+-- L0 direct-mapped slot bound: ((id * local_seed) % 2^64) / 2^54 < 1024 unconditionally.
+pub local_slot_of-lt-1024 : (seed id : ℕ) → local_slot_of seed id < key-LOCAL_SLOTS
+unfolding local_slot_of
+local_slot_of-lt-1024 seed id = omega
+
+-- Monotonic expiry: once expired at t1, remains expired for all t2 >= t1.
+pub expiry-monotonic : (t1 t2 exp : ℕ) → t1 ≤ t2 → is_expired t1 exp ≡ true → is_expired t2 exp ≡ true
+unfolding is_expired
+expiry-monotonic t1 t2 exp le expired = grind
+
+-- L0 TTL bound: local expiry never exceeds L1 expiry (preserves 60 s takedown bound).
+pub local_ttl-bounded : (l1_exp now_ns : ℕ) → local_expires l1_exp now_ns ≤ l1_exp
+unfolding local_expires
+local_ttl-bounded l1_exp now_ns = grind
+
+-- L0 refresh bound: local expiry never exceeds now_ns + LOCAL_REFRESH_NS.
+pub local_ttl-refresh : (l1_exp now_ns : ℕ) → local_expires l1_exp now_ns ≤ now_ns + key-LOCAL_REFRESH_NS
+unfolding local_expires
+local_ttl-refresh l1_exp now_ns = grind
+
+-- Key equality soundness: matches_key returns true iff packed u32 words are identical.
+pub matches_key-iff : (a b : ℕ) → (matches_key a b ≡ true) ↔ (a ≡ b)
+unfolding matches_key
+matches_key-iff a b = (grind, grind)
+
+-- V1 vs Legacy packing injectivity.
+pub v1-ne-legacy :
+    (a b c d x y : ℕ)
+    → a < 256 → b < 256 → c < 256 → d < 256 → x < 256 → y < 256
+    → 0 < c
+    → of_little_endian [ a, b, c, d ] ≢ of_little_endian [ x, y, 0, 0 ]
+unfolding of_little_endian
+v1-ne-legacy a b c d x y ha hb hc hd hx hy cpos = omega
+
+-- Decimal formatting (`format_u64_decimal`) power-of-10 bounds.
+pub pow10-20-is : pow10 20 ≡ 100000000000000000000
+pow10-20-is = refl
+
+pub u64-lt-pow10-20 : (v : ℕ) → v < 2 ^ 64 → v < pow10 20
+u64-lt-pow10-20 v hv =
+    let bound : v < 100000000000000000000 = omega only hv in
+    subst (λ m. v < m) (sym pow10-20-is) bound
+
+pub div10-pow10-step :
+    (v k : ℕ) → k < 20 → v < pow10 (20 - k) → v / 10 < pow10 (20 - (k + 1))
+div10-pow10-step v k lt hv =
+    let e : 20 - k ≡ suc (20 - (k + 1)) = omega only lt in
+    let b1 : v < 10 * pow10 (20 - (k + 1)) = subst (λ m. v < m) (ap pow10 e) hv in
+    let b2 : v < pow10 (20 - (k + 1)) * 10 =
+        subst (λ m. v < m) (mul_comm 10 (pow10 (20 - (k + 1)))) b1 in
+    let ten_pos : 0 < 10 = omega in
+    (div-lt_iff_lt-mul ten_pos).1 b2
+
+-- Shard capacity upper bounds used in `shard_caps_sum_exactly_to_max_capacity`.
+pub shard_max_bytes-1000-le : (idx : ℕ) → shard_max_bytes 1000 idx ≤ 8
+unfolding shard_max_bytes
+shard_max_bytes-1000-le idx = grind
+
+pub shard_max_bytes-default-le : (idx : ℕ) → shard_max_bytes 33554432 idx ≤ 262144
+unfolding shard_max_bytes
+shard_max_bytes-default-le idx =
+    let is_f : ltb idx 0 ≡ false = grind_qf in
+    let ok : cond false 262145 262144 ≤ 262144 = omega in
+    subst (λ b. cond b 262145 262144 ≤ 262144) (sym is_f) ok
+
+-- `hand_in_bounds` preservation lemmas for `ShardState`.
+pub hand_in_bounds-zero : (xs : List shard-CacheSlot) → hand_in_bounds 0 xs
+hand_in_bounds-zero [] = refl
+hand_in_bounds-zero (_ ∷ _) = omega
+
+pub hand_in_bounds-lt : (h : ℕ) (xs : List shard-CacheSlot) → h < length xs → hand_in_bounds h xs
+hand_in_bounds-lt _ [] lt = absurd (omega only lt)
+hand_in_bounds-lt _ (_ ∷ _) lt = lt
+
+pub hand_in_bounds-nonempty :
+    (h : ℕ) (xs : List shard-CacheSlot) → eqb (length xs) 0 ≡ false → hand_in_bounds h xs → h < length xs
+hand_in_bounds-nonempty _ [] ne _ = absurd (grind only ne)
+hand_in_bounds-nonempty _ (_ ∷ _) _ hb = hb
+
+pub hand_in_bounds-set :
+    (h : ℕ) (xs : List shard-CacheSlot) (i : ℕ) (v : shard-CacheSlot)
+    → hand_in_bounds h xs → hand_in_bounds h (set xs i v)
+hand_in_bounds-set _ [] _ _ hb = hb
+hand_in_bounds-set _ (_ ∷ _) zero _ hb = hb
+hand_in_bounds-set h (_ ∷ xs) (suc i) v hb =
+    subst (λ n. h < n) (ap suc (sym (length-set xs i v))) hb
+
+-- Weight and frequency summation lemmas (`push`, `set`, `swap_remove`, empty check).
+pub sum_weights-len-zero : (xs : List shard-CacheSlot) → length xs ≡ 0 → sum_weights xs ≡ 0
+sum_weights-len-zero [] _ = refl
+sum_weights-len-zero (_ ∷ _) h = absurd (omega only h)
+
+pub sum_weights-append : (xs ys : List shard-CacheSlot) → sum_weights (xs ++ ys) ≡ sum_weights xs + sum_weights ys
+unfolding sum_weights
+sum_weights-append [] ys = grind
+sum_weights-append (x ∷ xs) ys = grind (sum_weights-append xs ys)
+
+pub sum_freq-append : (xs ys : List shard-CacheSlot) → sum_freq (xs ++ ys) ≡ sum_freq xs + sum_freq ys
+unfolding sum_freq
+sum_freq-append [] ys = grind
+sum_freq-append (x ∷ xs) ys = grind (sum_freq-append xs ys)
+
+pub sum_weights-set :
+    (xs : List shard-CacheSlot) (i : ℕ) (v x : shard-CacheSlot)
+    → get_elem? xs i ≡ Some x
+    → sum_weights (set xs i v) + x.weight ≡ sum_weights xs + v.weight
+sum_weights-set [] _ _ _ found = absurd (grind only found)
+sum_weights-set (y ∷ _) zero _ x found =
+    let eq : x ≡ y = sym (grind only found) in
+    omega only (ap (λ (s : shard-CacheSlot). s.weight) eq)
+sum_weights-set (_ ∷ rest) (suc i) v x found =
+    omega only (sum_weights-set rest i v x found)
+
+pub sum_weights-set-same-weight :
+    (xs : List shard-CacheSlot) (i : ℕ) (v x : shard-CacheSlot)
+    → get_elem? xs i ≡ Some x
+    → v.weight ≡ x.weight
+    → sum_weights (set xs i v) ≡ sum_weights xs
+sum_weights-set-same-weight xs i v x at_i same_w =
+    omega only (sum_weights-set xs i v x at_i, same_w)
+
+sum_weights-take-last :
+    (xs : List shard-CacheSlot) (n : ℕ) (last : shard-CacheSlot)
+    → length xs ≡ suc n
+    → get_elem? xs n ≡ Some last
+    → sum_weights (take n xs) + last.weight ≡ sum_weights xs
+sum_weights-take-last [] _ _ hlen _ = absurd (omega only hlen)
+sum_weights-take-last (x ∷ []) zero last _ found =
+    let eq : x ≡ last = grind only found in
+    omega only (ap (λ (s : shard-CacheSlot). s.weight) eq)
+sum_weights-take-last (_ ∷ _ ∷ _) zero _ hlen _ = absurd (omega only hlen)
+sum_weights-take-last (_ ∷ rest) (suc n) last hlen found =
+    omega only (sum_weights-take-last rest n last (omega only hlen) found)
+
+pub sum_weights-swap_remove :
+    (xs : List shard-CacheSlot) (i : ℕ) (x : shard-CacheSlot)
+    → get_elem? xs i ≡ Some x
+    → sum_weights (swap_remove xs i x) + x.weight ≡ sum_weights xs
+sum_weights-swap_remove xs i x at_i =
+    let i_lt : i < length xs = at_bound xs i at_i in
+    let n = length xs - 1 in
+    let n_lt : n < length xs = omega only i_lt in
+    let len_eq : length xs ≡ suc n = omega only i_lt in
+    let (last, at_last) = has_some xs n n_lt in
+    let get_eq : get_or xs n x ≡ last =
+        grind only (at_last, get_elem?-eq-get_or xs x {n = n} n_lt) in
+    let ys = set xs i last in
+    let ys_len : length ys ≡ suc n = length-set xs i last ∙ len_eq in
+    let at_ys_n : get_elem? ys n ≡ Some last = elim (same_or_not n i) [
+      | inl same ↦ ap (get_elem? ys) same ∙ at_set_same xs i last i_lt
+      | inr diff ↦ at_set_other xs i n last diff ∙ at_last
+    ] in
+    let step_set : sum_weights ys + x.weight ≡ sum_weights xs + last.weight =
+        sum_weights-set xs i last x at_i in
+    let step_take : sum_weights (take n ys) + last.weight ≡ sum_weights ys =
+        sum_weights-take-last ys n last ys_len at_ys_n in
+    let target_eq : swap_remove xs i x ≡ take n ys =
+        ap (λ v. take n (set xs i v)) get_eq in
+    subst (λ s. sum_weights s + x.weight ≡ sum_weights xs) (sym target_eq)
+      (omega only (step_set, step_take))
+
+pub sum_weights-has_at-le :
+    (xs : List shard-CacheSlot) (i : ℕ) (x : shard-CacheSlot)
+    → get_elem? xs i ≡ Some x
+    → x.weight ≤ sum_weights xs
+sum_weights-has_at-le xs i x at_i = omega only (sum_weights-swap_remove xs i x at_i)
+
+pub sum_freq-set :
+    (xs : List shard-CacheSlot) (i : ℕ) (v x : shard-CacheSlot)
+    → get_elem? xs i ≡ Some x
+    → sum_freq (set xs i v) + x.freq ≡ sum_freq xs + v.freq
+sum_freq-set [] _ _ _ found = absurd (grind only found)
+sum_freq-set (y ∷ _) zero _ x found =
+    let eq : x ≡ y = sym (grind only found) in
+    omega only (ap (λ (s : shard-CacheSlot). s.freq) eq)
+sum_freq-set (_ ∷ rest) (suc i) v x found =
+    omega only (sum_freq-set rest i v x found)
+
+pub sum_freq-set-dec :
+    (xs : List shard-CacheSlot) (i : ℕ) (v x : shard-CacheSlot)
+    → get_elem? xs i ≡ Some x
+    → 0 < x.freq
+    → v.freq ≡ x.freq - 1
+    → sum_freq (set xs i v) < sum_freq xs
+sum_freq-set-dec xs i v x at_i pos dec =
+    omega only (sum_freq-set xs i v x at_i, pos, dec)
+
+sum_freq-take-last :
+    (xs : List shard-CacheSlot) (n : ℕ) (last : shard-CacheSlot)
+    → length xs ≡ suc n
+    → get_elem? xs n ≡ Some last
+    → sum_freq (take n xs) + last.freq ≡ sum_freq xs
+sum_freq-take-last [] _ _ hlen _ = absurd (omega only hlen)
+sum_freq-take-last (x ∷ []) zero last _ found =
+    let eq : x ≡ last = grind only found in
+    omega only (ap (λ (s : shard-CacheSlot). s.freq) eq)
+sum_freq-take-last (_ ∷ _ ∷ _) zero _ hlen _ = absurd (omega only hlen)
+sum_freq-take-last (_ ∷ rest) (suc n) last hlen found =
+    omega only (sum_freq-take-last rest n last (omega only hlen) found)
+
+pub sum_freq-swap_remove :
+    (xs : List shard-CacheSlot) (i : ℕ) (x : shard-CacheSlot)
+    → get_elem? xs i ≡ Some x
+    → sum_freq (swap_remove xs i x) + x.freq ≡ sum_freq xs
+sum_freq-swap_remove xs i x at_i =
+    let i_lt : i < length xs = at_bound xs i at_i in
+    let n = length xs - 1 in
+    let n_lt : n < length xs = omega only i_lt in
+    let len_eq : length xs ≡ suc n = omega only i_lt in
+    let (last, at_last) = has_some xs n n_lt in
+    let get_eq : get_or xs n x ≡ last =
+        grind only (at_last, get_elem?-eq-get_or xs x {n = n} n_lt) in
+    let ys = set xs i last in
+    let ys_len : length ys ≡ suc n = length-set xs i last ∙ len_eq in
+    let at_ys_n : get_elem? ys n ≡ Some last = elim (same_or_not n i) [
+      | inl same ↦ ap (get_elem? ys) same ∙ at_set_same xs i last i_lt
+      | inr diff ↦ at_set_other xs i n last diff ∙ at_last
+    ] in
+    let step_set : sum_freq ys + x.freq ≡ sum_freq xs + last.freq =
+        sum_freq-set xs i last x at_i in
+    let step_take : sum_freq (take n ys) + last.freq ≡ sum_freq ys =
+        sum_freq-take-last ys n last ys_len at_ys_n in
+    let target_eq : swap_remove xs i x ≡ take n ys =
+        ap (λ v. take n (set xs i v)) get_eq in
+    subst (λ s. sum_freq s + x.freq ≡ sum_freq xs) (sym target_eq)
+      (omega only (step_set, step_take))
+
+pub ruleset default_tactic =
+    (auto, with_elements, append-nil, append_assoc, shard_of-lt-128, local_slot_of-lt-1024,
+     expiry-monotonic, local_ttl-bounded, local_ttl-refresh, u64-lt-pow10-20, div10-pow10-step,
+     shard_max_bytes-1000-le, shard_max_bytes-default-le, hand_in_bounds-zero, hand_in_bounds-lt,
+     hand_in_bounds-nonempty, hand_in_bounds-set, sum_weights-len-zero, sum_weights-append,
+     sum_freq-append, sum_weights-set, sum_weights-set-same-weight, sum_weights-swap_remove,
+     sum_weights-has_at-le, sum_freq-set, sum_freq-set-dec, sum_freq-swap_remove)

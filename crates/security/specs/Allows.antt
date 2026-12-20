@@ -1,0 +1,24 @@
+mod Allows {𝓁} where
+from Prim.Native.String use String
+from RattleDescriptions.Mode {𝓁} use Allowance, allocations, unrestricted
+from RattleGenerated.Prelude.Allowed {𝓁} use calls_named
+from std.List use List, [], ◌∷◌
+
+-- Pure modules (`ssrf`, `url_validate`, `origin_guard`, `gcra` math & check_key) may only allocate:
+-- zero syscalls, zero panics, terminating.
+-- `gcra::gcra_rng` isolates `getrandom` for `RateLimiter::new` HashDoS seeding.
+-- `webhook::webhook_io` is restricted to the exact DNS+TCP syscall set from std/specs/Allows.antt:450-461.
+-- `webhook` (spawn/drain) covers thread spawning (spec rows) and `nanosleep` drain polling.
+abbrev pub allowances : List (String × Allowance)
+allowances = [
+  ("", allocations),
+  ("gcra::gcra_rng", calls_named [ "getrandom" ]),
+  ("webhook::webhook_io", calls_named [
+    "bind", "clock_gettime", "close", "connect", "fstat", "getrandom",
+    "getsockopt_error", "ioctl_fionbio", "openat", "poll", "read",
+    "recvfrom_no_address", "sendto", "setsockopt_rcvtimeo", "setsockopt_sndtimeo",
+    "shutdown", "socket"
+  ]),
+  ("webhook", unrestricted),
+  ("tests", unrestricted),
+]

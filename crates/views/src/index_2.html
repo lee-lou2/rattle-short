@@ -1,0 +1,163 @@
+        <div class="section-card">
+          <div class="section-label">
+            <svg fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 17h5l-1.405-1.405A2.032 2.032 0 0118 14.158V11a6.002 6.002 0 00-4-5.659V5a2 2 0 10-4 0v.341C7.67 6.165 6 8.388 6 11v3.159c0 .538-.214 1.055-.595 1.436L4 17h5m6 0v1a3 3 0 11-6 0v-1m6 0H9"/></svg>
+            <span>Click Webhook</span>
+          </div>
+          <label class="sr-only" for="webhookUrl">Webhook URL</label>
+          <input id="webhookUrl" name="webhookUrl" type="url" placeholder="https://your-server.com/webhook" aria-describedby="h-hook">
+          <p class="hint" id="h-hook">POST <code>{"short_key","user_agent"}</code> as JSON on each visit (public http/https hosts only).</p>
+        </div>
+      </div>
+
+      <button id="go" class="btn-primary" type="submit">
+        <span id="goText">Generate Link</span>
+        <svg id="spin" class="spinner" viewBox="0 0 24 24" fill="none" aria-hidden="true" hidden>
+          <circle cx="12" cy="12" r="10" stroke="currentColor" stroke-width="3.5" opacity=".25"/>
+          <path d="M22 12a10 10 0 00-10-10" stroke="currentColor" stroke-width="3.5" stroke-linecap="round"/>
+        </svg>
+      </button>
+
+      <div id="msg" class="status-msg" role="alert" aria-live="polite" hidden></div>
+    </form>
+  </section>
+
+  <footer>Link Generator &middot; Fast &amp; Secure</footer>
+</main>
+
+<div id="modal" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="mTitle" hidden>
+  <div class="modal-card">
+    <div id="mIcon" class="modal-icon ok" aria-hidden="true">
+      <svg fill="none" stroke="currentColor" viewBox="0 0 24 24">
+        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.2" d="M5 13l4 4L19 7"/>
+      </svg>
+    </div>
+    <div class="modal-head">
+      <span id="badge" class="badge new">New short link created</span>
+      <h2 id="mTitle">Link ready</h2>
+      <p id="mSub">Your short link is ready to share.</p>
+    </div>
+    <label class="copy-label" for="short">Short URL</label>
+    <div class="copy-group">
+      <input id="short" type="text" readonly>
+      <button id="copy" class="copy-btn" type="button">Copy</button>
+    </div>
+    <div class="modal-actions">
+      <a id="open" class="btn-sec accent" href="/" target="_blank" rel="noopener noreferrer">Open link</a>
+      <button id="close" class="btn-sec" type="button">Create another</button>
+    </div>
+  </div>
+</div>
+
+<script>
+(function () {
+  'use strict';
+  var $ = function (id) { return document.getElementById(id); };
+  var f = $('f'), adv = $('adv'), toggleAdv = $('toggleAdv'), go = $('go'), goText = $('goText'), spin = $('spin');
+  var msg = $('msg'), modal = $('modal'), short = $('short'), copy = $('copy'), open = $('open'), close = $('close');
+  var badge = $('badge'), mIcon = $('mIcon'), mTitle = $('mTitle'), mSub = $('mSub'), og = $('og'), img = new Image();
+  var FIELDS = ['defaultFallbackUrl', 'iosDeepLink', 'iosFallbackUrl', 'androidDeepLink', 'androidFallbackUrl', 'ogTitle', 'ogDescription', 'ogImageUrl', 'webhookUrl'];
+
+  function showErr(text) { msg.textContent = text; msg.hidden = !text; }
+  function web(u) { try { var p = new URL(u).protocol; return p === 'https:' || p === 'http:'; } catch (e) { return false; } }
+
+  toggleAdv.addEventListener('click', function () {
+    var expanded = adv.hidden;
+    adv.hidden = !expanded;
+    toggleAdv.setAttribute('aria-expanded', String(expanded));
+    toggleAdv.textContent = expanded ? 'Hide Settings' : 'Advanced Settings';
+  });
+
+  // Auto-prepend https:// for bare hosts so native type=url validation accepts them.
+  f.addEventListener('change', function (e) {
+    var t = e.target, v = t.value.trim();
+    if (t.type === 'url' && v && !/^[a-z][a-z0-9+.-]*:\/\//i.test(v)) t.value = 'https://' + v;
+  });
+
+  function post(payload) {
+    return fetch('/v1/urls', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload), signal: AbortSignal.timeout ? AbortSignal.timeout(15000) : undefined
+    });
+  }
+  function reason(r, d) {
+    var wait = parseInt(r.headers.get('Retry-After'), 10);
+    if (r.status === 429) return 'Too many requests.' + (wait > 0 ? ' Try again in ' + wait + 's.' : ' Try again shortly.');
+    if (d.error) return d.error;
+    return 'Request failed (' + r.status + '). Try again later.';
+  }
+  async function create(payload) {
+    var r = await post(payload);
+    var d = await r.json().catch(function () { return {}; });
+    if (!r.ok) throw new Error(reason(r, d));
+    return d;
+  }
+
+  function showModal(url, created) {
+    short.value = url;
+    open.href = url;
+    copy.textContent = 'Copy';
+    badge.textContent = created ? 'New short link created' : 'Existing link reused';
+    badge.className = 'badge ' + (created ? 'new' : 'old');
+    mIcon.className = 'modal-icon ' + (created ? 'ok' : 'reused');
+    mTitle.textContent = created ? 'Link ready' : 'Existing link found';
+    mSub.textContent = created ? 'Your short link is ready to share.' : 'An identical link already existed and was reused.';
+    modal.hidden = false;
+    short.focus();
+    short.select();
+  }
+  function closeModal(resetForm) {
+    modal.hidden = true;
+    if (resetForm) { f.reset(); preview(); showErr(''); }
+    $('defaultFallbackUrl').focus();
+  }
+
+  f.addEventListener('submit', async function (e) {
+    e.preventDefault();
+    var payload = {};
+    FIELDS.forEach(function (k) { var v = f.elements[k].value.trim(); if (v) payload[k] = v; });
+    go.disabled = true; goText.textContent = 'Generating…'; spin.hidden = false; showErr('');
+    try {
+      var d = await create(payload);
+      if (!/^[A-Za-z0-9]{5,15}$/.test(d.short_key || '')) throw new Error('Unexpected server response.');
+      showModal(location.origin + '/' + d.short_key, typeof d.created === 'boolean' ? d.created : d.message !== 'URL already exists');
+    } catch (err) {
+      var timeout = err.name === 'TimeoutError' || err.name === 'AbortError';
+      showErr(timeout ? 'The request timed out. Try again.' : err instanceof TypeError ? 'Network error. Check your connection.' : err.message);
+    } finally {
+      go.disabled = false; goText.textContent = 'Generate Link'; spin.hidden = true;
+    }
+  });
+
+  copy.addEventListener('click', async function () {
+    var ok = false;
+    try { await navigator.clipboard.writeText(short.value); ok = true; } catch (e) {
+      short.focus(); short.select();
+      try { ok = document.execCommand('copy'); } catch (e2) { ok = false; }
+    }
+    copy.textContent = ok ? 'Copied ✓' : 'Ctrl/⌘+C';
+    setTimeout(function () { copy.textContent = 'Copy'; }, 2000);
+  });
+
+  close.addEventListener('click', function () { closeModal(true); });
+  modal.addEventListener('click', function (e) { if (e.target === modal) closeModal(false); });
+  document.addEventListener('keydown', function (e) { if (e.key === 'Escape' && !modal.hidden) closeModal(false); });
+
+  function preview() {
+    var t = $('ogTitle').value.trim(), desc = $('ogDescription').value.trim(), src = $('ogImageUrl').value.trim(), host = '';
+    try { host = new URL($('defaultFallbackUrl').value).hostname; } catch (e) { host = ''; }
+    var hasAny = Boolean(t || desc || web(src));
+    og.hidden = !hasAny;
+    if (!hasAny) return;
+    $('ogHost').textContent = host || 'preview';
+    $('ogT').textContent = t || host || 'Title';
+    $('ogD').textContent = desc;
+    if (web(src)) { if (img.getAttribute('src') !== src) { img.src = src; og.prepend(img); } } else { img.removeAttribute('src'); img.remove(); }
+  }
+  ['defaultFallbackUrl', 'ogTitle', 'ogDescription'].forEach(function (id) { $(id).addEventListener('input', preview); });
+  $('ogImageUrl').addEventListener('change', preview);
+  img.alt = ''; img.referrerPolicy = 'no-referrer';
+  img.addEventListener('error', function () { img.remove(); });
+})();
+</script>
+</body>
+</html>

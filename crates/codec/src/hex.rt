@@ -1,0 +1,50 @@
+//! Zero-allocation lowercase hexadecimal encoder.
+
+pub static HEX_LOWER: [u8; 16] = *b"0123456789abcdef";
+
+#[inline]
+pub fn hex_encode_16(digest: &[u8; 16]) -> [u8; 32]
+    ensures { result ≡ specs.hex_encode_spec digest.now }
+{
+    let mut out = [0u8; 32];
+    let mut i: usize = 0;
+    while i < 16 {
+        let b = digest[i];
+        out[i * 2] = HEX_LOWER[(b >> 4) as usize];
+        out[i * 2 + 1] = HEX_LOWER[(b & 0x0f) as usize];
+        i += 1;
+    }
+    out
+}
+
+#[inline]
+pub fn hex_encode_32(digest: &[u8; 32]) -> [u8; 64]
+    ensures { result ≡ specs.hex_encode_spec digest.now }
+{
+    let mut out = [0u8; 64];
+    let mut i: usize = 0;
+    while i < 32 {
+        let b = digest[i];
+        out[i * 2] = HEX_LOWER[(b >> 4) as usize];
+        out[i * 2 + 1] = HEX_LOWER[(b & 0x0f) as usize];
+        i += 1;
+    }
+    out
+}
+
+/// Encodes `input` as lowercase hex into `out`. Returns bytes written (`2 * input.len()`).
+pub fn hex_encode(input: &[u8], out: &mut [u8]) -> usize
+    requires { 2 * length input.now ≤ length out.old }
+    ensures len { result ≡ 2 * length input.now }
+    ensures bytes { take result out.new ≡ specs.hex_encode_spec input.now }
+{
+    let n = input.len();
+    let mut i: usize = 0;
+    while i < n {
+        let b = input[i];
+        out[i * 2] = HEX_LOWER[(b >> 4) as usize];
+        out[i * 2 + 1] = HEX_LOWER[(b & 0x0f) as usize];
+        i += 1;
+    }
+    n * 2
+}

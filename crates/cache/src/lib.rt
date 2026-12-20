@@ -1,0 +1,39 @@
+//! Lock-minimal two-tier cache & pre-serialized HTTP/1.1 wire-response store.
+//!
+//! - **Tier 0 (`WorkerCache`)**: thread-local, 1024 direct-mapped Found-only slots,
+//!   0 locks, 0 atomics, 0 `Arc` refcount bouncing on hot redirect hits.
+//! - **Tier 1 (`LinkCache`)**: 128 `#[repr(align(128))]` shards, 2-bit LFU-CLOCK
+//!   eviction, strict byte cap (`CACHE_MAX_CAPACITY_BYTES`), HashDoS-safe `SeededBuildHasher`
+//!   indexes, monotonic `warm_seq` stale-flight guard, and deadlock-free singleflight.
+//! - **Wire caching (`CachedLink`)**: stores `Vec<u8>` directly inside a single `Arc`
+//!   so hot redirects emit via `std::io::send_message(..., MSG_NOSIGNAL)` with 1s-cached
+//!   RFC 7231 `Date:` header (or single `sendto(MSG_NOSIGNAL)`).
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+pub mod clock;
+pub mod key;
+pub mod local;
+pub mod shard;
+pub mod wire;
+
+#[cfg(test)]
+mod tests;
+
+pub use clock::{
+    CLOCK_MONOTONIC_COARSE, CLOCK_REALTIME, CoarseClock, CoarseClockTicker, DEFAULT_TICK_MS,
+    HTTP_DATE_HEADER_LEN, format_http_date,
+};
+pub use key::{
+    DEFAULT_MAX_CAPACITY_BYTES, ENTRY_OVERHEAD_BYTES, FOUND_TTL_NS, LOCAL_REFRESH_NS, LOCAL_SLOTS,
+    MAX_FREQ, MISSING_TTL_NS, NUM_SHARDS, SENTINEL_PACKED_KEY, compute_expiry, is_expired,
+    local_expires_at, local_slot_of, matches_packed_key, pack_random_key, shard_max_bytes,
+    shard_of,
+};
+pub use local::{FastLookup, HitRef, WorkerCache, WorkerLoad};
+pub use shard::{
+    CacheLoadError, Flight, FlightBegin, FlightClaim, FlightOutcome, LinkCache, OwnedLookup,
+    PeekResult,
+};
+pub use wire::{CachedLink, ends_with_crlf_crlf, format_u64_decimal, has_no_header_ctrl};

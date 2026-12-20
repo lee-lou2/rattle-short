@@ -1,0 +1,313 @@
+//! Unit tests for `crates/cache` (compiled & verified under `rattle_test`).
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+
+use codec::short_key::RandomKey;
+
+use crate::clock::{CoarseClock, decode_timespec_ns, decode_timespec_secs, format_http_date};
+use crate::key::{
+    ENTRY_OVERHEAD_BYTES, FOUND_TTL_NS, LOCAL_REFRESH_NS, LOCAL_SLOTS, MISSING_TTL_NS, NUM_SHARDS,
+    compute_expiry, entry_weight, is_expired, local_expires_at, local_slot_of, matches_packed_key,
+    pack_random_key, shard_max_bytes, shard_of,
+};
+use crate::local::{FastLookup, WorkerCache, WorkerLoad};
+use crate::shard::{CacheLoadError, FlightBegin, LinkCache, OwnedLookup, PeekResult};
+use crate::wire::{CachedLink, ends_with_crlf_crlf, format_u64_decimal, has_no_header_ctrl};
+
+#[partial]
+fn make_direct(rk: &[u8], loc: &[u8]) -> CachedLink
+    panics_only_if { ⊤ }
+{
+    let key = RandomKey::from_stored(rk).unwrap();
+    CachedLink::compile_direct(key, loc, None, None).unwrap()
+}
+
+fn fixed_clock() -> Arc<CoarseClock> {
+    Arc::new(CoarseClock::from_fixed(1000, 0))
+}
+
+#[test]
+#[partial]
+fn packed_key_injectivity_v1_and_legacy()
+    panics_only_if { ⊤ }
+{
+    let v1 = RandomKey::from_stored(b"AbXy").unwrap();
+    let v1_case = RandomKey::from_stored(b"AbXY").unwrap();
+    let leg = RandomKey::from_stored(b"AZ").unwrap();
+    let leg2 = RandomKey::from_stored(b"Ab").unwrap();
+    let p_v1 = pack_random_key(v1);
+    assert!(matches_packed_key(p_v1, p_v1));
+    assert!(!matches_packed_key(p_v1, pack_random_key(v1_case)));
+    assert!(!matches_packed_key(p_v1, pack_random_key(leg)));
+    assert!(!matches_packed_key(p_v1, pack_random_key(leg2)));
+    assert!(RandomKey::from_stored(b"abc").is_none());
+}
+
+#[test]
+#[partial]
+fn shard_caps_sum_exactly_to_max_capacity()
+    panics_only_if { ⊤ }
+{
+    let mut sum_small: u64 = 0;
+    let mut sum_default: u64 = 0;
+    let mut i = 0;
+    while i < NUM_SHARDS {
+        sum_small += shard_max_bytes(1000, i);
+        sum_default += shard_max_bytes(33_554_432, i);
+        i += 1;
+    }
+    assert!(sum_small == 1000);
+    assert!(sum_default == 33_554_432);
+    assert!(shard_of(0x1234_5678_9abc_def1, 42) < NUM_SHARDS);
+    assert!(local_slot_of(0x1234_5678_9abc_def1, 42) < LOCAL_SLOTS);
+}
+
+#[test]
+#[partial]
+fn expiry_and_local_ttl_bounds()
+    panics_only_if { ⊤ }
+{
+    let t0: u64 = 1_000_000_000;
+    let exp_found = compute_expiry(t0, FOUND_TTL_NS);
+    let exp_missing = compute_expiry(t0, MISSING_TTL_NS);
+    assert!(!is_expired(t0, exp_found));
+    assert!(!is_expired(exp_found - 1, exp_found));
+    assert!(is_expired(exp_found, exp_found));
+    assert!(is_expired(exp_found + 1, exp_found));
+    assert!(is_expired(exp_missing, exp_missing));
+    assert!(local_expires_at(exp_found, t0) == t0 + LOCAL_REFRESH_NS);
+    assert!(local_expires_at(exp_missing, t0 + 14_000_000_000) == exp_missing);
+}
+
+#[test]
+#[partial]
+fn wire_direct_and_html_reject_crlf_and_frame_correctly()
+    panics_only_if { ⊤ }
+{
+    let key = RandomKey::from_stored(b"AbXy").unwrap();
+    assert!(CachedLink::compile_direct(key, b"https://example.com/\r\nX: y", None, None).is_none());
+    assert!(CachedLink::compile_direct(key, b"https://example.com/\0", None, None).is_none());
+    assert!(!has_no_header_ctrl(b"abc\ndef"));
+    let direct = CachedLink::compile_direct(key, b"https://example.com/", None, None).unwrap();
+    let expected = b"HTTP/1.1 302 Found\r\nLocation: https://example.com/\r\nCache-Control: private, no-cache\r\nX-Content-Type-Options: nosniff\r\nContent-Length: 0\r\n\r\n";
+    assert!(direct.wire_bytes() == expected.as_slice());
+    assert!(direct.head_bytes() == expected.as_slice());
+    assert!(direct.body_bytes().is_empty());
+    assert!(direct.head_prefix_no_crlf().len() + 2 == direct.head_len());
+    assert!(ends_with_crlf_crlf(direct.wire_bytes(), direct.head_len()));
+    assert!(direct.weight() == entry_weight(expected.len(), 0));
+
+    let html = CachedLink::compile_html(
+        key,
+        b"default-src 'none'",
+        b"<html>hi</html>",
+        Some(b"https://app.example"),
+        Some(String::from("https://hook.example/cb")),
+    )
+    .unwrap();
+    assert!(html.is_html());
+    assert!(html.body_bytes() == b"<html>hi</html>");
+    assert!(ends_with_crlf_crlf(html.head_bytes(), html.head_len()));
+    assert!(html.webhook_url() == Some("https://hook.example/cb"));
+
+    let mut digits = [0u8; 20];
+    let n = format_u64_decimal(12345, &mut digits);
+    assert!(&digits[..n] == b"12345");
+    let z = format_u64_decimal(0, &mut digits);
+    assert!(&digits[..z] == b"0");
+}
+
+#[test]
+#[partial]
+fn http_date_epoch_and_leap_year_vectors()
+    panics_only_if { ⊤ }
+{
+    let mut out = [0u8; 37];
+    format_http_date(0, &mut out);
+    assert!(out.as_slice() == b"Date: Thu, 01 Jan 1970 00:00:00 GMT\r\n".as_slice());
+    // 2000-02-29 00:00:00 UTC = 11016 days * 86400s
+    format_http_date(11_016 * 86_400, &mut out);
+    assert!(out.as_slice() == b"Date: Tue, 29 Feb 2000 00:00:00 GMT\r\n".as_slice());
+
+    let mut ts = [0u8; 16];
+    let s = 42i64.to_le_bytes();
+    let ns = 500u32.to_le_bytes();
+    let mut i = 0;
+    while i < 8 {
+        ts[i] = s[i];
+        i += 1;
+    }
+    i = 0;
+    while i < 4 {
+        ts[8 + i] = ns[i];
+        i += 1;
+    }
+    assert!(decode_timespec_ns(ts) == Some(42_000_000_500));
+    assert!(decode_timespec_secs(ts) == Some(42));
+    let neg = (-1i64).to_le_bytes();
+    i = 0;
+    while i < 8 {
+        ts[i] = neg[i];
+        i += 1;
+    }
+    assert!(decode_timespec_ns(ts).is_none());
+    assert!(decode_timespec_secs(ts).is_none());
+
+    let clock = CoarseClock::from_fixed(100, 0);
+    assert!(clock.advance_to(50) == 100);
+    assert!(clock.advance_to(200) == 200);
+    assert!(clock.now_ns() == 200);
+    clock.date_header_copy(&mut out);
+    assert!(out.as_slice() == b"Date: Thu, 01 Jan 1970 00:00:00 GMT\r\n".as_slice());
+}
+
+#[test]
+#[partial]
+fn wrong_key_and_missing_hit_ram_without_loader()
+    panics_only_if { ⊤ }
+{
+    let cache = LinkCache::new_with_seed(1024 * 1024, 7, fixed_clock());
+    let good = RandomKey::from_stored(b"AbXy").unwrap();
+    let bad = RandomKey::from_stored(b"AbXZ").unwrap();
+    cache.warm(10, make_direct(b"AbXy", b"https://example.com/10"), 1000);
+
+    match cache.peek(10, bad, 1001) {
+        PeekResult::NotFound => {}
+        _ => panic!("expected NotFound on wrong key"),
+    }
+    cache.insert_missing(20, 1000);
+    match cache.peek(20, good, 1000 + MISSING_TTL_NS - 1) {
+        PeekResult::NotFound => {}
+        _ => panic!("expected cached Missing before 15s"),
+    }
+    match cache.peek(20, good, 1000 + MISSING_TTL_NS) {
+        PeekResult::ColdMiss => {}
+        _ => panic!("expected ColdMiss after 15s"),
+    }
+}
+
+#[test]
+#[partial]
+fn warm_immediately_visible_across_worker_caches_and_beats_missing()
+    panics_only_if { ⊤ }
+{
+    let l1 = LinkCache::new_with_seed(1024 * 1024, 11, fixed_clock());
+    let mut w0 = l1.new_worker_cache();
+    let mut w1 = l1.new_worker_cache();
+    let key = RandomKey::from_stored(b"AbXy").unwrap();
+
+    l1.insert_missing(55, 1000);
+    match w1.lookup_fast(55, key, 1001) {
+        FastLookup::NotFound => {}
+        _ => panic!("expected NotFound"),
+    }
+    w0.l1().warm(55, make_direct(b"AbXy", b"https://example.com/55"), 1002);
+    match w1.lookup_fast(55, key, 1003) {
+        FastLookup::Hit(hit) => {
+            assert!(hit.link().wire_bytes().len() > 0);
+        }
+        _ => panic!("expected immediate Hit on w1 after warm"),
+    }
+    assert!(w1.probe_l0(55, key, 1004).is_some());
+    assert!(w1.probe_l0(55, key, 1003 + LOCAL_REFRESH_NS).is_none());
+}
+
+#[test]
+#[partial]
+fn zero_capacity_and_eviction_preserve_budget()
+    panics_only_if { ⊤ }
+{
+    let zero_cache = LinkCache::new_with_seed(0, 19, fixed_clock());
+    zero_cache.warm(1, make_direct(b"AbXy", b"https://example.com/"), 1000);
+    assert!(zero_cache.total_bytes() == 0);
+    assert!(zero_cache.entry_count() == 0);
+    assert!(zero_cache.all_shards_within_budget());
+
+    let small = LinkCache::new_with_seed(128 * 1024, 23, fixed_clock());
+    let mut id: i64 = 1;
+    while id <= 800 {
+        small.warm(id, make_direct(b"AbXy", b"https://example.com/path/item"), 1000);
+        id += 1;
+    }
+    assert!(small.all_shards_within_budget());
+    assert!(small.total_bytes() <= 128 * 1024);
+    assert!(small.entry_count() > 0 && small.entry_count() < 800);
+}
+
+#[test]
+#[partial]
+fn stale_missing_flight_does_not_overwrite_warm_even_after_eviction()
+    panics_only_if { ⊤ }
+{
+    let cache = LinkCache::new_with_seed(128 * 1024, 29, fixed_clock());
+    let key = RandomKey::from_stored(b"AbXy").unwrap();
+    let claim = match cache.singleflight_begin(77, key, 1000) {
+        FlightBegin::Leader(c) => c,
+        _ => panic!("expected Leader"),
+    };
+    cache.warm(77, make_direct(b"AbXy", b"https://example.com/77"), 1001);
+    let _ = claim.complete(key, None, 1002);
+    match cache.peek(77, key, 1003) {
+        PeekResult::Found { .. } => {}
+        _ => panic!("warm entry must survive stale Missing completion"),
+    }
+
+    let cache2 = LinkCache::new_with_seed(0, 29, fixed_clock());
+    let claim2 = match cache2.singleflight_begin(88, key, 1000) {
+        FlightBegin::Leader(c) => c,
+        _ => panic!("expected Leader"),
+    };
+    cache2.warm(88, make_direct(b"AbXy", b"https://example.com/88"), 1001);
+    let _ = claim2.complete(key, None, 1002);
+    match cache2.peek(88, key, 1003) {
+        PeekResult::ColdMiss => {}
+        _ => panic!("stale Missing must not be cached after warm_seq advanced"),
+    }
+}
+
+#[test]
+#[partial]
+#[unconfined]
+fn db_error_is_never_cached_and_singleflight_coalesces()
+    panics_only_if { ⊤ }
+{
+    let cache = LinkCache::new_with_seed(1024 * 1024, 31, fixed_clock());
+    let key = RandomKey::from_stored(b"AbXy").unwrap();
+
+    let res: Result<OwnedLookup, CacheLoadError<&'static str>> =
+        cache.get_or_load(99, key, 1000, |_| Err("db down"));
+    assert!(matches!(res, Err(CacheLoadError::Leader(_))));
+    assert!(matches!(cache.peek(99, key, 1001), PeekResult::ColdMiss));
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let c1 = cache.clone();
+    let n1 = calls.clone();
+    let link1 = make_direct(b"AbXy", b"https://example.com/101");
+    let t1 = thread::spawn(move || {
+        let _ = c1.get_or_load::<&'static str, _>(101, key, 1000, move |_| {
+            n1.fetch_add(1, Ordering::SeqCst);
+            Ok(Some(link1))
+        });
+    });
+    let c2 = cache.clone();
+    let n2 = calls.clone();
+    let link2 = make_direct(b"AbXy", b"https://example.com/101");
+    let t2 = thread::spawn(move || {
+        let _ = c2.get_or_load::<&'static str, _>(101, key, 1000, move |_| {
+            n2.fetch_add(1, Ordering::SeqCst);
+            Ok(Some(link2))
+        });
+    });
+    t1.join();
+    t2.join();
+    assert!(calls.load(Ordering::SeqCst) == 1);
+    assert!(matches!(cache.peek(101, key, 1001), PeekResult::Found { .. }));
+    assert!(ENTRY_OVERHEAD_BYTES == 256);
+    let mut wc = WorkerCache::new(cache);
+    assert!(matches!(
+        wc.get_or_load::<&'static str, _>(101, key, 1002, |_| Err("should hit cache")),
+        Ok(WorkerLoad::Hit(_))
+    ));
+}

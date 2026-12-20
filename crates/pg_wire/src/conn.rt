@@ -1,0 +1,818 @@
+//! Single PostgreSQL wire protocol v3 TCP connection with buffered partial reads,
+//! auth state machine, per-connection cached prepared statements, and single-write pipelining.
+//!
+//! Zero `libpq`, zero C FFI, zero `unsafe` blocks. Uses `std::net::TcpStream` (which already
+//! passes `MSG_NOSIGNAL` on Linux `sendto`, so broken pipes return errors instead of `SIGPIPE`).
+
+use core::time::Duration;
+use std::fmt::{self, Debug, Formatter};
+use std::io::{ErrorKind, Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+
+use common::DbConfig;
+use crate::auth::{
+    AuthChallenge, ScramState, encode_cleartext_auth, encode_md5_auth, offers_scram_sha256,
+    parse_auth_challenge,
+};
+use crate::protocol::{
+    BE_AUTH, BE_BACKEND_KEY, BE_BIND_OK, BE_CMD_COMPLETE, BE_DATA_ROW, BE_EMPTY_QUERY, BE_ERROR,
+    BE_NO_DATA, BE_NOTICE, BE_PARAM_STATUS, BE_PARSE_OK, BE_READY, BE_ROW_DESC, FrameSplit,
+    MAX_FRAME_LEN, PgErrorFields, TX_IDLE, encode_bind_exec_sync_empty,
+    encode_bind_exec_sync_i64, encode_bind_exec_sync_insert, encode_bind_exec_sync_text1,
+    encode_parse, encode_simple_query, encode_startup, encode_terminate, parse_backend_key,
+    parse_error_response, parse_ready_for_query, try_split_frame,
+};
+
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+pub const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(3);
+pub const READY_TIMEOUT: Duration = Duration::from_secs(2);
+
+const READ_BUF_INIT_CAP: usize = 4096;
+const WRITE_BUF_INIT_CAP: usize = 1024;
+const READ_CHUNK_SIZE: usize = 4096;
+const MAX_AUTH_STEPS: usize = 8;
+
+static APP_NAME: &[u8] = b"url-shortener-rattle";
+
+impl Debug for PgErrorFields {
+    #[partial]
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str("PgErrorFields { .. }")
+    }
+}
+
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum PgError {
+    InvalidConfig(&'static str),
+    ConnectFailed,
+    Timeout,
+    PoolClosed,
+    Io,
+    Protocol(&'static str),
+    AuthFailed(&'static str),
+    UnsupportedAuth(u32),
+    Server(PgErrorFields),
+    Migration(&'static str),
+    RetryExhausted,
+}
+
+impl PgError {
+    #[total]
+    pub fn message(&self) -> &'static str {
+        match *self {
+            PgError::InvalidConfig(m) => m,
+            PgError::ConnectFailed => "failed to connect to postgres",
+            PgError::Timeout => "postgres timeout",
+            PgError::PoolClosed => "postgres pool closed",
+            PgError::Io => "postgres io error",
+            PgError::Protocol(m) => m,
+            PgError::AuthFailed(m) => m,
+            PgError::UnsupportedAuth(_) => "unsupported postgres auth method",
+            PgError::Server(_) => "postgres server error",
+            PgError::Migration(m) => m,
+            PgError::RetryExhausted => "link changed during repeated create attempts",
+        }
+    }
+
+    #[total]
+    pub fn is_retryable_connection_error(&self) -> bool {
+        match *self {
+            PgError::Io | PgError::Timeout | PgError::ConnectFailed => true,
+            PgError::Server(ref f) => f.is_fatal_connection(),
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+enum AuthPhase {
+    Initial,
+    AwaitingSaslContinue,
+    AwaitingSaslFinal,
+    SaslVerified,
+    Authenticated,
+}
+
+/// Owned connection parameters (byte slices avoid redundant UTF-8 conversions).
+#[derive(Clone, Drop)]
+pub struct PgConfig {
+    pub host: Vec<u8>,
+    pub port: u16,
+    pub user: Vec<u8>,
+    pub password: Vec<u8>,
+    pub database: Vec<u8>,
+    pub max_connections: u32,
+}
+
+impl PgConfig {
+    #[total]
+    pub fn from_db_config(db: &DbConfig) -> PgConfig {
+        PgConfig {
+            host: db.host.as_bytes().to_vec(),
+            port: db.port,
+            user: db.user.as_bytes().to_vec(),
+            password: db.password.as_bytes().to_vec(),
+            database: db.database.as_bytes().to_vec(),
+            max_connections: db.max_connections,
+        }
+    }
+}
+
+#[derive(Drop)]
+pub struct PgConn {
+    stream: TcpStream,
+    read_buf: Vec<u8>,
+    read_pos: usize,
+    read_len: usize,
+    write_buf: Vec<u8>,
+    prepared_mask: u8,
+    backend_pid: i32,
+    backend_secret: i32,
+    healthy: bool,
+    terminated: bool,
+
+    ghost read_bounds: { (read_pos ≤ read_len) × (read_len ≤ length read_buf) },
+}
+
+/// Response frame view returned by `next_frame` (indexes directly into `conn.read_buf`).
+#[derive(Clone, Copy, Drop)]
+pub struct FrameView {
+    pub tag: u8,
+    pub payload_start: usize,
+    pub payload_end: usize,
+}
+
+impl PgConn {
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn connect(config: &PgConfig) -> Result<PgConn, PgError> {
+        if config.host.is_empty() || config.port == 0 {
+            return Err(PgError::InvalidConfig("empty DB host or port 0"));
+        }
+        let host_str = match core::str::from_utf8(config.host.as_slice()) {
+            Ok(s) => s,
+            Err(_) => return Err(PgError::InvalidConfig("non-UTF8 DB host")),
+        };
+        let mut addrs = match (host_str, config.port).to_socket_addrs() {
+            Ok(it) => it,
+            Err(_) => return Err(PgError::ConnectFailed),
+        };
+        let mut stream_opt: Option<TcpStream> = None;
+        while let Some(addr) = addrs.next() {
+            if let Ok(s) = TcpStream::connect_timeout(&addr, DEFAULT_CONNECT_TIMEOUT) {
+                stream_opt = Some(s);
+                break;
+            }
+        }
+        let stream = match stream_opt {
+            Some(s) => s,
+            None => return Err(PgError::ConnectFailed),
+        };
+        if stream.set_nodelay(true).is_err()
+            || stream.set_read_timeout(Some(DEFAULT_IO_TIMEOUT)).is_err()
+            || stream.set_write_timeout(Some(DEFAULT_IO_TIMEOUT)).is_err()
+        {
+            return Err(PgError::Io);
+        }
+
+        let mut conn = PgConn {
+            stream,
+            read_buf: Vec::zeroed(READ_BUF_INIT_CAP),
+            read_pos: 0,
+            read_len: 0,
+            write_buf: Vec::with_capacity(WRITE_BUF_INIT_CAP),
+            prepared_mask: 0,
+            backend_pid: 0,
+            backend_secret: 0,
+            healthy: true,
+            terminated: false,
+        };
+        conn.startup_and_auth(config)?;
+        Ok(conn)
+    }
+
+    #[total]
+    pub fn is_healthy(&self) -> bool {
+        self.healthy && !self.terminated
+    }
+
+    #[total]
+    pub fn mark_unhealthy(&mut self) {
+        self.healthy = false;
+    }
+
+    #[total]
+    pub fn has_prepared(&self, bit: u8) -> bool {
+        if bit >= 8 {
+            return false;
+        }
+        (self.prepared_mask & (1u8 << bit)) != 0
+    }
+
+    #[total]
+    pub fn set_prepared(&mut self, bit: u8) {
+        if bit < 8 {
+            self.prepared_mask |= 1u8 << bit;
+        }
+    }
+
+    #[total]
+    pub fn clear_prepared(&mut self, bit: u8) {
+        if bit < 8 {
+            self.prepared_mask &= !(1u8 << bit);
+        }
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn set_io_timeout(&mut self, timeout: Duration) -> Result<(), PgError> {
+        if self.stream.set_read_timeout(Some(timeout)).is_err()
+            || self.stream.set_write_timeout(Some(timeout)).is_err()
+        {
+            self.healthy = false;
+            return Err(PgError::Io);
+        }
+        Ok(())
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn send_write_buf(&mut self) -> Result<(), PgError> {
+        let mut written: usize = 0;
+        let total = self.write_buf.len();
+        while written < total {
+            match self.stream.write(&self.write_buf.as_slice()[written..total]) {
+                Ok(0) => {
+                    self.healthy = false;
+                    return Err(PgError::Io);
+                }
+                Ok(n) => {
+                    written += n;
+                }
+                Err(e) => {
+                    let kind = e.kind();
+                    if kind == ErrorKind::Interrupted {
+                        continue;
+                    }
+                    self.healthy = false;
+                    if kind == ErrorKind::TimedOut || kind == ErrorKind::WouldBlock {
+                        return Err(PgError::Timeout);
+                    }
+                    return Err(PgError::Io);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads the next complete PG v3 backend frame from `read_buf` / socket.
+    /// Reuses `read_buf` across calls and handles arbitrary partial TCP reads.
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn next_frame(&mut self) -> Result<FrameView, PgError> {
+        loop {
+            let avail = self.read_len - self.read_pos;
+            if avail > 0 {
+                let slice = &self.read_buf.as_slice()[self.read_pos..self.read_len];
+                match try_split_frame(slice) {
+                    FrameSplit::Complete {
+                        tag,
+                        payload_start,
+                        payload_end,
+                        next_offset,
+                    } => {
+                        let abs_start = self.read_pos + payload_start;
+                        let abs_end = self.read_pos + payload_end;
+                        self.read_pos += next_offset;
+                        return Ok(FrameView {
+                            tag,
+                            payload_start: abs_start,
+                            payload_end: abs_end,
+                        });
+                    }
+                    FrameSplit::Invalid => {
+                        self.healthy = false;
+                        return Err(PgError::Protocol("invalid backend frame length"));
+                    }
+                    FrameSplit::NeedMore(need) => {
+                        if need > MAX_FRAME_LEN {
+                            self.healthy = false;
+                            return Err(PgError::Protocol("frame exceeds max size"));
+                        }
+                        self.ensure_read_room(need)?;
+                    }
+                }
+            } else {
+                self.read_pos = 0;
+                self.read_len = 0;
+            }
+            self.fill_read_buf()?;
+        }
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn ensure_read_room(&mut self, need: usize) -> Result<(), PgError>
+        ensures {
+            elim result [
+              | Ok _ ↦ self.new.read_len + need ≤ length self.new.read_buf
+              | Err _ ↦ ⊤
+            ]
+        }
+    {
+        let avail = self.read_len - self.read_pos;
+        if self.read_pos > 0 && (self.read_buf.len() - self.read_len < need) {
+            self.read_buf.as_mut_slice().copy_within(self.read_pos..self.read_len, 0);
+            self.read_pos = 0;
+            self.read_len = avail;
+        }
+        let free = self.read_buf.len() - self.read_len;
+        if free < need {
+            if self.read_len > MAX_FRAME_LEN + 1 || need > (MAX_FRAME_LEN + 1) - self.read_len {
+                self.healthy = false;
+                return Err(PgError::Protocol("read buffer limit exceeded"));
+            }
+            let target = self.read_len + if need > READ_CHUNK_SIZE { need } else { READ_CHUNK_SIZE };
+            let capped = if target > MAX_FRAME_LEN + 1 { MAX_FRAME_LEN + 1 } else { target };
+            if self.read_buf.len() < capped {
+                self.read_buf.resize_with(capped, || 0);
+            }
+        }
+        Ok(())
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn fill_read_buf(&mut self) -> Result<(), PgError> {
+        if self.read_len >= self.read_buf.len() {
+            self.ensure_read_room(READ_CHUNK_SIZE)?;
+        }
+        loop {
+            let space = self.read_buf.len() - self.read_len;
+            match self.stream.read(&mut self.read_buf.as_mut_slice()[self.read_len..]) {
+                Ok(0) => {
+                    self.healthy = false;
+                    return Err(PgError::Io);
+                }
+                Ok(n) => {
+                    if n > space {
+                        self.healthy = false;
+                        return Err(PgError::Io);
+                    }
+                    self.read_len += n;
+                    return Ok(());
+                }
+                Err(e) => {
+                    let kind = e.kind();
+                    if kind == ErrorKind::Interrupted {
+                        continue;
+                    }
+                    self.healthy = false;
+                    if kind == ErrorKind::TimedOut || kind == ErrorKind::WouldBlock {
+                        return Err(PgError::Timeout);
+                    }
+                    return Err(PgError::Io);
+                }
+            }
+        }
+    }
+
+    #[total]
+    pub fn frame_payload(&self, frame: FrameView) -> &[u8] {
+        if frame.payload_start <= frame.payload_end && frame.payload_end <= self.read_buf.len() {
+            &self.read_buf.as_slice()[frame.payload_start..frame.payload_end]
+        } else {
+            &[]
+        }
+    }
+
+    /// StartupMessage + Cleartext / MD5 / SCRAM-SHA-256 auth + drain to `ReadyForQuery('I')`.
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn startup_and_auth(&mut self, config: &PgConfig) -> Result<(), PgError> {
+        self.write_buf.clear();
+        if !encode_startup(
+            &mut self.write_buf,
+            config.user.as_slice(),
+            config.database.as_slice(),
+            APP_NAME,
+        ) {
+            self.healthy = false;
+            return Err(PgError::InvalidConfig("startup parameter contains NUL or exceeds max size"));
+        }
+        self.send_write_buf()?;
+
+        let mut phase = AuthPhase::Initial;
+        let mut scram: Option<ScramState> = None;
+        let mut steps: usize = 0;
+
+        loop {
+            if steps >= MAX_AUTH_STEPS * 4 {
+                self.healthy = false;
+                return Err(PgError::AuthFailed("too many startup messages"));
+            }
+            steps += 1;
+            let frame = self.next_frame()?;
+            let tag = frame.tag;
+            if tag == BE_NOTICE || tag == BE_PARAM_STATUS {
+                continue;
+            }
+            if tag == BE_BACKEND_KEY {
+                if let Some((pid, secret)) = parse_backend_key(self.frame_payload(frame)) {
+                    self.backend_pid = pid;
+                    self.backend_secret = secret;
+                    continue;
+                }
+                self.healthy = false;
+                return Err(PgError::Protocol("invalid BackendKeyData"));
+            }
+            if tag == BE_ERROR {
+                let err = parse_error_response(self.frame_payload(frame));
+                self.healthy = false;
+                return Err(PgError::Server(err));
+            }
+            if tag == BE_READY {
+                if phase != AuthPhase::Authenticated {
+                    self.healthy = false;
+                    return Err(PgError::AuthFailed("ReadyForQuery received before authentication"));
+                }
+                match parse_ready_for_query(self.frame_payload(frame)) {
+                    Some(TX_IDLE) => return Ok(()),
+                    _ => {
+                        self.healthy = false;
+                        return Err(PgError::Protocol("unexpected startup transaction status"));
+                    }
+                }
+            }
+            if tag != BE_AUTH {
+                self.healthy = false;
+                return Err(PgError::Protocol("unexpected startup backend frame"));
+            }
+
+            let challenge = match parse_auth_challenge(self.frame_payload(frame)) {
+                Some(c) => c,
+                None => {
+                    self.healthy = false;
+                    return Err(PgError::Protocol("malformed auth challenge"));
+                }
+            };
+            match challenge {
+                AuthChallenge::Ok => {
+                    // Reject AuthenticationOk if SCRAM-SHA-256 has not verified SASLFinal!
+                    if phase != AuthPhase::Initial && phase != AuthPhase::SaslVerified {
+                        self.healthy = false;
+                        return Err(PgError::AuthFailed("server skipped SCRAM SASLFinal"));
+                    }
+                    phase = AuthPhase::Authenticated;
+                }
+                AuthChallenge::Cleartext => {
+                    if phase != AuthPhase::Initial {
+                        self.healthy = false;
+                        return Err(PgError::AuthFailed("unexpected cleartext challenge"));
+                    }
+                    self.write_buf.clear();
+                    if !encode_cleartext_auth(&mut self.write_buf, config.password.as_slice()) {
+                        self.healthy = false;
+                        return Err(PgError::InvalidConfig("password contains NUL or exceeds max size"));
+                    }
+                    self.send_write_buf()?;
+                }
+                AuthChallenge::Md5(salt) => {
+                    if phase != AuthPhase::Initial {
+                        self.healthy = false;
+                        return Err(PgError::AuthFailed("unexpected md5 challenge"));
+                    }
+                    self.write_buf.clear();
+                    if !encode_md5_auth(
+                        &mut self.write_buf,
+                        config.user.as_slice(),
+                        config.password.as_slice(),
+                        &salt,
+                    ) {
+                        self.healthy = false;
+                        return Err(PgError::AuthFailed("failed to encode md5 response"));
+                    }
+                    self.send_write_buf()?;
+                }
+                AuthChallenge::Sasl(mechs) => {
+                    if phase != AuthPhase::Initial {
+                        self.healthy = false;
+                        return Err(PgError::AuthFailed("unexpected SASL challenge"));
+                    }
+                    if !offers_scram_sha256(mechs) {
+                        self.healthy = false;
+                        return Err(PgError::AuthFailed("server did not offer SCRAM-SHA-256"));
+                    }
+                    self.write_buf.clear();
+                    let st = match ScramState::start_initial(&mut self.write_buf) {
+                        Some(s) => s,
+                        None => {
+                            self.healthy = false;
+                            return Err(PgError::AuthFailed("failed to generate SCRAM nonce"));
+                        }
+                    };
+                    scram = Some(st);
+                    phase = AuthPhase::AwaitingSaslContinue;
+                    self.send_write_buf()?;
+                }
+                AuthChallenge::SaslContinue(server_first) => {
+                    if phase != AuthPhase::AwaitingSaslContinue {
+                        self.healthy = false;
+                        return Err(PgError::AuthFailed("unexpected SASLContinue"));
+                    }
+                    let mut st = match scram.take() {
+                        Some(s) => s,
+                        None => {
+                            self.healthy = false;
+                            return Err(PgError::AuthFailed("missing SCRAM state"));
+                        }
+                    };
+                    // Copy server_first out so self.write_buf can be mutated cleanly.
+                    let sf_owned = server_first.to_vec();
+                    self.write_buf.clear();
+                    if !st.handle_continue(sf_owned.as_slice(), config.password.as_slice(), &mut self.write_buf) {
+                        self.healthy = false;
+                        return Err(PgError::AuthFailed("invalid SCRAM server-first-message"));
+                    }
+                    scram = Some(st);
+                    phase = AuthPhase::AwaitingSaslFinal;
+                    self.send_write_buf()?;
+                }
+                AuthChallenge::SaslFinal(server_final) => {
+                    if phase != AuthPhase::AwaitingSaslFinal {
+                        self.healthy = false;
+                        return Err(PgError::AuthFailed("unexpected SASLFinal"));
+                    }
+                    let mut st = match scram.take() {
+                        Some(s) => s,
+                        None => {
+                            self.healthy = false;
+                            return Err(PgError::AuthFailed("missing SCRAM state"));
+                        }
+                    };
+                    if !st.verify_final(server_final) {
+                        self.healthy = false;
+                        return Err(PgError::AuthFailed("SCRAM server signature mismatch"));
+                    }
+                    phase = AuthPhase::SaslVerified; // Accept AuthenticationOk only; no downgrade back to Cleartext/MD5.
+                }
+                AuthChallenge::Unsupported(code) => {
+                    self.healthy = false;
+                    return Err(PgError::UnsupportedAuth(code));
+                }
+            }
+        }
+    }
+
+    /// Writes `[Parse?] + Bind + Execute + Sync` into `write_buf` and sends in ONE `write` loop.
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn pipeline_empty(
+        &mut self,
+        bit: u8,
+        stmt_name: &[u8],
+        sql: &[u8],
+        param_oids: &[u32],
+        result_fmts: &[u16],
+    ) -> Result<(), PgError> {
+        self.write_buf.clear();
+        if !self.has_prepared(bit) {
+            if !encode_parse(&mut self.write_buf, stmt_name, sql, param_oids) {
+                return Err(PgError::InvalidConfig("failed to encode Parse"));
+            }
+        }
+        if !encode_bind_exec_sync_empty(&mut self.write_buf, stmt_name, result_fmts) {
+            return Err(PgError::InvalidConfig("failed to encode Bind/Execute/Sync"));
+        }
+        self.send_write_buf()
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn pipeline_i64(
+        &mut self,
+        bit: u8,
+        stmt_name: &[u8],
+        sql: &[u8],
+        param_oids: &[u32],
+        id: i64,
+        result_fmts: &[u16],
+    ) -> Result<(), PgError> {
+        self.write_buf.clear();
+        if !self.has_prepared(bit) {
+            if !encode_parse(&mut self.write_buf, stmt_name, sql, param_oids) {
+                return Err(PgError::InvalidConfig("failed to encode Parse"));
+            }
+        }
+        if !encode_bind_exec_sync_i64(&mut self.write_buf, stmt_name, id, result_fmts) {
+            return Err(PgError::InvalidConfig("failed to encode Bind/Execute/Sync"));
+        }
+        self.send_write_buf()
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn pipeline_text1(
+        &mut self,
+        bit: u8,
+        stmt_name: &[u8],
+        sql: &[u8],
+        param_oids: &[u32],
+        value: &[u8],
+        result_fmts: &[u16],
+    ) -> Result<(), PgError> {
+        self.write_buf.clear();
+        if !self.has_prepared(bit) {
+            if !encode_parse(&mut self.write_buf, stmt_name, sql, param_oids) {
+                return Err(PgError::InvalidConfig("failed to encode Parse"));
+            }
+        }
+        if !encode_bind_exec_sync_text1(&mut self.write_buf, stmt_name, value, result_fmts) {
+            return Err(PgError::InvalidConfig("failed to encode Bind/Execute/Sync"));
+        }
+        self.send_write_buf()
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn pipeline_insert(
+        &mut self,
+        bit: u8,
+        stmt_name: &[u8],
+        sql: &[u8],
+        param_oids: &[u32],
+        random_key: &[u8],
+        hashed_value: &[u8],
+        default_fallback_url: &[u8],
+        ios_deep_link: Option<&[u8]>,
+        ios_fallback_url: Option<&[u8]>,
+        android_deep_link: Option<&[u8]>,
+        android_fallback_url: Option<&[u8]>,
+        og_title: Option<&[u8]>,
+        og_description: Option<&[u8]>,
+        og_image_url: Option<&[u8]>,
+        webhook_url: Option<&[u8]>,
+        result_fmts: &[u16],
+    ) -> Result<(), PgError> {
+        self.write_buf.clear();
+        if !self.has_prepared(bit) {
+            if !encode_parse(&mut self.write_buf, stmt_name, sql, param_oids) {
+                return Err(PgError::InvalidConfig("failed to encode Parse"));
+            }
+        }
+        if !encode_bind_exec_sync_insert(
+            &mut self.write_buf,
+            stmt_name,
+            random_key,
+            hashed_value,
+            default_fallback_url,
+            ios_deep_link,
+            ios_fallback_url,
+            android_deep_link,
+            android_fallback_url,
+            og_title,
+            og_description,
+            og_image_url,
+            webhook_url,
+            result_fmts,
+        ) {
+            return Err(PgError::InvalidConfig("failed to encode insert Bind/Execute/Sync"));
+        }
+        self.send_write_buf()
+    }
+
+    /// Reads an optional single `DataRow` response, ALWAYS draining through `ReadyForQuery ('Z')`
+    /// even after `ErrorResponse ('E')` or protocol errors so connection state stays clean.
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn read_optional_row(&mut self, stmt_bit: u8) -> Result<Option<Vec<u8>>, PgError> {
+        let mut row_bytes: Option<Vec<u8>> = None;
+        let mut server_err: Option<PgErrorFields> = None;
+        let mut proto_err: Option<&'static str> = None;
+
+        loop {
+            let frame = self.next_frame()?;
+            let tag = frame.tag;
+            if tag == BE_PARSE_OK {
+                self.set_prepared(stmt_bit);
+            } else if tag == BE_BIND_OK || tag == BE_ROW_DESC || tag == BE_NO_DATA
+                || tag == BE_CMD_COMPLETE || tag == BE_EMPTY_QUERY || tag == BE_NOTICE
+                || tag == BE_PARAM_STATUS
+            {
+                // Expected control/metadata frames.
+            } else if tag == BE_DATA_ROW {
+                if row_bytes.is_none() && server_err.is_none() && proto_err.is_none() {
+                    row_bytes = Some(self.frame_payload(frame).to_vec());
+                } else if server_err.is_none() {
+                    proto_err = Some("expected at most one DataRow");
+                }
+            } else if tag == BE_ERROR {
+                let info = parse_error_response(self.frame_payload(frame));
+                if info.is_invalid_statement() {
+                    self.clear_prepared(stmt_bit);
+                }
+                if info.is_fatal_connection() {
+                    self.healthy = false;
+                }
+                server_err = Some(info);
+            } else if tag == BE_READY {
+                match parse_ready_for_query(self.frame_payload(frame)) {
+                    Some(TX_IDLE) => {}
+                    _ => {
+                        self.healthy = false;
+                        return Err(PgError::Protocol("connection left outside idle tx state"));
+                    }
+                }
+                if let Some(err) = server_err {
+                    return Err(PgError::Server(err));
+                }
+                if let Some(msg) = proto_err {
+                    self.healthy = false;
+                    return Err(PgError::Protocol(msg));
+                }
+                return Ok(row_bytes);
+            } else {
+                self.healthy = false;
+                return Err(PgError::Protocol("unexpected query backend frame"));
+            }
+        }
+    }
+
+    /// Sends a compile-time static Simple Query (`'Q'`) and drains through `ReadyForQuery ('Z')`.
+    /// NEVER pass untrusted/caller strings to this method!
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn exec_static_simple_query(&mut self, sql: &[u8]) -> Result<Option<Vec<u8>>, PgError> {
+        self.write_buf.clear();
+        if !encode_simple_query(&mut self.write_buf, sql) {
+            return Err(PgError::InvalidConfig("invalid static SQL query"));
+        }
+        self.send_write_buf()?;
+
+        let mut first_row: Option<Vec<u8>> = None;
+        let mut server_err: Option<PgErrorFields> = None;
+
+        loop {
+            let frame = self.next_frame()?;
+            let tag = frame.tag;
+            if tag == BE_ROW_DESC || tag == BE_CMD_COMPLETE || tag == BE_EMPTY_QUERY
+                || tag == BE_NOTICE || tag == BE_PARAM_STATUS
+            {
+                // Expected frames.
+            } else if tag == BE_DATA_ROW {
+                if first_row.is_none() && server_err.is_none() {
+                    first_row = Some(self.frame_payload(frame).to_vec());
+                }
+            } else if tag == BE_ERROR {
+                let info = parse_error_response(self.frame_payload(frame));
+                if info.is_fatal_connection() {
+                    self.healthy = false;
+                }
+                server_err = Some(info);
+            } else if tag == BE_READY {
+                match parse_ready_for_query(self.frame_payload(frame)) {
+                    Some(TX_IDLE) => {}
+                    _ => {
+                        self.healthy = false;
+                        return Err(PgError::Protocol("connection left outside idle tx state"));
+                    }
+                }
+                if let Some(err) = server_err {
+                    return Err(PgError::Server(err));
+                }
+                return Ok(first_row);
+            } else {
+                self.healthy = false;
+                return Err(PgError::Protocol("unexpected simple query backend frame"));
+            }
+        }
+    }
+
+    /// Best-effort graceful `Terminate ('X')`.
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn terminate(&mut self) {
+        if self.terminated {
+            return;
+        }
+        self.terminated = true;
+        self.healthy = false;
+        self.write_buf.clear();
+        encode_terminate(&mut self.write_buf);
+        let _ = self.stream.write(self.write_buf.as_slice());
+    }
+}

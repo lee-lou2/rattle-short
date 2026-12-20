@@ -1,0 +1,150 @@
+// Copyright 2026 url-shortener-rattle
+// SPDX-License-Identifier: Apache-2.0
+
+//! Total, zero-allocation HTTP route classifier matching `url-shortener/src/handlers.rs`.
+//!
+//! Routes:
+//! - `GET`/`HEAD` `/`           -> `Index`
+//! - `GET`/`HEAD` `/health`     -> `Health`
+//! - `GET`/`HEAD` `/ready`      -> `Ready`
+//! - `POST` `/v1/urls`          -> `CreateUrl`
+//! - `GET`/`HEAD` `/{key}`      -> `Redirect` (single non-empty segment)
+//! - `OPTIONS` (when CORS on)   -> `CorsPreflight`
+//! - Known path, wrong method   -> `MethodNotAllowed` (`405`)
+//! - Everything else            -> `NotFound` (`404`)
+
+use crate::parser::{Method, Span};
+
+static PATH_HEALTH: &[u8] = b"/health";
+static PATH_READY: &[u8] = b"/ready";
+static PATH_CREATE_URL: &[u8] = b"/v1/urls";
+static PATH_PROOFS: &[u8] = b"/.well-known/rattle-proofs.json";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RouteAction {
+    Index { is_head: bool },
+    Health { is_head: bool },
+    Ready { is_head: bool },
+    Proofs { is_head: bool },
+    CreateUrl,
+    Redirect { key_start: usize, key_len: usize, is_head: bool },
+    CorsPreflight,
+    MethodNotAllowed,
+    NotFound,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MatchedPath {
+    Index,
+    Health,
+    Ready,
+    Proofs,
+    CreateUrl,
+    ShortKeyCandidate,
+    NotFound,
+}
+
+/// Checks whether `path` has a single non-empty segment (starts with `/` and
+/// contains no second `/`).
+#[total]
+fn is_single_segment(path: &[u8]) -> bool
+    ensures { result ≡ specs.is_single_segment path.now }
+{
+    if path.len() < 2 || path[0] != b'/' {
+        return false;
+    }
+    let mut i = 1;
+    while i < path.len() {
+        if path[i] == b'/' {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[total]
+fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[total]
+fn classify_path(path: &[u8]) -> MatchedPath {
+    let n = path.len();
+    if n == 1 && path[0] == b'/' {
+        MatchedPath::Index
+    } else if n == 7 && bytes_eq(path, PATH_HEALTH) {
+        MatchedPath::Health
+    } else if n == 6 && bytes_eq(path, PATH_READY) {
+        MatchedPath::Ready
+    } else if n == 8 && bytes_eq(path, PATH_CREATE_URL) {
+        MatchedPath::CreateUrl
+    } else if n == 31 && bytes_eq(path, PATH_PROOFS) {
+        MatchedPath::Proofs
+    } else if is_single_segment(path) {
+        MatchedPath::ShortKeyCandidate
+    } else {
+        MatchedPath::NotFound
+    }
+}
+
+/// Classifies `(method, path_span)` against `buf` with 100% Axum fallback parity.
+#[total]
+pub fn route_request(
+    method: Method,
+    buf: &[u8],
+    path_span: Span,
+    cors_enabled: bool,
+) -> RouteAction
+    requires { path_span.start + path_span.len ≤ length buf.now }
+{
+    if method == Method::Options && cors_enabled {
+        return RouteAction::CorsPreflight;
+    }
+    let path = buf.split_at(path_span.start).1.split_at(path_span.len).0;
+    let is_get = method == Method::Get;
+    let is_head = method == Method::Head;
+    let is_read = is_get || is_head;
+
+    match classify_path(path) {
+        MatchedPath::Index => {
+            if is_read { RouteAction::Index { is_head } } else { RouteAction::MethodNotAllowed }
+        }
+        MatchedPath::Health => {
+            if is_read { RouteAction::Health { is_head } } else { RouteAction::MethodNotAllowed }
+        }
+        MatchedPath::Ready => {
+            if is_read { RouteAction::Ready { is_head } } else { RouteAction::MethodNotAllowed }
+        }
+        MatchedPath::Proofs => {
+            if is_read { RouteAction::Proofs { is_head } } else { RouteAction::MethodNotAllowed }
+        }
+        MatchedPath::CreateUrl => {
+            if method == Method::Post { RouteAction::CreateUrl } else { RouteAction::MethodNotAllowed }
+        }
+        MatchedPath::ShortKeyCandidate => {
+            if is_read && path_span.len >= 2 {
+                RouteAction::Redirect {
+                    key_start: path_span.start + 1,
+                    key_len: path_span.len - 1,
+                    is_head,
+                }
+            } else if is_read {
+                RouteAction::NotFound
+            } else {
+                RouteAction::MethodNotAllowed
+            }
+        }
+        MatchedPath::NotFound => RouteAction::NotFound,
+    }
+}

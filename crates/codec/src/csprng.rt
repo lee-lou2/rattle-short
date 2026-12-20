@@ -1,0 +1,75 @@
+//! Linux `getrandom(2)` CSPRNG wrapper — the ONLY unconfined module in `crates/codec`.
+//!
+//! `specs/Allows.antt` restricts this module strictly to `calls_named [ "getrandom" ]`.
+//! All other modules in `crates/codec` are `no_more` (`#![total]`, zero syscalls).
+
+use std::os::linux;
+
+use crate::base64::base64_encode_18;
+use crate::short_key::select_base62_byte;
+
+const EINTR: isize = -4;
+
+/// Fills `out` with cryptographically secure random bytes from Linux `getrandom(2)` (`flags = 0`).
+/// Retries `EINTR` and short reads; returns `false` (fail-closed) on any other syscall error.
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn try_fill_random(out: &mut [u8]) -> bool {
+    let total = out.len();
+    let mut filled: usize = 0;
+    while filled < total {
+        let rest = out.split_at_mut(filled).1;
+        let rc = linux::getrandom(rest, 0);
+        if rc > 0 {
+            let n = rc as usize;
+            if n > total - filled {
+                return false;
+            }
+            filled += n;
+        } else if rc != EINTR {
+            return false;
+        }
+    }
+    true
+}
+
+/// Generates a 4-char ASCII alphanumeric `random_key` with zero modulo bias.
+/// Uses rejection sampling (`b < 248 = 62 * 4`) over 16-byte `getrandom` batches
+/// (completes in 1 syscall with probability `> 1 - 10^-18`).
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn try_generate_random_key() -> Option<[u8; 4]> {
+    let mut out = [0u8; 4];
+    let mut produced: usize = 0;
+    let mut batch = [0u8; 16];
+
+    while produced < 4 {
+        if !try_fill_random(&mut batch) {
+            return None;
+        }
+        let mut i: usize = 0;
+        while i < 16 && produced < 4 {
+            if let Some(ch) = select_base62_byte(batch[i]) {
+                out[produced] = ch;
+                produced += 1;
+            }
+            i += 1;
+        }
+    }
+    Some(out)
+}
+
+/// Generates a 24-byte printable ASCII SCRAM-SHA-256 client nonce from 18 CSPRNG bytes
+/// (144 bits of entropy, zero `'='` padding, zero `','` — satisfies RFC 5802 §5.1).
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn try_generate_scram_nonce() -> Option<[u8; 24]> {
+    let mut raw = [0u8; 18];
+    if !try_fill_random(&mut raw) {
+        return None;
+    }
+    Some(base64_encode_18(&raw))
+}

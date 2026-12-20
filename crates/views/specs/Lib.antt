@@ -1,0 +1,11 @@
+mod specs {𝓁} where
+
+pub mod Allows
+pub mod Html
+pub mod Json
+pub mod Csp
+
+pub use Rattle.core.specs.Text.Utf8 as utf8
+pub use Rattle.views.specs.Html as html
+pub use Rattle.views.specs.Json as json
+pub use Rattle.views.specs.Csp as csp

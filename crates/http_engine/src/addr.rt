@@ -1,0 +1,37 @@
+// Copyright 2026 url-shortener-rattle
+// SPDX-License-Identifier: Apache-2.0
+
+//! Total, zero-allocation decoder from Linux `sockaddr_in` / `sockaddr_in6`
+//! kernel buffers (filled by `accept4`) into `Option<std::net::IpAddr>`.
+
+use core::slice::copy_chunk_at;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+const AF_INET: u16 = 2;
+const AF_INET6: u16 = 10;
+
+/// Extracts the direct TCP peer IP address from a 128-byte kernel `sockaddr`
+/// buffer and its 4-byte little-endian `socklen_t` output.
+#[total]
+pub fn decode_peer_ip(buf: &[u8; 128], len_bytes: [u8; 4]) -> Option<IpAddr> {
+    let raw_len = u32::from_le_bytes(len_bytes) as usize;
+    let avail = if raw_len <= 128 { raw_len } else { 128 };
+    if avail < 2 {
+        return None;
+    }
+    let family = u16::from_le_bytes([buf[0], buf[1]]);
+    if family == AF_INET {
+        if avail < 8 {
+            return None;
+        }
+        Some(IpAddr::V4(Ipv4Addr::from_octets([buf[4], buf[5], buf[6], buf[7]])))
+    } else if family == AF_INET6 {
+        if avail < 24 {
+            return None;
+        }
+        let octets: [u8; 16] = copy_chunk_at(buf.as_slice(), 8);
+        Some(IpAddr::V6(Ipv6Addr::from_octets(octets)))
+    } else {
+        None
+    }
+}

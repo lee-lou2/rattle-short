@@ -1,0 +1,158 @@
+from RattleGenerated.Prelude use ThisTarget
+mod UrlValidate ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from Rattle.security.specs.UrlValidate use
+    AllSegBounds, MAX_URL_BYTES, count_scalars, has_ctrl_bytes, has_forbidden_scheme,
+    is_http_or_https, is_safe_deep_link, is_safe_text, is_safe_web_url,
+    no_ctrl_bytes, no_nul_bytes
+from Rattle.core.specs.Text.Char use is_ascii_control
+from RattleGenerated.Prelude use
+    Bool, List, [], cond, eqb, false, leb, length, not, take, true, ℕ,
+    ◌&&◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use get_elem?
+from std.Option use some
+from std.Path use ap, refl
+
+-- === Helpers used by `default_tactic` ===
+
+pub take-all : {A : Type 0} (xs : List A) → take (length xs) xs ≡ xs
+take-all [] = refl
+take-all (x ∷ xs) = ap (λ rest. x ∷ rest) (take-all xs)
+
+pub take-ge : {A : Type 0} (xs : List A) (n : ℕ) → length xs ≤ n → take n xs ≡ xs
+take-ge [] zero _ = refl
+take-ge (_ ∷ _) zero h = absurd (grind only h)
+take-ge [] (suc _) _ = refl
+take-ge (x ∷ xs) (suc n) h = ap (λ rest. x ∷ rest) (take-ge xs n (grind only h))
+
+pub count-scalars-append-one :
+    (xs : List ℕ) (b : ℕ)
+    → count_scalars (xs ++ [ b ])
+      ≡ cond (eqb (b / 64) 2) (count_scalars xs) (count_scalars xs + 1)
+count-scalars-append-one [] b = grind_qf
+count-scalars-append-one (x ∷ xs) b = grind_qf (count-scalars-append-one xs b)
+
+pub all-seg-bounds-push :
+    (xs : List (ℕ × ℕ)) (p : ℕ × ℕ) (lim : ℕ)
+    → AllSegBounds xs lim → p.0 ≤ p.1 → p.1 ≤ lim → AllSegBounds (xs ++ [ p ]) lim
+all-seg-bounds-push [] _ _ _ h1 h2 = (h1, h2, tt)
+all-seg-bounds-push (_ ∷ xs) p lim hx h1 h2 =
+    (hx.0, hx.1, all-seg-bounds-push xs p lim hx.2 h1 h2)
+
+pub all-seg-bounds-take :
+    (xs : List (ℕ × ℕ)) (n lim : ℕ) → AllSegBounds xs lim → AllSegBounds (take n xs) lim
+all-seg-bounds-take _ zero _ _ = tt
+all-seg-bounds-take [] (suc _) _ _ = tt
+all-seg-bounds-take (_ ∷ xs) (suc n) lim hx =
+    (hx.0, hx.1, all-seg-bounds-take xs n lim hx.2)
+
+pub all-seg-bounds-get :
+    (xs : List (ℕ × ℕ)) (i lim : ℕ) (p : ℕ × ℕ)
+    → AllSegBounds xs lim → get_elem? xs i ≡ some p → (p.0 ≤ p.1) × (p.1 ≤ lim)
+all-seg-bounds-get [] _ _ _ _ found = absurd (grind only found)
+all-seg-bounds-get (_ ∷ _) zero _ _ hx found = grind only (hx, found)
+all-seg-bounds-get (_ ∷ xs) (suc i) lim p hx found =
+    all-seg-bounds-get xs i lim p hx.2 found
+
+-- === Control-byte & CRLF / NUL exclusion theorems ===
+
+pub safe_web_url-no-ctrl : (bs : List ℕ) → is_safe_web_url bs ≡ true → no_ctrl_bytes bs ≡ true
+safe_web_url-no-ctrl bs h = grind_qf h
+
+pub safe_web_url-has-no-crlf :
+    (bs : List ℕ) → is_safe_web_url bs ≡ true → has_ctrl_bytes bs ≡ false
+safe_web_url-has-no-crlf bs h = grind_qf h
+
+pub safe_web_url-scheme :
+    (bs : List ℕ) → is_safe_web_url bs ≡ true → is_http_or_https bs ≡ true
+safe_web_url-scheme bs h = grind_qf h
+
+pub safe_web_url-len-bound :
+    (bs : List ℕ) → is_safe_web_url bs ≡ true → (1 ≤ length bs) × (length bs ≤ MAX_URL_BYTES)
+safe_web_url-len-bound bs h = grind_qf h
+
+-- Explicit CRLF / NUL / tab rejection witnesses.
+pub rejects-cr : is_ascii_control 13 ≡ true
+rejects-cr = refl
+
+pub rejects-lf : is_ascii_control 10 ≡ true
+rejects-lf = refl
+
+pub rejects-nul : is_ascii_control 0 ≡ true
+rejects-nul = refl
+
+pub rejects-tab : is_ascii_control 9 ≡ true
+rejects-tab = refl
+
+pub rejects-del : is_ascii_control 127 ≡ true
+rejects-del = refl
+
+pub web_url-rejects-crlf-example :
+    is_safe_web_url [ 104, 116, 116, 112, 115, 58, 47, 47, 101, 46, 99, 13, 10 ] ≡ false
+web_url-rejects-crlf-example = refl
+
+pub web_url-rejects-ftp-scheme :
+    is_safe_web_url [ 102, 116, 112, 58, 47, 47, 101, 46, 99, 47 ] ≡ false
+web_url-rejects-ftp-scheme = refl
+
+pub web_url-accepts-https-example :
+    is_safe_web_url [ 104, 116, 116, 112, 115, 58, 47, 47, 101, 46, 99, 47 ] ≡ true
+web_url-accepts-https-example = refl
+
+-- === Deep-link 6-scheme exclusion theorems ===
+
+pub safe_deep_link-no-ctrl : (bs : List ℕ) → is_safe_deep_link bs ≡ true → no_ctrl_bytes bs ≡ true
+safe_deep_link-no-ctrl bs h = grind_qf h
+
+pub safe_deep_link-no-forbidden :
+    (bs : List ℕ) → is_safe_deep_link bs ≡ true → has_forbidden_scheme bs ≡ false
+safe_deep_link-no-forbidden bs h = grind_qf h
+
+pub deep_link-blocks-javascript :
+    is_safe_deep_link [ 106, 97, 118, 97, 115, 99, 114, 105, 112, 116, 58, 48 ] ≡ false
+deep_link-blocks-javascript = refl
+
+pub deep_link-blocks-javascript-mixed-case :
+    is_safe_deep_link [ 74, 97, 118, 97, 83, 99, 114, 105, 112, 116, 58, 48 ] ≡ false
+deep_link-blocks-javascript-mixed-case = refl
+
+pub deep_link-blocks-data :
+    is_safe_deep_link [ 100, 97, 116, 97, 58, 120 ] ≡ false
+deep_link-blocks-data = refl
+
+pub deep_link-blocks-vbscript :
+    is_safe_deep_link [ 118, 98, 115, 99, 114, 105, 112, 116, 58, 48 ] ≡ false
+deep_link-blocks-vbscript = refl
+
+pub deep_link-blocks-file :
+    is_safe_deep_link [ 102, 105, 108, 101, 58, 47, 47, 47, 97 ] ≡ false
+deep_link-blocks-file = refl
+
+pub deep_link-blocks-blob :
+    is_safe_deep_link [ 98, 108, 111, 98, 58, 120 ] ≡ false
+deep_link-blocks-blob = refl
+
+pub deep_link-blocks-about :
+    is_safe_deep_link [ 97, 98, 111, 117, 116, 58, 98, 108, 97, 110, 107 ] ≡ false
+deep_link-blocks-about = refl
+
+-- Anti-vacuity positive witness: custom app scheme accepted.
+pub deep_link-allows-myapp :
+    is_safe_deep_link [ 109, 121, 97, 112, 112, 58, 111, 112, 101, 110 ] ≡ true
+deep_link-allows-myapp = refl
+
+-- === OG text NUL & scalar-count bounds ===
+
+pub safe_text-no-nul : (m : ℕ) (bs : List ℕ) → is_safe_text m bs ≡ true → no_nul_bytes bs ≡ true
+safe_text-no-nul m bs h = grind_qf h
+
+pub safe_text-count-bound :
+    (m : ℕ) (bs : List ℕ) → is_safe_text m bs ≡ true → count_scalars bs ≤ m
+safe_text-count-bound m bs h = grind_qf h
+
+pub text-rejects-nul : is_safe_text 200 [ 97, 0, 98 ] ≡ false
+text-rejects-nul = refl
+
+pub text-counts-multibyte-utf8 : count_scalars [ 0xed, 0x95, 0x9c, 0x61 ] ≡ 2
+text-counts-multibyte-utf8 = refl

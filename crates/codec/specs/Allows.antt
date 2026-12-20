@@ -1,0 +1,18 @@
+-- Strict least-privilege capability policy for `crates/codec`.
+-- All 7 pure modules (`short_key`, `hex`, `base64`, `sha256`, `hmac`, `pbkdf2`, `md5`)
+-- are strictly `no_more`: zero syscalls, zero panics, zero heap aborts.
+-- Only `csprng` may call Linux `getrandom(2)`.
+-- Unit tests in `src/tests.rt` are allowed `assert!` / `assert_eq!`.
+
+mod Allows {𝓁} where
+from Prim.Native.String use String
+from RattleDescriptions.Mode {𝓁} use Allowance, no_more, unrestricted
+from RattleGenerated.Prelude.Allowed {𝓁} use calls_named
+from std.List use List, [], ◌∷◌
+
+abbrev pub allowances : List (String × Allowance)
+allowances = [
+  ("", no_more),
+  ("csprng", calls_named [ "getrandom" ]),
+  ("tests", unrestricted),
+]

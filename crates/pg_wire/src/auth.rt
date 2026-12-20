@@ -1,0 +1,488 @@
+//! PostgreSQL wire protocol v3 authentication: Cleartext, MD5, and SCRAM-SHA-256.
+//!
+//! Pure validation, attribute parsing, and cryptographic message assembly are `#[total]`
+//! and reuse `crates/codec` (single audited `getrandom` site in `codec::csprng`).
+//!
+//! Security invariants:
+//! - Only `"SCRAM-SHA-256"` is selected; `"SCRAM-SHA-256-PLUS"` is never chosen without TLS.
+//! - Rejects mandatory `m=` extensions, duplicate attributes, empty/invalid Base64 salts,
+//!   non-prefix or equal-length server nonces, and iteration counts outside `1..=1_000_000`.
+//! - Verifies `SASLFinal` server signature in constant time via `codec::hmac::ct_eq_32`.
+//! - Non-ASCII passwords are not SASLprep-normalized (RFC 4013); ASCII passwords are exact.
+
+use codec::base64::{base64_decode, base64_encode_32};
+use codec::csprng::try_generate_scram_nonce;
+use codec::hmac::{HmacSha256, ct_eq_32, hmac_sha256, xor_32};
+use codec::md5::pg_md5_password;
+use codec::pbkdf2::pbkdf2_hmac_sha256;
+use codec::sha256::sha256;
+
+use crate::protocol::{
+    encode_password, encode_sasl_initial, encode_sasl_response, find_cstring_end,
+    parse_decimal_u32, read_u32_be_at,
+};
+
+pub const AUTH_OK: u32 = 0;
+pub const AUTH_CLEARTEXT: u32 = 3;
+pub const AUTH_MD5: u32 = 5;
+pub const AUTH_SASL: u32 = 10;
+pub const AUTH_SASL_CONTINUE: u32 = 11;
+pub const AUTH_SASL_FINAL: u32 = 12;
+
+pub const MAX_SCRAM_ITERS: u32 = 1_000_000;
+pub const MAX_SCRAM_SALT_LEN: usize = 256;
+pub const SCRAM_CLIENT_NONCE_LEN: usize = 24;
+pub const SCRAM_PROOF_B64_LEN: usize = 44;
+
+static SCRAM_MECH: &[u8] = b"SCRAM-SHA-256";
+static SCRAM_GS2: &[u8] = b"n,,";
+static SCRAM_CLIENT_FIRST_PREFIX: &[u8] = b"n=,r=";
+static SCRAM_CLIENT_FINAL_PREFIX: &[u8] = b"c=biws,r=";
+static SCRAM_CLIENT_KEY_LABEL: &[u8] = b"Client Key";
+static SCRAM_SERVER_KEY_LABEL: &[u8] = b"Server Key";
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum AuthChallenge<'a> {
+    Ok,
+    Cleartext,
+    Md5([u8; 4]),
+    Sasl(&'a [u8]),
+    SaslContinue(&'a [u8]),
+    SaslFinal(&'a [u8]),
+    Unsupported(u32),
+}
+
+#[total]
+pub fn parse_auth_challenge(payload: &[u8]) -> Option<AuthChallenge<'_>> {
+    let code = read_u32_be_at(payload, 0)?;
+    let rest = &payload[4..];
+    if code == AUTH_OK {
+        if rest.is_empty() { Some(AuthChallenge::Ok) } else { None }
+    } else if code == AUTH_CLEARTEXT {
+        if rest.is_empty() { Some(AuthChallenge::Cleartext) } else { None }
+    } else if code == AUTH_MD5 {
+        if rest.len() == 4 {
+            Some(AuthChallenge::Md5([rest[0], rest[1], rest[2], rest[3]]))
+        } else {
+            None
+        }
+    } else if code == AUTH_SASL {
+        Some(AuthChallenge::Sasl(rest))
+    } else if code == AUTH_SASL_CONTINUE {
+        Some(AuthChallenge::SaslContinue(rest))
+    } else if code == AUTH_SASL_FINAL {
+        Some(AuthChallenge::SaslFinal(rest))
+    } else {
+        Some(AuthChallenge::Unsupported(code))
+    }
+}
+
+/// Returns `true` iff the NUL-terminated mechanism list contains exact `"SCRAM-SHA-256"`.
+/// Explicitly does NOT match `"SCRAM-SHA-256-PLUS"`.
+#[total]
+pub fn offers_scram_sha256(mechanisms: &[u8]) -> bool {
+    let mut pos = 0;
+    while pos < mechanisms.len() {
+        let (end, next) = match find_cstring_end(mechanisms, pos) {
+            Some(p) => p,
+            None => return false,
+        };
+        if end == pos {
+            return false;
+        }
+        if &mechanisms[pos..end] == SCRAM_MECH {
+            return true;
+        }
+        pos = next;
+    }
+    false
+}
+
+// ---- Pure #[total] SCRAM-SHA-256 Attribute Validation & Parsers ----
+
+#[total]
+#[inline]
+pub fn is_scram_nonce_byte(b: u8) -> bool
+    ensures { result ≡ specs.is_scram_nonce_byte b }
+{
+    b > 0x20 && b <= 0x7e && b != b','
+}
+
+#[total]
+pub fn all_scram_nonce_bytes(bytes: &[u8]) -> bool
+    ensures { result ≡ specs.all_scram_nonce_bytes bytes.now }
+{
+    let mut i = 0;
+    while i < bytes.len() {
+        if !is_scram_nonce_byte(bytes[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct ScramServerFirst {
+    pub nonce_start: usize,
+    pub nonce_end: usize,
+    pub salt_start: usize,
+    pub salt_end: usize,
+    pub iterations: u32,
+}
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct ScramServerFinal {
+    pub sig_start: usize,
+    pub sig_end: usize,
+}
+
+#[total]
+fn bytes_start_with(haystack: &[u8], prefix: &[u8]) -> bool {
+    if haystack.len() < prefix.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < prefix.len() {
+        if haystack[i] != prefix[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Strictly parses SCRAM `server-first-message` (`r=<nonce>,s=<salt_b64>,i=<iters>`).
+/// Guarantees:
+/// - `nonce` starts with `client_nonce`, is strictly longer, and has only RFC 5802 nonce bytes.
+/// - `salt` span is non-empty (caller also validates strict Base64 into bounded buffer).
+/// - `1 <= iterations <= MAX_SCRAM_ITERS` (`1_000_000`).
+/// - Rejects `m=` mandatory extensions, duplicate `r`/`s`/`i`, and malformed `k=v` pairs.
+#[total]
+pub fn parse_scram_server_first(
+    msg: &[u8],
+    client_nonce: &[u8],
+) -> Option<ScramServerFirst>
+    ensures bounds {
+        elim result [
+          | Some sf ↦
+              (sf.nonce_start ≤ sf.nonce_end)
+              × (sf.nonce_end ≤ length msg.now)
+              × (length client_nonce.now < sf.nonce_end - sf.nonce_start)
+              × (sf.salt_start < sf.salt_end)
+              × (sf.salt_end ≤ length msg.now)
+              × specs.ValidScramIters sf.iterations
+          | None ↦ ⊤
+        ]
+    }
+{
+    if msg.is_empty() {
+        return None;
+    }
+    let mut has_r = false;
+    let mut has_s = false;
+    let mut has_i = false;
+    let mut nonce_start: usize = 0;
+    let mut nonce_end: usize = 0;
+    let mut salt_start: usize = 0;
+    let mut salt_end: usize = 0;
+    let mut iterations: u32 = 0;
+
+    let mut pos: usize = 0;
+    'attr: loop {
+        let mut comma = pos;
+        'comma: while comma < msg.len() && msg[comma] != b',' {
+            comma += 1;
+        }
+        // Each attribute must be at least "k=v" (len >= 3) with '=' at index pos + 1.
+        if comma - pos < 2 || msg[pos + 1] != b'=' {
+            return None;
+        }
+        let key = msg[pos];
+        let val_start = pos + 2;
+        let val_end = comma;
+        if val_start >= val_end {
+            return None;
+        }
+        if key == b'm' {
+            // RFC 5802 §5.1: mandatory extension must be rejected.
+            return None;
+        } else if key == b'r' {
+            if has_r {
+                return None;
+            }
+            let nonce = &msg[val_start..val_end];
+            if nonce.len() <= client_nonce.len()
+                || !bytes_start_with(nonce, client_nonce)
+                || !all_scram_nonce_bytes(nonce)
+            {
+                return None;
+            }
+            nonce_start = val_start;
+            nonce_end = val_end;
+            has_r = true;
+        } else if key == b's' {
+            if has_s {
+                return None;
+            }
+            salt_start = val_start;
+            salt_end = val_end;
+            has_s = true;
+        } else if key == b'i' {
+            if has_i {
+                return None;
+            }
+            let parsed = parse_decimal_u32(&msg[val_start..val_end])?;
+            if parsed == 0 || parsed > MAX_SCRAM_ITERS {
+                return None;
+            }
+            iterations = parsed;
+            has_i = true;
+        } else if key < b'a' || key > b'z' {
+            // RFC 5802 attr-name is strictly ALPHA; reject non-lowercase extensions.
+            if key < b'A' || key > b'Z' {
+                return None;
+            }
+        }
+
+        if comma == msg.len() {
+            break;
+        }
+        pos = comma + 1;
+        if pos == msg.len() {
+            // Trailing comma means empty attribute.
+            return None;
+        }
+    }
+
+    if !has_r || !has_s || !has_i {
+        return None;
+    }
+    Some(ScramServerFirst {
+        nonce_start,
+        nonce_end,
+        salt_start,
+        salt_end,
+        iterations,
+    })
+}
+
+/// Strictly parses SCRAM `server-final-message` (`v=<base64_server_sig>`).
+/// Rejects `e=` errors, `m=` mandatory extensions, missing/duplicate `v=`, and empty values.
+#[total]
+pub fn parse_scram_server_final(msg: &[u8]) -> Option<ScramServerFinal>
+    ensures bounds {
+        elim result [
+          | Some sf ↦ (sf.sig_start < sf.sig_end) × (sf.sig_end ≤ length msg.now)
+          | None ↦ ⊤
+        ]
+    }
+{
+    if msg.is_empty() {
+        return None;
+    }
+    let mut has_v = false;
+    let mut sig_start: usize = 0;
+    let mut sig_end: usize = 0;
+    let mut pos: usize = 0;
+    'attr: loop {
+        let mut comma = pos;
+        'comma: while comma < msg.len() && msg[comma] != b',' {
+            comma += 1;
+        }
+        if comma - pos < 2 || msg[pos + 1] != b'=' {
+            return None;
+        }
+        let key = msg[pos];
+        let val_start = pos + 2;
+        let val_end = comma;
+        if val_start >= val_end {
+            return None;
+        }
+        if key == b'e' || key == b'm' {
+            return None;
+        } else if key == b'v' {
+            if has_v {
+                return None;
+            }
+            sig_start = val_start;
+            sig_end = val_end;
+            has_v = true;
+        }
+        if comma == msg.len() {
+            break;
+        }
+        pos = comma + 1;
+        if pos == msg.len() {
+            return None;
+        }
+    }
+    if !has_v {
+        return None;
+    }
+    Some(ScramServerFinal { sig_start, sig_end })
+}
+
+#[total]
+fn zero_32(buf: &mut [u8; 32]) {
+    let mut i = 0;
+    while i < 32 {
+        buf[i] = 0;
+        i += 1;
+    }
+}
+
+// ---- SCRAM-SHA-256 Handshake State & Response Builders ----
+
+#[derive(Drop)]
+pub struct ScramState {
+    client_nonce: [u8; SCRAM_CLIENT_NONCE_LEN],
+    expected_server_sig: [u8; 32],
+    has_expected_sig: bool,
+}
+
+impl ScramState {
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn start_initial(out: &mut Vec<u8>) -> Option<ScramState> {
+        let nonce = try_generate_scram_nonce()?;
+        let mut client_first: [u8; 32] = [0; 32]; // "n,,n=,r=" (8) + 24 nonce = 32 bytes
+        let mut i = 0;
+        while i < SCRAM_GS2.len() {
+            client_first[i] = SCRAM_GS2[i];
+            i += 1;
+        }
+        let mut j = 0;
+        while j < SCRAM_CLIENT_FIRST_PREFIX.len() {
+            client_first[3 + j] = SCRAM_CLIENT_FIRST_PREFIX[j];
+            j += 1;
+        }
+        let mut k = 0;
+        while k < SCRAM_CLIENT_NONCE_LEN {
+            client_first[8 + k] = nonce[k];
+            k += 1;
+        }
+        if !encode_sasl_initial(out, SCRAM_MECH, &client_first) {
+            return None;
+        }
+        Some(ScramState {
+            client_nonce: nonce,
+            expected_server_sig: [0; 32],
+            has_expected_sig: false,
+        })
+    }
+
+    /// Processes `AuthenticationSASLContinue (11)` and writes `SASLResponse` into `out`.
+    #[total]
+    pub fn handle_continue(
+        &mut self,
+        server_first: &[u8],
+        password: &[u8],
+        out: &mut Vec<u8>,
+    ) -> bool {
+        let parsed = match parse_scram_server_first(server_first, &self.client_nonce) {
+            Some(p) => p,
+            None => return false,
+        };
+        let mut salt_buf: [u8; MAX_SCRAM_SALT_LEN] = [0; MAX_SCRAM_SALT_LEN];
+        let salt_len = match base64_decode(&server_first[parsed.salt_start..parsed.salt_end], &mut salt_buf) {
+            Some(n) if n > 0 && n <= MAX_SCRAM_SALT_LEN => n,
+            _ => return false,
+        };
+        let mut salted_password = match pbkdf2_hmac_sha256(
+            password,
+            &salt_buf[..salt_len],
+            parsed.iterations,
+        ) {
+            Some(k) => k,
+            None => return false,
+        };
+
+        let mut client_key = hmac_sha256(&salted_password, SCRAM_CLIENT_KEY_LABEL);
+        let mut stored_key = sha256(&client_key);
+        let mut server_key = hmac_sha256(&salted_password, SCRAM_SERVER_KEY_LABEL);
+        let combined_nonce = &server_first[parsed.nonce_start..parsed.nonce_end];
+
+        // Stream AuthMessage = client_first_bare + "," + server_first + ",c=biws,r=" + combined_nonce
+        // Zero concat heap allocation!
+        let mut c_hmac = HmacSha256::new(&stored_key);
+        c_hmac.update(SCRAM_CLIENT_FIRST_PREFIX);
+        c_hmac.update(&self.client_nonce);
+        c_hmac.update(b",");
+        c_hmac.update(server_first);
+        c_hmac.update(b",");
+        c_hmac.update(SCRAM_CLIENT_FINAL_PREFIX);
+        c_hmac.update(combined_nonce);
+        let mut client_sig = c_hmac.finalize();
+
+        let mut s_hmac = HmacSha256::new(&server_key);
+        s_hmac.update(SCRAM_CLIENT_FIRST_PREFIX);
+        s_hmac.update(&self.client_nonce);
+        s_hmac.update(b",");
+        s_hmac.update(server_first);
+        s_hmac.update(b",");
+        s_hmac.update(SCRAM_CLIENT_FINAL_PREFIX);
+        s_hmac.update(combined_nonce);
+        self.expected_server_sig = s_hmac.finalize();
+        self.has_expected_sig = true;
+
+        let mut proof = xor_32(&client_key, &client_sig);
+        let proof_b64: [u8; SCRAM_PROOF_B64_LEN] = base64_encode_32(&proof);
+
+        // Best-effort clearing of transient key material.
+        zero_32(&mut salted_password);
+        zero_32(&mut client_key);
+        zero_32(&mut stored_key);
+        zero_32(&mut server_key);
+        zero_32(&mut client_sig);
+        zero_32(&mut proof);
+
+        let mut final_msg = Vec::with_capacity(
+            SCRAM_CLIENT_FINAL_PREFIX.len() + combined_nonce.len() + 3 + SCRAM_PROOF_B64_LEN,
+        );
+        final_msg.extend_from_bytes(SCRAM_CLIENT_FINAL_PREFIX);
+        final_msg.extend_from_bytes(combined_nonce);
+        final_msg.extend_from_bytes(b",p=");
+        final_msg.extend_from_bytes(&proof_b64);
+
+        encode_sasl_response(out, final_msg.as_slice())
+    }
+
+    /// Processes `AuthenticationSASLFinal (12)` and checks server signature in constant time.
+    #[total]
+    pub fn verify_final(&mut self, server_final: &[u8]) -> bool {
+        if !self.has_expected_sig {
+            return false;
+        }
+        let parsed = match parse_scram_server_final(server_final) {
+            Some(p) => p,
+            None => {
+                zero_32(&mut self.expected_server_sig);
+                self.has_expected_sig = false;
+                return false;
+            }
+        };
+        let mut decoded_sig: [u8; 32] = [0; 32];
+        let ok = match base64_decode(&server_final[parsed.sig_start..parsed.sig_end], &mut decoded_sig) {
+            Some(32) => ct_eq_32(&decoded_sig, &self.expected_server_sig),
+            _ => false,
+        };
+        zero_32(&mut self.expected_server_sig);
+        self.has_expected_sig = false;
+        ok
+    }
+}
+
+/// Encodes PostgreSQL cleartext password message (`'p'`).
+#[total]
+pub fn encode_cleartext_auth(out: &mut Vec<u8>, password: &[u8]) -> bool {
+    encode_password(out, password)
+}
+
+/// Encodes PostgreSQL MD5 password message (`'p'`, `"md5" + hex(md5(hex(md5(password || user)) || salt))`).
+#[total]
+pub fn encode_md5_auth(out: &mut Vec<u8>, user: &[u8], password: &[u8], salt: &[u8; 4]) -> bool {
+    let secret = pg_md5_password(user, password, salt);
+    encode_password(out, &secret)
+}

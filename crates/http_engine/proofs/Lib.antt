@@ -1,0 +1,166 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from Rattle.http_engine.specs use
+    all_decimal_digits, contains_sublist, has_nosniff, is_decimal_digit, is_header_byte_safe,
+    is_header_value_safe, is_single_segment, no_slash, starts_with_bytes
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, length-set, lengths,
+    replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- Inductive lemmas for byte-slice predicates.
+pub safe_header_append : (xs ys : List ℕ) →
+    is_header_value_safe (xs ++ ys) ≡ (is_header_value_safe xs && is_header_value_safe ys)
+unfolding is_header_value_safe
+safe_header_append [] ys = refl
+safe_header_append (x ∷ xs) ys = grind (safe_header_append xs ys)
+
+pub all_digits_append : (xs ys : List ℕ) →
+    all_decimal_digits (xs ++ ys) ≡ (all_decimal_digits xs && all_decimal_digits ys)
+unfolding all_decimal_digits
+all_digits_append [] ys = refl
+all_digits_append (x ∷ xs) ys = grind (all_digits_append xs ys)
+
+pub no_slash_append : (xs ys : List ℕ) →
+    no_slash (xs ++ ys) ≡ (no_slash xs && no_slash ys)
+unfolding no_slash
+no_slash_append [] ys = refl
+no_slash_append (x ∷ xs) ys = grind (no_slash_append xs ys)
+
+pub starts_with_append_right : (needle xs ys : List ℕ) →
+    starts_with_bytes needle xs ≡ true → starts_with_bytes needle (xs ++ ys) ≡ true
+unfolding starts_with_bytes
+starts_with_append_right [] _ _ _ = refl
+starts_with_append_right (_ ∷ _) [] _ h = grind h
+starts_with_append_right (p ∷ ps) (x ∷ xs) ys h = grind (starts_with_append_right ps xs ys (grind h))
+
+pub contains_sublist_append_left : (needle xs ys : List ℕ) →
+    contains_sublist needle xs ≡ true → contains_sublist needle (xs ++ ys) ≡ true
+unfolding contains_sublist
+contains_sublist_append_left [] _ _ _ = refl
+contains_sublist_append_left (_ ∷ _) [] _ h = grind h
+contains_sublist_append_left (n ∷ ns) (x ∷ xs) ys h =
+    grind (starts_with_append_right (n ∷ ns) (x ∷ xs) ys, contains_sublist_append_left (n ∷ ns) xs ys, h)
+
+pub contains_sublist_append_right : (needle xs ys : List ℕ) →
+    contains_sublist needle ys ≡ true → contains_sublist needle (xs ++ ys) ≡ true
+unfolding contains_sublist
+contains_sublist_append_right [] _ _ _ = refl
+contains_sublist_append_right (_ ∷ _) [] _ h = h
+contains_sublist_append_right (n ∷ ns) (x ∷ xs) ys h =
+    grind (contains_sublist_append_right (n ∷ ns) xs ys h)
+
+pub take_full : (xs : List ℕ) (n : ℕ) → length xs ≤ n → take n xs ≡ xs
+take_full [] zero _ = refl
+take_full [] (suc _) _ = refl
+take_full (_ ∷ _) zero h = absurd (omega only h)
+take_full (x ∷ xs) (suc n) h = ap (λ ys. x ∷ ys) (take_full xs n (omega only h))
+
+pub drop1_append_take : (xs : List ℕ) (i x : ℕ) → 1 ≤ i → i < length xs →
+    drop 1 (take i xs ++ [ x ]) ≡ drop 1 (take i xs) ++ [ x ]
+drop1_append_take [] _ _ hi hlt = absurd (omega only (hi, hlt))
+drop1_append_take (_ ∷ _) zero _ hi _ = absurd (omega only hi)
+drop1_append_take (_ ∷ _) (suc _) _ _ _ = refl
+
+pub all_digits_take_step : (xs : List ℕ) (i x : ℕ) →
+    get_elem? xs i ≡ Some x → 48 ≤ x → x ≤ 57 →
+    all_decimal_digits (take i xs) ≡ true →
+    all_decimal_digits (take (i + 1) xs) ≡ true
+unfolding all_decimal_digits is_decimal_digit
+all_digits_take_step xs i x found lo hi prev =
+    let step : take (i + 1) xs ≡ take i xs ++ [ x ] = take_next xs i {x = x} found in
+    let tail_ok : all_decimal_digits [ x ] ≡ true = grind only (lo, hi) in
+    subst (λ ys. all_decimal_digits ys ≡ true) (sym step)
+      (grind (all_digits_append (take i xs) [ x ], prev, tail_ok))
+
+pub safe_header_take_step : (xs : List ℕ) (i x : ℕ) →
+    get_elem? xs i ≡ Some x → x ≢ 13 → x ≢ 10 → x ≢ 0 →
+    is_header_value_safe (take i xs) ≡ true →
+    is_header_value_safe (take (i + 1) xs) ≡ true
+unfolding is_header_value_safe is_header_byte_safe
+safe_header_take_step xs i x found ne13 ne10 ne0 prev =
+    let step : take (i + 1) xs ≡ take i xs ++ [ x ] = take_next xs i {x = x} found in
+    let tail_ok : is_header_value_safe [ x ] ≡ true = grind only (ne13, ne10, ne0) in
+    subst (λ ys. is_header_value_safe ys ≡ true) (sym step)
+      (grind (safe_header_append (take i xs) [ x ], prev, tail_ok))
+
+pub take_eq_step : (a b : List ℕ) (i x : ℕ) →
+    get_elem? a i ≡ Some x → get_elem? b i ≡ Some x →
+    take i a ≡ take i b →
+    take (i + 1) a ≡ take (i + 1) b
+take_eq_step a b i x fa fb prev =
+    let sa : take (i + 1) a ≡ take i a ++ [ x ] = take_next a i {x = x} fa in
+    let sb : take (i + 1) b ≡ take i b ++ [ x ] = take_next b i {x = x} fb in
+    sa ∙ ap (λ ys. ys ++ [ x ]) prev ∙ sym sb
+
+pub no_slash_take_step : (xs : List ℕ) (i x : ℕ) →
+    1 ≤ i → i < length xs →
+    get_elem? xs i ≡ Some x → x ≢ 47 →
+    no_slash (drop 1 (take i xs)) ≡ true →
+    no_slash (drop 1 (take (i + 1) xs)) ≡ true
+unfolding no_slash
+no_slash_take_step xs i x hi hlt found ne47 prev =
+    let step : take (i + 1) xs ≡ take i xs ++ [ x ] = take_next xs i {x = x} found in
+    let dstep : drop 1 (take (i + 1) xs) ≡ drop 1 (take i xs) ++ [ x ] =
+        ap (drop 1) step ∙ drop1_append_take xs i x hi hlt in
+    let tail_ok : no_slash [ x ] ≡ true = grind only ne47 in
+    subst (λ ys. no_slash ys ≡ true) (sym dstep)
+      (grind (no_slash_append (drop 1 (take i xs)) [ x ], prev, tail_ok))
+
+pub no_slash_at_slash_false : (xs : List ℕ) (j : ℕ) →
+    get_elem? xs j ≡ Some 47 → no_slash xs ≡ false
+unfolding no_slash
+no_slash_at_slash_false [] _ found = absurd (grind only found)
+no_slash_at_slash_false (x ∷ _) zero found =
+    let eq : x ≡ 47 = grind only found in
+    grind only eq
+no_slash_at_slash_false (_ ∷ rest) (suc j) found =
+    grind (no_slash_at_slash_false rest j found)
+
+pub is_single_segment_slash_false : (xs : List ℕ) (i : ℕ) →
+    1 ≤ i → get_elem? xs i ≡ Some 47 → is_single_segment xs ≡ false
+unfolding is_single_segment no_slash
+is_single_segment_slash_false [] _ _ _ = refl
+is_single_segment_slash_false (_ ∷ []) _ _ _ = refl
+is_single_segment_slash_false (_ ∷ _ ∷ _) zero hi _ = absurd (omega only hi)
+is_single_segment_slash_false (_ ∷ x ∷ rest) (suc zero) _ found =
+    let eq : x ≡ 47 = grind only found in
+    grind only eq
+is_single_segment_slash_false (_ ∷ _ ∷ rest) (suc (suc k)) _ found =
+    grind (no_slash_at_slash_false rest k found)
+
+pub is_single_segment_done : (xs : List ℕ) (i : ℕ) →
+    2 ≤ length xs → length xs ≤ i →
+    get_elem? xs 0 ≡ Some 47 →
+    no_slash (drop 1 (take i xs)) ≡ true →
+    is_single_segment xs ≡ true
+unfolding is_single_segment no_slash
+is_single_segment_done [] _ hlen _ _ _ = absurd (omega only hlen)
+is_single_segment_done (_ ∷ []) _ hlen _ _ _ = absurd (omega only hlen)
+is_single_segment_done (h ∷ x ∷ rest) i _ hge h0 hns =
+    let eq0 : h ≡ 47 = grind only h0 in
+    let tf : take i (h ∷ x ∷ rest) ≡ h ∷ x ∷ rest = take_full (h ∷ x ∷ rest) i hge in
+    let ns_xr : no_slash (x ∷ rest) ≡ true =
+        subst (λ ys. no_slash (drop 1 ys) ≡ true) tf hns in
+    grind only (eq0, ns_xr)
+
+pub ruleset default_tactic = (
+    auto, append-nil, append_assoc, length-set, take_next,
+    safe_header_append, all_digits_append, no_slash_append,
+    starts_with_append_right, contains_sublist_append_left, contains_sublist_append_right,
+    take_full, drop1_append_take, all_digits_take_step, safe_header_take_step,
+    take_eq_step, no_slash_take_step, no_slash_at_slash_false,
+    is_single_segment_slash_false, is_single_segment_done
+)

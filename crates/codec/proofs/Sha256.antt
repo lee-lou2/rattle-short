@@ -1,0 +1,1110 @@
+-- Formal AnTT theorems for SHA-256 padding, compression, CRLF normalization, v2 dedupe framing injectivity,
+-- and streaming composition (`crates/codec/src/sha256.rt`).
+-- Zero holes, zero axioms, zero `proved = False`.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Sha256 {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use bit_and, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.codec.crate.contracts {𝓁} use sha256-SHA256_IV-value, sha256-SHA256_K-value
+from Rattle.codec.crate.needs {𝓁} use
+    sha256-compress-expand-init-goal,
+    sha256-compress-expand-preserved-goal,
+    sha256-compress-load-preserved-goal,
+    sha256-compress-returns-goal,
+    sha256-compress-rounds-init-goal,
+    sha256-compress-rounds-preserved-goal,
+    sha256-dedupe_hash_v2-returns-goal,
+    sha256-impl-Sha256-finalize-pad_hi-init-goal,
+    sha256-impl-Sha256-finalize-pad_hi-preserved-goal,
+    sha256-impl-Sha256-finalize-pad_lo-init-goal,
+    sha256-impl-Sha256-finalize-pad_lo-preserved-goal,
+    sha256-impl-Sha256-finalize-returns-goal,
+    sha256-impl-Sha256-finalize-write_len-init-goal,
+    sha256-impl-Sha256-finalize-write_len-preserved-goal,
+    sha256-impl-Sha256-finalize-write_out-preserved-goal,
+    sha256-impl-Sha256-update-copy-preserved-goal,
+    sha256-impl-Sha256-update-feed-preserved-goal,
+    sha256-impl-Sha256-update-returns-goal,
+    sha256-impl-Sha256-update_byte-returns-goal,
+    sha256-sha256-returns-goal,
+    sha256-sha256_crlf_normalized_b64-norm-preserved-goal,
+    sha256-sha256_crlf_normalized_b64-returns-goal
+from Rattle.codec.specs.Base64 use b64_encode_spec
+from Rattle.codec.specs.Sha256 use
+    OptionalBytes, Sha256Core, Sha256Holds, U32_MOD, U64_MOD, add32, add_words8,
+    dedupe_frame_field, dedupe_frame_fields, dedupe_frame_v2, dedupe_hash_v2_spec,
+    extend_schedule, load_be32_words, normalize_crlf, normalize_crlf_go, not32, rotr32,
+    sha256_big_s0, sha256_big_s1, sha256_ch, sha256_compress, sha256_digest, sha256_iv,
+    sha256_k, sha256_maj, sha256_pad, sha256_pad_zeros, sha256_process_fuel, sha256_round,
+    sha256_rounds, sha256_schedule, sha256_small_s0, sha256_small_s1, unwrap_opt_ref,
+    words_to_be_bytes
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next, take_next, written_next
+from Rattle.core.specs.Numbers.Bits use big_endian, little_endian, of_big_endian
+from RattleGenerated.Prelude use ⊤
+from native.Bool use eq_of_all_below, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.Decide use dec_lt
+from native.List use
+    drop, drop-append_of_le, drop-drop, drop-set-add, drop_of_length-le, ext_get_or, get_elem?,
+    get_elem?-eq-get_or, get_or, get_or-append, get_or-append_right, get_or-drop,
+    get_or-replicate, get_or-set-ne, get_or-set_same, get_or-take, length, length-append,
+    length-take_of_le, lengths, replicate, set, take, take-append-drop, take-append_of_le,
+    take-length, take-replicate, take-set_of_le
+from native.Nat use mod-add-mod, mod-eq_of_lt, mod-mul-mod, suc-add, zero-add
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none as None, some as Some
+from std.Path use Path, ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+cond_true : {P Q : Type 0} {b : Bool} → b ≡ true → cond b P Q → P
+cond_true {P} {Q} p h = subst (λ x. cond x P Q) p h
+
+cond_false : {P Q : Type 0} {b : Bool} → b ≡ false → cond b P Q → Q
+cond_false {P} {Q} p h = subst (λ x. cond x P Q) p h
+
+to_cond_true : {P Q : Type 0} {b : Bool} → b ≡ true → P → cond b P Q
+to_cond_true {P} {Q} p h = subst (λ x. cond x P Q) (sym p) h
+
+to_cond_false : {P Q : Type 0} {b : Bool} → b ≡ false → Q → cond b P Q
+to_cond_false {P} {Q} p h = subst (λ x. cond x P Q) (sym p) h
+
+take_nil : (n : ℕ) → Path (List ℕ) (take n []) []
+take_nil zero = refl
+take_nil (suc _) = refl
+
+drop_nil : (n : ℕ) → Path (List ℕ) (drop n []) []
+drop_nil zero = refl
+drop_nil (suc _) = refl
+
+take_add : (a b : ℕ) (xs : List ℕ) → take (a + b) xs ≡ take a xs ++ take b (drop a xs)
+take_add zero b xs = ap (λ n. take n xs) (zero-add b)
+take_add (suc a) b [] =
+    take_nil (suc a + b)
+    ∙ sym (ap (λ xs. xs ++ take b (drop (suc a) [])) (take_nil (suc a))
+           ∙ ap (λ ys. take b ys) (drop_nil (suc a))
+           ∙ take_nil b)
+take_add (suc a) b (x ∷ xs) =
+    ap (λ n. take n (x ∷ xs)) (suc-add a b)
+    ∙ ap (λ ys. x ∷ ys) (take_add a b xs)
+
+take4_drop :
+    (xs : List ℕ) (off a b c d : ℕ)
+    → get_elem? xs off ≡ Some a → get_elem? xs (off + 1) ≡ Some b
+    → get_elem? xs (off + 2) ≡ Some c → get_elem? xs (off + 3) ≡ Some d
+    → take 4 (drop off xs) ≡ [ a, b, c, d ]
+take4_drop xs off a b c d e0 e1 e2 e3 =
+    let p1 : (off + 1) + 1 ≡ off + 2 = omega in
+    let p2 : (off + 2) + 1 ≡ off + 3 = omega in
+    ap (take 4) (drop_next xs off e0)
+    ∙ ap (λ ys. a ∷ take 3 ys) (drop_next xs (off + 1) e1)
+    ∙ ap (λ ys. a ∷ b ∷ take 2 ys) (ap (λ m. drop m xs) p1 ∙ drop_next xs (off + 2) e2)
+    ∙ ap (λ ys. a ∷ b ∷ c ∷ take 1 ys) (ap (λ m. drop m xs) p2 ∙ drop_next xs (off + 3) e3)
+
+get_elem?_drop :
+    (xs : List ℕ) (m i b : ℕ)
+    → m + i < length xs
+    → get_elem? xs (m + i) ≡ Some b
+    → get_elem? (drop m xs) i ≡ Some b
+get_elem?_drop xs m i b hlt e =
+    let h_d : i < length (drop m xs) = omega (hlt, lengths) in
+    let e1 = get_elem?-eq-get_or xs 0 {n = m + i} hlt in
+    let e2 = get_elem?-eq-get_or (drop m xs) 0 {n = i} h_d in
+    e2 ∙ ap Some (get_or-drop m xs i 0 ∙ grind only (e, e1))
+
+add32_assoc : (x y z : ℕ) → ((x + y) % U32_MOD + z) % U32_MOD ≡ (x + (y + z) % U32_MOD) % U32_MOD
+add32_assoc x y z =
+    let a1 : ((x + y) % U32_MOD + z) % U32_MOD ≡ (x + y + z) % U32_MOD = mod-add-mod (x + y) U32_MOD z in
+    let a2 : (x + (y + z) % U32_MOD) % U32_MOD ≡ ((y + z) % U32_MOD + x) % U32_MOD = ap (λ n. n % U32_MOD) omega in
+    let a3 : ((y + z) % U32_MOD + x) % U32_MOD ≡ (y + z + x) % U32_MOD = mod-add-mod (y + z) U32_MOD x in
+    let a4 : (x + y + z) % U32_MOD ≡ (y + z + x) % U32_MOD = ap (λ n. n % U32_MOD) omega in
+    a1 ∙ a4 ∙ sym (a2 ∙ a3)
+
+pub sha256_pad_aligned : (msg : List ℕ) → length (sha256_pad msg) % 64 ≡ 0
+unfolding sha256_pad sha256_pad_zeros
+sha256_pad_aligned msg = omega (lengths)
+
+pub sha256_iv_eq_spec : sha256-SHA256_IV-value ≡ sha256_iv
+unfolding sha256_iv
+sha256_iv_eq_spec = refl
+
+pub sha256_k_eq_spec : (i : ℕ) → i < 64 → get_or sha256-SHA256_K-value i 0 ≡ get_or sha256_k i 0
+unfolding sha256_k
+sha256_k_eq_spec = eq_of_all_below 64 _ (λ i. get_or sha256_k i 0) refl
+
+pub sha256_process_append :
+    (k1 k2 : ℕ) (st p1 p2 : List ℕ)
+    → length p1 ≡ k1 * 64
+    → length p2 ≡ k2 * 64
+    → sha256_process_fuel (k1 + k2) st (p1 ++ p2)
+      ≡ sha256_process_fuel k2 (sha256_process_fuel k1 st p1) p2
+unfolding sha256_process_fuel
+sha256_process_append zero k2 st [] p2 _ _ =
+    ap (λ n. sha256_process_fuel n st p2) (zero-add k2)
+sha256_process_append zero k2 st (_ ∷ _) _ len _ = absurd (omega len)
+sha256_process_append (suc k1) k2 st p1 p2 len1 len2 =
+    let sk : suc k1 + k2 ≡ suc (k1 + k2) = suc-add k1 k2 in
+    let h_ge : 64 ≤ length p1 = omega len1 in
+    let f1 : ltb (length (p1 ++ p2)) 64 ≡ false =
+      (ltb-eq-false_iff (length (p1 ++ p2)) 64).1 (omega (h_ge, lengths)) in
+    let f2 : ltb (length p1) 64 ≡ false = (ltb-eq-false_iff (length p1) 64).1 h_ge in
+    let ht : take 64 (p1 ++ p2) ≡ take 64 p1 = take-append_of_le 64 p1 p2 h_ge in
+    let hd : drop 64 (p1 ++ p2) ≡ drop 64 p1 ++ p2 = drop-append_of_le 64 p1 p2 h_ge in
+    let len_d : length (drop 64 p1) ≡ k1 * 64 = omega (len1, lengths) in
+    let ih = sha256_process_append k1 k2 (sha256_compress st (take 64 p1)) (drop 64 p1) p2 len_d len2 in
+    let rhs_step : sha256_process_fuel k2 (cond (ltb (length p1) 64) st (sha256_process_fuel k1 (sha256_compress st (take 64 p1)) (drop 64 p1))) p2
+                   ≡ sha256_process_fuel k2 (sha256_process_fuel k1 (sha256_compress st (take 64 p1)) (drop 64 p1)) p2 =
+      ap (λ x. sha256_process_fuel k2 x p2)
+         (subst (λ b. cond b st (sha256_process_fuel k1 (sha256_compress st (take 64 p1)) (drop 64 p1))
+                      ≡ sha256_process_fuel k1 (sha256_compress st (take 64 p1)) (drop 64 p1)) (sym f2) refl) in
+    ap (λ n. sha256_process_fuel n st (p1 ++ p2)) sk
+    ∙ subst (λ b. cond b st (sha256_process_fuel (k1 + k2) (sha256_compress st (take 64 (p1 ++ p2))) (drop 64 (p1 ++ p2)))
+                  ≡ sha256_process_fuel (k1 + k2) (sha256_compress st (take 64 p1)) (drop 64 p1 ++ p2)) (sym f1)
+        (ap (λ blk. sha256_process_fuel (k1 + k2) (sha256_compress st blk) (drop 64 (p1 ++ p2))) ht
+         ∙ ap (sha256_process_fuel (k1 + k2) (sha256_compress st (take 64 p1))) hd)
+    ∙ ih
+    ∙ sym rhs_step
+
+pub sha256_process_snoc :
+    (k : ℕ) (st pfx blk : List ℕ)
+    → length pfx ≡ k * 64
+    → length blk ≡ 64
+    → sha256_process_fuel (suc k) st (pfx ++ blk)
+      ≡ sha256_compress (sha256_process_fuel k st pfx) blk
+unfolding sha256_process_fuel
+sha256_process_snoc k st pfx blk lp lb =
+    let sk : suc k ≡ k + 1 = omega in
+    let st' = sha256_process_fuel k st pfx in
+    let f : ltb (length blk) 64 ≡ false =
+      (ltb-eq-false_iff (length blk) 64).1 (omega lb) in
+    let tail : cond (ltb (length blk) 64) st' (sha256_compress st' (take 64 blk))
+               ≡ sha256_compress st' blk =
+      subst (λ b. cond b st' (sha256_compress st' (take 64 blk)) ≡ sha256_compress st' blk)
+        (sym f)
+        (ap (sha256_compress st') (ap (λ n. take n blk) (sym lb) ∙ take-length blk)) in
+    ap (λ n. sha256_process_fuel n st (pfx ++ blk)) sk
+    ∙ sha256_process_append k 1 st pfx blk lp (omega lb)
+    ∙ tail
+
+load_be32_words_snoc :
+    (i : ℕ) (bs : List ℕ)
+    → i * 4 + 4 ≤ length bs
+    → load_be32_words (suc i) bs
+      ≡ load_be32_words i bs ++ [ of_big_endian (take 4 (drop (i * 4) bs)) ]
+unfolding load_be32_words
+load_be32_words_snoc zero bs _ = refl
+load_be32_words_snoc (suc i) bs h =
+    let ieq : 4 + i * 4 ≡ suc i * 4 = omega in
+    let deq : drop (i * 4) (drop 4 bs) ≡ drop (suc i * 4) bs =
+      drop-drop (i * 4) 4 bs ∙ ap (λ n. drop n bs) ieq in
+    ap (λ r. of_big_endian (take 4 bs) ∷ r)
+       (load_be32_words_snoc i (drop 4 bs) (omega (h, lengths))
+        ∙ ap (λ xs. load_be32_words i (drop 4 bs) ++ [ of_big_endian (take 4 xs) ]) deq)
+
+pub words_to_be_bytes_append :
+    (xs ys : List ℕ) → words_to_be_bytes (xs ++ ys) ≡ words_to_be_bytes xs ++ words_to_be_bytes ys
+unfolding words_to_be_bytes
+words_to_be_bytes_append [] ys = refl
+words_to_be_bytes_append (w ∷ xs) ys =
+    ap (λ r. big_endian 4 w ++ r) (words_to_be_bytes_append xs ys)
+    ∙ sym (append_assoc (big_endian 4 w) (words_to_be_bytes xs) (words_to_be_bytes ys))
+
+sha256_core_append_lt64 :
+    (st blk : List ℕ) (blen : ℕ) (s extra : List ℕ) (blk' : List ℕ)
+    → Sha256Core st blk blen s
+    → blen + length extra < 64
+    → take blen blk' ≡ take blen blk
+    → take (length extra) (drop blen blk') ≡ extra
+    → Sha256Core st blk' (blen + length extra) (s ++ extra)
+sha256_core_append_lt64 st blk blen s extra blk' core hlt hkeep hcopy =
+    let full = length s / 64 * 64 in
+    let hfull_le : full ≤ length s = omega core.0 in
+    let full_eq : length (s ++ extra) / 64 * 64 ≡ full = omega (core.0, hlt, lengths) in
+    let div_eq : length (s ++ extra) / 64 ≡ length s / 64 = omega (core.0, hlt, lengths) in
+    let tail_eq : take (blen + length extra) blk' ≡ drop (length (s ++ extra) / 64 * 64) (s ++ extra) =
+      take_add blen (length extra) blk'
+      ∙ ap (λ xs. xs ++ take (length extra) (drop blen blk')) hkeep
+      ∙ ap (λ ys. take blen blk ++ ys) hcopy
+      ∙ ap (λ xs. xs ++ extra) core.1
+      ∙ sym (drop-append_of_le full s extra hfull_le)
+      ∙ ap (λ n. drop n (s ++ extra)) (sym full_eq) in
+    let pfx_eq : take full s ≡ take (length (s ++ extra) / 64 * 64) (s ++ extra) =
+      sym (take-append_of_le full s extra hfull_le)
+      ∙ ap (λ n. take n (s ++ extra)) (sym full_eq) in
+    (omega (core.0, hlt, lengths),
+     tail_eq,
+     core.2
+     ∙ ap (sha256_process_fuel (length s / 64) sha256_iv) pfx_eq
+     ∙ ap (λ n. sha256_process_fuel n sha256_iv (take (length (s ++ extra) / 64 * 64) (s ++ extra))) (sym div_eq))
+
+sha256_core_append_eq64 :
+    (st blk : List ℕ) (blen : ℕ) (s extra : List ℕ) (blk' : List ℕ)
+    → length blk' ≡ 64
+    → Sha256Core st blk blen s
+    → blen + length extra ≡ 64
+    → take blen blk' ≡ take blen blk
+    → take (length extra) (drop blen blk') ≡ extra
+    → Sha256Core (sha256_compress st blk') blk' 0 (s ++ extra)
+sha256_core_append_eq64 st blk blen s extra blk' lb core heq hkeep hcopy =
+    let k = length s / 64 in
+    let full = k * 64 in
+    let pfx = take full s in
+    let blk_split : take blen blk' ++ take (length extra) (drop blen blk') ≡ blk' =
+      sym (take_add blen (length extra) blk')
+      ∙ ap (λ n. take n blk') (heq ∙ sym lb)
+      ∙ take-length blk' in
+    let s_eq : s ++ extra ≡ pfx ++ blk' =
+      ap (λ xs. xs ++ extra) (sym (take-append-drop full s))
+      ∙ append_assoc pfx (drop full s) extra
+      ∙ ap (λ ys. pfx ++ (ys ++ extra)) (sym core.1)
+      ∙ ap (λ ys. pfx ++ ys) (ap (λ xs. xs ++ extra) (sym hkeep) ∙ ap (λ xs. take blen blk' ++ xs) (sym hcopy) ∙ blk_split) in
+    let div_eq : length (s ++ extra) / 64 ≡ suc k = omega (core.0, heq, lengths) in
+    let full_eq : length (s ++ extra) / 64 * 64 ≡ length (s ++ extra) = omega (core.0, heq, lengths) in
+    (omega (core.0, heq, lengths),
+     sym (ap (λ n. drop n (s ++ extra)) full_eq ∙ drop_of_length-le (s ++ extra) omega),
+     ap (λ st0. sha256_compress st0 blk') core.2
+     ∙ sym (sha256_process_snoc k sha256_iv pfx blk' (omega (core.0, lengths)) lb)
+     ∙ ap (sha256_process_fuel (suc k) sha256_iv) (sym s_eq ∙ sym (take-length (s ++ extra)) ∙ ap (λ n. take n (s ++ extra)) (sym full_eq))
+     ∙ ap (λ n. sha256_process_fuel n sha256_iv (take (length (s ++ extra) / 64 * 64) (s ++ extra))) (sym div_eq))
+
+pub little_endian4_injective :
+    (a b : ℕ) → a < U32_MOD → b < U32_MOD → little_endian 4 a ≡ little_endian 4 b → a ≡ b
+unfolding U32_MOD little_endian
+little_endian4_injective a b ha hb eq = grind_qf (ha, hb, eq)
+
+abbrev pub OptFitsU32 : OptionalBytes → Type 0
+OptFitsU32 None = ⊤
+OptFitsU32 (Some bs) = length bs < U32_MOD
+
+abbrev pub AllOptFitU32 : List OptionalBytes → Type 0
+AllOptFitU32 [] = ⊤
+AllOptFitU32 (f ∷ rest) = OptFitsU32 f × AllOptFitU32 rest
+
+take_eq_append :
+    (xs ys t1 t2 : List ℕ) → length xs ≡ length ys → xs ++ t1 ≡ ys ++ t2 → (xs ≡ ys) × (t1 ≡ t2)
+take_eq_append [] [] t1 t2 _ eq = (refl, eq)
+take_eq_append (x ∷ xs) (y ∷ ys) t1 t2 len eq =
+    let ih = take_eq_append xs ys t1 t2 (omega len) (grind_qf eq) in
+    (grind_qf (eq, ih.0), ih.1)
+take_eq_append _ _ _ _ len _ = absurd (omega len)
+
+-- Prefix-freeness of a single dedupe v2 field:
+-- covers `None` (`[0]`) vs `Some []` (`[1, 0, 0, 0, 0]`) AND cross-field shifts!
+pub dedupe_frame_field_prefix_free :
+    (f1 f2 : OptionalBytes) (t1 t2 : List ℕ)
+    → OptFitsU32 f1
+    → OptFitsU32 f2
+    → dedupe_frame_field f1 ++ t1 ≡ dedupe_frame_field f2 ++ t2
+    → (f1 ≡ f2) × (t1 ≡ t2)
+unfolding dedupe_frame_field
+dedupe_frame_field_prefix_free None None t1 t2 _ _ eq = (refl, grind_qf eq)
+dedupe_frame_field_prefix_free None (Some _) _ _ _ _ eq = absurd (grind_qf eq)
+dedupe_frame_field_prefix_free (Some _) None _ _ _ _ eq = absurd (grind_qf eq)
+dedupe_frame_field_prefix_free (Some b1) (Some b2) t1 t2 h1 h2 eq =
+    let eq_tail : little_endian 4 (length b1) ++ (b1 ++ t1) ≡ little_endian 4 (length b2) ++ (b2 ++ t2) =
+      grind only (append_assoc, eq) in
+    let hdr = take_eq_append (little_endian 4 (length b1)) (little_endian 4 (length b2)) (b1 ++ t1) (b2 ++ t2)
+                (omega lengths) eq_tail in
+    let len_eq : length b1 ≡ length b2 = little_endian4_injective (length b1) (length b2) h1 h2 hdr.0 in
+    let body = take_eq_append b1 b2 t1 t2 len_eq hdr.1 in
+    (ap Some body.0, body.1)
+
+dedupe_frame_fields_injective :
+    (fs1 fs2 : List OptionalBytes)
+    → length fs1 ≡ length fs2
+    → AllOptFitU32 fs1
+    → AllOptFitU32 fs2
+    → dedupe_frame_fields fs1 ≡ dedupe_frame_fields fs2
+    → fs1 ≡ fs2
+unfolding dedupe_frame_fields
+dedupe_frame_fields_injective [] [] _ _ _ _ = refl
+dedupe_frame_fields_injective (f1 ∷ r1) (f2 ∷ r2) len h1 h2 eq =
+    let step = dedupe_frame_field_prefix_free f1 f2 (dedupe_frame_fields r1) (dedupe_frame_fields r2) h1.0 h2.0 eq in
+    let tail_eq = dedupe_frame_fields_injective r1 r2 (omega len) h1.1 h2.1 step.1 in
+    grind_qf (step.0, tail_eq)
+dedupe_frame_fields_injective _ _ len _ _ _ = absurd (omega len)
+
+-- Main framing injectivity theorem: distinct 9-field records ALWAYS hash distinct v2 frames.
+pub dedupe_frame_v2_injective :
+    (fs1 fs2 : List OptionalBytes)
+    → length fs1 ≡ length fs2
+    → AllOptFitU32 fs1
+    → AllOptFitU32 fs2
+    → dedupe_frame_v2 fs1 ≡ dedupe_frame_v2 fs2
+    → fs1 ≡ fs2
+unfolding dedupe_frame_v2
+dedupe_frame_v2_injective fs1 fs2 len h1 h2 eq =
+    dedupe_frame_fields_injective fs1 fs2 len h1 h2 (grind_qf eq)
+
+-- ---- compress goals
+
+pub sha256-compress-load-preserved : sha256-compress-load-preserved-goal
+sha256-compress-load-preserved k =
+    let i = k.load.i in
+    let bs = k.args.block.now in
+    let quad : take 4 (drop (i * 4) bs) ≡ [ k.element-block.value, k.element-block-2.value, k.element-block-3.value, k.element-block-4.value ] =
+      ap (λ m. take 4 (drop m bs)) (sym k.off.is)
+      ∙ take4_drop bs k.off.result k.element-block.value k.element-block-2.value k.element-block-3.value k.element-block-4.value
+          k.element-block.is k.element-block-2.is k.element-block-3.is k.element-block-4.is in
+    let w_val : k.from_be_bytes-w.result ≡ of_big_endian (take 4 (drop (i * 4) bs)) =
+      k.from_be_bytes-w.ensures.value.0 ∙ ap of_big_endian (sym quad) in
+    let w' = set k.load.w i k.from_be_bytes-w.result in
+    let si : i + 1 ≡ suc i = omega in
+    (omega (k.i.is, k.load-test.is),
+     ap (λ j. take j w') k.i.is
+     ∙ written_next k.load.w i k.from_be_bytes-w.result (omega (k.ranges-load.w-length, k.load-test.is))
+     ∙ ap (λ xs. xs ++ [ k.from_be_bytes-w.result ]) k.load.invariant.1
+     ∙ ap (λ v. load_be32_words i bs ++ [ v ]) w_val
+     ∙ sym (load_be32_words_snoc i bs (omega (k.ranges.block-length, k.load-test.is)))
+     ∙ sym (ap (λ n. load_be32_words n bs) si)
+     ∙ sym (ap (λ j. load_be32_words j bs) k.i.is))
+
+pub sha256-compress-expand-init : sha256-compress-expand-init-goal
+unfolding sha256_schedule
+sha256-compress-expand-init k =
+    let i_eq : k.load.i ≡ 16 = omega (k.load.invariant.0, k.load-test.is) in
+    (omega, omega,
+     ap (λ xs. extend_schedule 48 16 xs)
+        (sym (ap (λ n. take n k.load.w) i_eq) ∙ k.load.invariant.1 ∙ ap (λ n. load_be32_words n k.args.block.now) i_eq))
+
+pub sha256-compress-expand-preserved : sha256-compress-expand-preserved-goal
+unfolding extend_schedule sha256_small_s0 sha256_small_s1 add32 rotr32
+sha256-compress-expand-preserved k =
+    let t = k.expand.t in
+    let rem_eq : 64 - t ≡ suc (64 - k.t.result) = omega (k.t.is, k.expand-test.is) in
+    let w16_eq : k.element-w-3.value ≡ get_or (take t k.expand.w) (t - 16) 0 =
+      let ge = get_elem?-eq-get_or k.expand.w 0 {n = t - 16} (omega (k.ranges-expand.w-length, k.expand.invariant.0, k.expand-test.is)) in
+      grind only (k.element-w-3.is, ge, get_or-take t k.expand.w (t - 16) 0 (omega (k.expand.invariant.0, k.expand-test.is))) in
+    let w15_eq : k.element-w.value ≡ get_or (take t k.expand.w) (t - 15) 0 =
+      let ge = get_elem?-eq-get_or k.expand.w 0 {n = t - 15} (omega (k.ranges-expand.w-length, k.expand.invariant.0, k.expand-test.is)) in
+      grind only (k.element-w.is, ge, get_or-take t k.expand.w (t - 15) 0 (omega (k.expand.invariant.0, k.expand-test.is))) in
+    let w7_eq : k.element-w-4.value ≡ get_or (take t k.expand.w) (t - 7) 0 =
+      let ge = get_elem?-eq-get_or k.expand.w 0 {n = t - 7} (omega (k.ranges-expand.w-length, k.expand.invariant.0, k.expand-test.is)) in
+      grind only (k.element-w-4.is, ge, get_or-take t k.expand.w (t - 7) 0 (omega (k.expand.invariant.0, k.expand-test.is))) in
+    let w2_eq : k.element-w-2.value ≡ get_or (take t k.expand.w) (t - 2) 0 =
+      let ge = get_elem?-eq-get_or k.expand.w 0 {n = t - 2} (omega (k.ranges-expand.w-length, k.expand.invariant.0, k.expand-test.is)) in
+      grind only (k.element-w-2.is, ge, get_or-take t k.expand.w (t - 2) 0 (omega (k.expand.invariant.0, k.expand-test.is))) in
+    grind only (k.expand.invariant, k.expand-test.is, k.t.is, rem_eq, k.ranges-expand.w-length,
+                w16_eq, w15_eq, w7_eq, w2_eq,
+                k.rotate_right.ensures.value, k.rotate_right-2.ensures.value, k.s0.is,
+                k.rotate_right-3.ensures.value, k.rotate_right-4.ensures.value, k.s1.is,
+                k.wrapping_add.ensures.value, k.wrapping_add-2.ensures.value, k.wrapping_add-w.ensures.value,
+                written_next, U32_MOD)
+
+pub sha256-compress-rounds-init : sha256-compress-rounds-init-goal
+unfolding sha256_schedule
+sha256-compress-rounds-init k =
+    let t_eq : k.expand.t ≡ 64 = omega (k.expand.invariant.1, k.expand-test.is) in
+    let rz : 64 - k.expand.t ≡ 0 = omega t_eq in
+    let w_eq : k.expand.w ≡ sha256_schedule k.args.block.now =
+      sym (ap (λ n. take n k.expand.w) (t_eq ∙ sym k.ranges-expand.w-length) ∙ take-length k.expand.w)
+      ∙ sym (ap (λ n. extend_schedule n k.expand.t (take k.expand.t k.expand.w)) rz)
+      ∙ k.expand.invariant.2 in
+    let st_eq : [ k.element-state.value, k.element-state-2.value, k.element-state-3.value, k.element-state-4.value,
+                  k.element-state-5.value, k.element-state-6.value, k.element-state-7.value, k.element-state-8.value ]
+                ≡ k.args.state.old =
+      grind only (k.ranges.state-length, k.element-state.is, k.element-state-2.is, k.element-state-3.is,
+                  k.element-state-4.is, k.element-state-5.is, k.element-state-6.is, k.element-state-7.is, k.element-state-8.is) in
+    (omega,
+     ap (λ w. sha256_rounds 64 0 [ k.element-state.value, k.element-state-2.value, k.element-state-3.value, k.element-state-4.value,
+                                   k.element-state-5.value, k.element-state-6.value, k.element-state-7.value, k.element-state-8.value ] w) w_eq
+     ∙ ap (λ st. sha256_rounds 64 0 st (sha256_schedule k.args.block.now)) st_eq)
+
+pub sha256-compress-rounds-preserved : sha256-compress-rounds-preserved-goal
+unfolding sha256_rounds sha256_round sha256_big_s0 sha256_big_s1 sha256_ch sha256_maj not32 add32 rotr32
+sha256-compress-rounds-preserved k =
+    let r = k.rounds.r in
+    let a = k.rounds.a in let b = k.rounds.b in let c = k.rounds.c in let d = k.rounds.d in
+    let e = k.rounds.e in let f = k.rounds.f in let g = k.rounds.g in let h = k.rounds.h in
+    let k_eq : k.element-value.value ≡ get_or sha256_k r 0 =
+      let ge = get_elem?-eq-get_or sha256-SHA256_K-value 0 {n = r} (omega k.rounds-test.is) in
+      grind_qf (k.element-value.is, ge, sha256_k_eq_spec r k.rounds-test.is) in
+    let w_eq : k.element-w.value ≡ get_or k.expand.w r 0 =
+      let ge = get_elem?-eq-get_or k.expand.w 0 {n = r} (omega (k.ranges-expand.w-length, k.rounds-test.is)) in
+      grind_qf (k.element-w.is, ge) in
+    let s1_eq : k.big_s1.result ≡ sha256_big_s1 e =
+      k.big_s1.is
+      ∙ ap (λ x. bit_xor (bit_xor x k.rotate_right-6.result) k.rotate_right-7.result) k.rotate_right-5.ensures.value
+      ∙ ap (λ x. bit_xor (bit_xor (rotr32 e 6) x) k.rotate_right-7.result) k.rotate_right-6.ensures.value
+      ∙ ap (λ x. bit_xor (bit_xor (rotr32 e 6) (rotr32 e 11)) x) k.rotate_right-7.ensures.value in
+    let ch_eq : k.ch.result ≡ sha256_ch e f g =
+      grind only (k.ch.is, k.ranges-rounds.e, mod-eq_of_lt, U32_MOD) in
+    let t1_l : k.wrapping_add-temp1.result ≡ add32 (add32 (add32 (add32 h (sha256_big_s1 e)) (sha256_ch e f g)) (get_or sha256_k r 0)) (get_or k.expand.w r 0) =
+      k.wrapping_add-temp1.ensures.value
+      ∙ ap (λ x. add32 x k.element-w.value) (k.wrapping_add-5.ensures.value
+          ∙ ap (λ x. add32 x k.element-value.value) (k.wrapping_add-4.ensures.value
+              ∙ ap (λ x. add32 x k.ch.result) (k.wrapping_add-3.ensures.value ∙ ap (add32 h) s1_eq)
+              ∙ ap (add32 (add32 h (sha256_big_s1 e))) ch_eq)
+          ∙ ap (add32 (add32 (add32 h (sha256_big_s1 e)) (sha256_ch e f g))) k_eq)
+      ∙ ap (add32 (add32 (add32 (add32 h (sha256_big_s1 e)) (sha256_ch e f g)) (get_or sha256_k r 0))) w_eq in
+    let t1_eq : k.wrapping_add-temp1.result
+                ≡ add32 (add32 (add32 h (sha256_big_s1 e)) (sha256_ch e f g)) (add32 (get_or sha256_k r 0) (get_or k.expand.w r 0)) =
+      t1_l ∙ add32_assoc (add32 (add32 h (sha256_big_s1 e)) (sha256_ch e f g)) (get_or sha256_k r 0) (get_or k.expand.w r 0) in
+    let s0_eq : k.big_s0.result ≡ sha256_big_s0 a =
+      k.big_s0.is
+      ∙ ap (λ x. bit_xor (bit_xor x k.rotate_right-9.result) k.rotate_right-10.result) k.rotate_right-8.ensures.value
+      ∙ ap (λ x. bit_xor (bit_xor (rotr32 a 2) x) k.rotate_right-10.result) k.rotate_right-9.ensures.value
+      ∙ ap (λ x. bit_xor (bit_xor (rotr32 a 2) (rotr32 a 13)) x) k.rotate_right-10.ensures.value in
+    let t2_eq : k.wrapping_add-temp2.result ≡ add32 (sha256_big_s0 a) (sha256_maj a b c) =
+      k.wrapping_add-temp2.ensures.value
+      ∙ ap (λ x. add32 x k.maj.result) s0_eq
+      ∙ ap (add32 (sha256_big_s0 a)) k.maj.is in
+    let na_eq : k.wrapping_add-a.result ≡ add32 (add32 (add32 (add32 h (sha256_big_s1 e)) (sha256_ch e f g)) (add32 (get_or sha256_k r 0) (get_or k.expand.w r 0))) (add32 (sha256_big_s0 a) (sha256_maj a b c)) =
+      k.wrapping_add-a.ensures.value ∙ ap (λ x. add32 x k.wrapping_add-temp2.result) t1_eq ∙ ap (add32 _) t2_eq in
+    let ne_eq : k.wrapping_add-e.result ≡ add32 d (add32 (add32 (add32 h (sha256_big_s1 e)) (sha256_ch e f g)) (add32 (get_or sha256_k r 0) (get_or k.expand.w r 0))) =
+      k.wrapping_add-e.ensures.value ∙ ap (add32 d) t1_eq in
+    let step_eq : [ k.wrapping_add-a.result, a, b, c, k.wrapping_add-e.result, e, f, g ]
+                  ≡ sha256_round r [ a, b, c, d, e, f, g, h ] (get_or k.expand.w r 0) =
+      ap (λ x. [ x, a, b, c, k.wrapping_add-e.result, e, f, g ]) na_eq
+      ∙ ap (λ y. [ add32 (add32 (add32 (add32 h (sha256_big_s1 e)) (sha256_ch e f g)) (add32 (get_or sha256_k r 0) (get_or k.expand.w r 0))) (add32 (sha256_big_s0 a) (sha256_maj a b c)), a, b, c, y, e, f, g ]) ne_eq in
+    let sr : k.r.result ≡ suc r = omega k.r.is in
+    let rem_eq : 64 - r ≡ suc (64 - k.r.result) = omega (k.r.is, k.rounds-test.is) in
+    (omega (k.r.is, k.rounds-test.is),
+     ap (λ st. sha256_rounds (64 - k.r.result) k.r.result st k.expand.w) step_eq
+     ∙ ap (λ j. sha256_rounds (64 - k.r.result) j (sha256_round r [ a, b, c, d, e, f, g, h ] (get_or k.expand.w r 0)) k.expand.w) sr
+     ∙ sym (ap (λ n. sha256_rounds n r [ a, b, c, d, e, f, g, h ] k.expand.w) rem_eq)
+     ∙ k.rounds.invariant.1)
+
+pub sha256-compress-returns : sha256-compress-returns-goal
+unfolding sha256_compress add_words8 add32
+sha256-compress-returns k =
+    let r_eq : k.rounds.r ≡ 64 = omega (k.rounds.invariant.0, k.rounds-test.is) in
+    let rem_zero : 64 - k.rounds.r ≡ 0 = omega r_eq in
+    let fin_eq : [ k.rounds.a, k.rounds.b, k.rounds.c, k.rounds.d, k.rounds.e, k.rounds.f, k.rounds.g, k.rounds.h ]
+                 ≡ sha256_rounds 64 0 k.args.state.old (sha256_schedule k.args.block.now) =
+      sym (ap (λ n. sha256_rounds n k.rounds.r [ k.rounds.a, k.rounds.b, k.rounds.c, k.rounds.d, k.rounds.e, k.rounds.f, k.rounds.g, k.rounds.h ] k.expand.w) rem_zero)
+      ∙ k.rounds.invariant.1 in
+    grind only (k.end-state, k.ranges.state-length, k.element-state.is,
+                k.element-state-9.is, k.element-state-10.is, k.element-state-11.is,
+                k.element-state-12.is, k.element-state-13.is, k.element-state-14.is, k.element-state-15.is,
+                k.wrapping_add-state.ensures.value, k.wrapping_add-state-2.ensures.value,
+                k.wrapping_add-state-3.ensures.value, k.wrapping_add-state-4.ensures.value,
+                k.wrapping_add-state-5.ensures.value, k.wrapping_add-state-6.ensures.value,
+                k.wrapping_add-state-7.ensures.value, k.wrapping_add-state-8.ensures.value,
+                fin_eq, U32_MOD)
+
+-- ---- Sha256::update_byte, update, finalize goals
+
+pub sha256-impl-Sha256-update_byte-returns : sha256-impl-Sha256-update_byte-returns-goal
+sha256-impl-Sha256-update_byte-returns k =
+    λ s hs.
+      let blen = k.args.self.old.block_len in
+      let blk' = set k.args.self.old.block blen k.args.byte in
+      let h_keep : take blen blk' ≡ take blen k.args.self.old.block =
+        take-set_of_le blen k.args.self.old.block blen k.args.byte omega in
+      let bz : blen + 0 ≡ blen = omega in
+      let l1 : length [ k.args.byte ] ≡ 1 = omega lengths in
+      let h_copy : take (length [ k.args.byte ]) (drop blen blk') ≡ [ k.args.byte ] =
+        ap (λ m. take m (drop blen blk')) l1
+        ∙ ap (take 1) (ap (λ p. drop blen (set k.args.self.old.block p k.args.byte)) (sym bz)
+                       ∙ drop-set-add blen k.args.self.old.block 0 k.args.byte)
+        ∙ written_next (drop blen k.args.self.old.block) 0 k.args.byte (omega (k.ranges.self-block-length, hs.0.0, lengths)) in
+      let tb : k.wrapping_add-total_bytes.result ≡ length (s ++ [ k.args.byte ]) % U64_MOD =
+        k.wrapping_add-total_bytes.ensures.value
+        ∙ ap (λ x. (x + 1) % U64_MOD) hs.1
+        ∙ mod-add-mod (length s) U64_MOD 1
+        ∙ sym (ap (λ n. n % U64_MOD) (length-append s [ k.args.byte ])) in
+      let core' : Sha256Core k.args.self.new.state k.args.self.new.block k.args.self.new.block_len (s ++ [ k.args.byte ]) =
+        elim k.if-block_len-eq64.branch [
+          | inl w ↦
+              let eq64 = sha256_core_append_eq64 k.args.self.old.state k.args.self.old.block blen s [ k.args.byte ] blk'
+                           (omega (k.ranges.self-block-length, lengths)) hs.0 (omega w.if-block_len-eq64.is) h_keep h_copy in
+              grind only (k.end-self, w.self-state-is, w.self-block_len-is, w.compress.ensures.value, eq64)
+          | inr w ↦
+              let lt64 = sha256_core_append_lt64 k.args.self.old.state k.args.self.old.block blen s [ k.args.byte ] blk'
+                           hs.0 (omega w.if-block_len-eq64.is) h_keep h_copy in
+              grind only (k.end-self, w.self-state-is, w.self-block_len-is, lt64)
+        ] in
+      grind only (k.end-self, core', tb)
+
+pub sha256-impl-Sha256-update-copy-preserved : sha256-impl-Sha256-update-copy-preserved-goal
+sha256-impl-Sha256-update-copy-preserved k =
+    let inv = k.copy.invariant in
+    let j = k.copy.j in
+    let blen = k.feed.self-block_len in
+    let blk' = set k.copy.self-block (blen + j) k.element-data.value in
+    let h_keep : take blen blk' ≡ take blen k.feed.self-block =
+      take-set_of_le blen k.copy.self-block (blen + j) k.element-data.value omega ∙ inv.7 in
+    let h_drop : drop blen blk' ≡ set (drop blen k.copy.self-block) j k.element-data.value =
+      drop-set-add blen k.copy.self-block j k.element-data.value in
+    let h_copy : take (j + 1) (drop blen blk') ≡ take (j + 1) (drop k.feed.idx k.args.data.now) =
+      ap (take (j + 1)) h_drop
+      ∙ written_next (drop blen k.copy.self-block) j k.element-data.value (omega (k.ranges-copy.self-block-length, inv.3, k.copy-test.is, lengths))
+      ∙ ap (λ xs. xs ++ [ k.element-data.value ]) inv.8
+      ∙ sym (take_next (drop k.feed.idx k.args.data.now) j
+               (get_elem?_drop k.args.data.now k.feed.idx j k.element-data.value
+                  (omega (k.copy-test.is, inv.1, inv.2)) k.element-data.is)) in
+    (omega (k.j.is, k.copy-test.is),
+     inv.1, inv.2, inv.3, inv.4, inv.5, inv.6, h_keep,
+     ap (λ m. take m (drop blen blk')) k.j.is ∙ h_copy ∙ sym (ap (λ m. take m (drop k.feed.idx k.args.data.now)) k.j.is))
+
+pub sha256-impl-Sha256-update-feed-preserved : sha256-impl-Sha256-update-feed-preserved-goal
+sha256-impl-Sha256-update-feed-preserved k =
+    let fi = k.feed.invariant in
+    let ci = k.copy.invariant in
+    let j_eq : k.copy.j ≡ k.if-avail-space.take_n = omega (ci.0, k.copy-test.is) in
+    let extra = take k.if-avail-space.take_n (drop k.feed.idx k.args.data.now) in
+    let ex_len : length extra ≡ k.if-avail-space.take_n =
+      length-take_of_le k.if-avail-space.take_n (drop k.feed.idx k.args.data.now) (omega (ci.1, ci.2, lengths)) in
+    let h_copy : take (length extra) (drop k.feed.self-block_len k.copy.self-block) ≡ extra =
+      ap (λ m. take m (drop k.feed.self-block_len k.copy.self-block)) (ex_len ∙ sym j_eq)
+      ∙ ci.8
+      ∙ ap (λ m. take m (drop k.feed.idx k.args.data.now)) j_eq in
+    (omega (k.idx.is, ci.1),
+     fi.1,
+     omega (k.if-block_len-eq64.branch, ci.3),
+     fi.3,
+     λ s hs.
+       let core = fi.4 s hs in
+       let step = elim k.if-block_len-eq64.branch as (λ _. Sha256Core k.if-block_len-eq64.self-state k.copy.self-block k.if-block_len-eq64.self-block_len (s ++ take k.feed.idx k.args.data.now ++ extra)) [
+         | inl w ↦
+             let eq64 = sha256_core_append_eq64 k.feed.self-state k.feed.self-block k.feed.self-block_len
+                          (s ++ take k.feed.idx k.args.data.now) extra k.copy.self-block
+                          k.ranges-copy.self-block-length core (omega (ex_len, w.if-block_len-eq64.is)) ci.7 h_copy in
+             grind only (w.self-state-is, w.self-block_len-is, w.compress.ensures.value, eq64)
+         | inr w ↦
+             let lt64 = sha256_core_append_lt64 k.feed.self-state k.feed.self-block k.feed.self-block_len
+                          (s ++ take k.feed.idx k.args.data.now) extra k.copy.self-block
+                          core (omega (ex_len, ci.3, w.if-block_len-eq64.is)) ci.7 h_copy in
+             grind only (w.self-state-is, w.self-block_len-is, ex_len, lt64)
+       ] in
+       let s_eq : s ++ take k.feed.idx k.args.data.now ++ extra ≡ s ++ take k.idx.result k.args.data.now =
+         append_assoc s (take k.feed.idx k.args.data.now) extra
+         ∙ ap (λ ys. s ++ ys) (sym (take_add k.feed.idx k.if-avail-space.take_n k.args.data.now) ∙ sym (ap (λ n. take n k.args.data.now) k.idx.is)) in
+       subst (Sha256Core k.if-block_len-eq64.self-state k.copy.self-block k.if-block_len-eq64.self-block_len) s_eq step)
+
+pub sha256-impl-Sha256-update-returns : sha256-impl-Sha256-update-returns-goal
+sha256-impl-Sha256-update-returns k =
+    λ s hs.
+      let idx_eq : k.feed.idx ≡ length k.args.data.now =
+        omega (k.feed.invariant.0, k.feed.invariant.1, k.feed-test.is) in
+      let core = k.feed.invariant.4 s hs.0 in
+      let tb : k.wrapping_add-total_bytes.result ≡ length (s ++ k.args.data.now) % U64_MOD =
+        k.wrapping_add-total_bytes.ensures.value
+        ∙ ap (λ x. (x + k.len-len.result) % U64_MOD) hs.1
+        ∙ mod-add-mod (length s) U64_MOD k.len-len.result
+        ∙ ap (λ n. (length s + n) % U64_MOD) k.len-len.ensures.value
+        ∙ sym (ap (λ n. n % U64_MOD) (length-append s k.args.data.now)) in
+      grind only (k.end-self, idx_eq, core, tb, take-length)
+
+pub sha256-impl-Sha256-finalize-pad_hi-init : sha256-impl-Sha256-finalize-pad_hi-init-goal
+sha256-impl-Sha256-finalize-pad_hi-init k =
+    (omega (k.ranges.self-block_len, k.if-block_len-gt56.is),
+     omega, omega k.if-block_len-gt56.is, refl,
+     written_next k.args.self.block k.args.self.block_len 128 (omega (k.ranges.self-block-length, k.if-block_len-gt56.is)),
+     λ j h1 h2. absurd (omega (h1, h2)))
+
+pub sha256-impl-Sha256-finalize-pad_hi-preserved : sha256-impl-Sha256-finalize-pad_hi-preserved-goal
+sha256-impl-Sha256-finalize-pad_hi-preserved k =
+    let inv = k.pad_hi.invariant in
+    let bl = k.pad_hi.self-block_len in
+    (omega k.pad_hi-test.is,
+     omega inv.1, inv.2, inv.3,
+     take-set_of_le (k.args.self.block_len + 1) k.pad_hi.self-block bl 0 (omega inv.1) ∙ inv.4,
+     λ j h1 h2.
+       elim (dec_lt j bl) [
+         | yes hjb ↦ get_or-set-ne k.pad_hi.self-block bl j 0 0 (omega hjb) ∙ inv.5 j h1 hjb
+         | no hge ↦
+             let jeq : j ≡ bl = omega (hge, h2) in
+             ap (λ x. get_or (set k.pad_hi.self-block bl 0) x 0) jeq
+             ∙ get_or-set_same k.pad_hi.self-block bl 0 0 (omega (k.ranges-pad_hi.self-block-length, k.pad_hi-test.is))
+       ])
+
+replicate_snoc : (n a : ℕ) → replicate n a ++ [ a ] ≡ replicate (suc n) a
+unfolding replicate
+replicate_snoc zero a = refl
+replicate_snoc (suc n) a = ap (λ xs. a ∷ xs) (replicate_snoc n a)
+
+pad_block_eq :
+    (blk orig : List ℕ) (bl n : ℕ)
+    → n ≤ length blk
+    → bl ≤ length orig
+    → bl < n
+    → take (bl + 1) blk ≡ take bl orig ++ [ 0x80 ]
+    → ((j : ℕ) → bl + 1 ≤ j → j < n → get_or blk j 0 ≡ 0)
+    → take n blk ≡ take bl orig ++ [ 0x80 ] ++ replicate (n - (bl + 1)) 0
+pad_block_eq blk orig bl n hblk horig hlt hpref hzero =
+    let pfx = take bl orig ++ [ 0x80 ] in
+    let pfx_len : length pfx ≡ bl + 1 = omega (horig, lengths) in
+    let rhs = pfx ++ replicate (n - (bl + 1)) 0 in
+    let lhs_len : length (take n blk) ≡ n = length-take_of_le n blk hblk in
+    let rhs_len : length rhs ≡ n = omega (pfx_len, hlt, lengths) in
+    ext_get_or 0 (take n blk) rhs (lhs_len ∙ sym rhs_len)
+      λ j hj.
+        let hj_n : j < n = omega (lhs_len, hj) in
+        let tl : get_or (take n blk) j 0 ≡ get_or blk j 0 = get_or-take n blk j 0 hj_n in
+        elim (dec_lt j (bl + 1)) [
+          | yes hjp ↦
+              tl
+              ∙ sym (get_or-take (bl + 1) blk j 0 hjp)
+              ∙ ap (λ xs. get_or xs j 0) hpref
+              ∙ sym (get_or-append pfx (replicate (n - (bl + 1)) 0) 0 j (omega (pfx_len, hjp)))
+          | no hnj ↦
+              let hge : bl + 1 ≤ j = omega hnj in
+              let hr_len : length pfx ≤ j = omega (pfx_len, hge) in
+              tl
+              ∙ hzero j hge hj_n
+              ∙ sym (get_or-replicate 0 0 (n - (bl + 1)) (omega (pfx_len, hge, hj_n)))
+              ∙ sym (get_or-append_right pfx (replicate (n - (bl + 1)) 0) 0 j hr_len)
+        ]
+
+pub sha256-impl-Sha256-finalize-pad_lo-init : sha256-impl-Sha256-finalize-pad_lo-init-goal
+unfolding replicate
+sha256-impl-Sha256-finalize-pad_lo-init k =
+    elim k.if-block_len-gt56.branch [
+      | inl w ↦
+          let inv = w.pad_hi.invariant in
+          let bl_eq : w.pad_hi.self-block_len ≡ 64 = omega (inv.0, w.pad_hi-test.is) in
+          let hlt_f : ltb k.args.self.block_len 56 ≡ false =
+            (ltb-eq-false_iff k.args.self.block_len 56).1 inv.2 in
+          let sub_eq : 64 - (k.args.self.block_len + 1) ≡ 63 - k.args.self.block_len = omega in
+          let blk_eq : w.pad_hi.self-block ≡ take k.args.self.block_len k.args.self.block ++ [ 0x80 ] ++ replicate (63 - k.args.self.block_len) 0 =
+            sym (take-length w.pad_hi.self-block)
+            ∙ ap (λ m. take m w.pad_hi.self-block) w.ranges-pad_hi.self-block-length
+            ∙ pad_block_eq w.pad_hi.self-block k.args.self.block k.args.self.block_len 64
+                (omega w.ranges-pad_hi.self-block-length)
+                (omega k.ranges.self-block-length)
+                (omega (inv.0, inv.1, bl_eq))
+                inv.4
+                (λ j h1 h2. inv.5 j h1 (omega (bl_eq, h2)))
+            ∙ ap (λ m. take k.args.self.block_len k.args.self.block ++ [ 0x80 ] ++ replicate m 0) sub_eq in
+          (omega w.self-block_len-is,
+           omega (inv.0, inv.1, bl_eq),
+           to_cond_false hlt_f
+             (w.self-state-is ∙ w.compress.ensures.value
+              ∙ ap (λ st. sha256_compress st w.pad_hi.self-block) inv.3
+              ∙ ap (sha256_compress k.args.self.state) blk_eq,
+              ap (λ m. take m k.if-block_len-gt56.self-block) w.self-block_len-is
+              ∙ ap (λ m. replicate m 0) (sym w.self-block_len-is)))
+      | inr w ↦
+          let hlt_t : ltb k.args.self.block_len 56 ≡ true =
+            (ltb-eq-true_iff k.args.self.block_len 56).1 (omega w.if-block_len-gt56.is) in
+          (omega (w.self-block_len-is, w.if-block_len-gt56.is),
+           omega w.if-block_len-gt56.is,
+           to_cond_true hlt_t
+             (w.self-state-is,
+              omega w.self-block_len-is,
+              ap (λ xs. take (k.args.self.block_len + 1) xs) w.self-block-is
+              ∙ written_next k.args.self.block k.args.self.block_len 128 (omega (k.ranges.self-block-length, w.if-block_len-gt56.is)),
+              λ j h1 h2. absurd (omega (h1, h2, w.self-block_len-is))))
+    ]
+
+pub sha256-impl-Sha256-finalize-pad_lo-preserved : sha256-impl-Sha256-finalize-pad_lo-preserved-goal
+sha256-impl-Sha256-finalize-pad_lo-preserved k =
+    let inv = k.pad_lo.invariant in
+    let bl = k.pad_lo.self-block_len in
+    let blk' = set k.pad_lo.self-block bl 0 in
+    let body : cond (ltb k.args.self.block_len 56)
+                 ((k.if-block_len-gt56.self-state ≡ k.args.self.state)
+                  × (k.args.self.block_len < bl + 1)
+                  × (take (k.args.self.block_len + 1) blk' ≡ take k.args.self.block_len k.args.self.block ++ [ 0x80 ])
+                  × ((j : ℕ) → k.args.self.block_len + 1 ≤ j → j < bl + 1 → get_or blk' j 0 ≡ 0))
+                 ((k.if-block_len-gt56.self-state
+                   ≡ sha256_compress k.args.self.state (take k.args.self.block_len k.args.self.block ++ [ 0x80 ] ++ replicate (63 - k.args.self.block_len) 0))
+                  × (take (bl + 1) blk' ≡ replicate (bl + 1) 0)) =
+      elim (dec_lt k.args.self.block_len 56) [
+        | yes hlt ↦
+            let hlt_t : ltb k.args.self.block_len 56 ≡ true = (ltb-eq-true_iff k.args.self.block_len 56).1 hlt in
+            let p = cond_true hlt_t inv.2 in
+            to_cond_true hlt_t
+              (p.0,
+               omega p.1,
+               take-set_of_le (k.args.self.block_len + 1) k.pad_lo.self-block bl 0 (omega p.1) ∙ p.2,
+               λ j h1 h2.
+                 elim (dec_lt j bl) [
+                   | yes hjb ↦ get_or-set-ne k.pad_lo.self-block bl j 0 0 (omega hjb) ∙ p.3 j h1 hjb
+                   | no hge ↦
+                       let jeq : j ≡ bl = omega (hge, h2) in
+                       ap (λ x. get_or blk' x 0) jeq ∙ get_or-set_same k.pad_lo.self-block bl 0 0 (omega (k.ranges-pad_lo.self-block-length, k.pad_lo-test.is))
+                 ])
+        | no hge ↦
+            let hlt_f : ltb k.args.self.block_len 56 ≡ false = (ltb-eq-false_iff k.args.self.block_len 56).1 (omega hge) in
+            let p = cond_false hlt_f inv.2 in
+            let b1 : bl + 1 ≡ suc bl = omega in
+            to_cond_false hlt_f
+              (p.0,
+               written_next k.pad_lo.self-block bl 0 (omega (k.ranges-pad_lo.self-block-length, k.pad_lo-test.is))
+               ∙ ap (λ xs. xs ++ [ 0 ]) p.1
+               ∙ replicate_snoc bl 0
+               ∙ ap (λ m. replicate m 0) (sym b1))
+      ] in
+    (omega k.pad_lo-test.is, inv.1, body)
+
+pub sha256-impl-Sha256-finalize-write_len-init : sha256-impl-Sha256-finalize-write_len-init-goal
+sha256-impl-Sha256-finalize-write_len-init k =
+    let inv = k.pad_lo.invariant in
+    let bl_eq : k.pad_lo.self-block_len ≡ 56 = omega (inv.0, k.pad_lo-test.is) in
+    let lb_eq : k.to_be_bytes-len_bytes.result ≡ big_endian 8 ((k.args.self.total_bytes * 8) % U64_MOD) =
+      k.to_be_bytes-len_bytes.ensures.value ∙ ap (big_endian 8) k.wrapping_mul-bit_len.ensures.value in
+    let mid : cond (ltb k.args.self.block_len 56)
+                ((k.if-block_len-gt56.self-state ≡ k.args.self.state)
+                 × (take 56 k.pad_lo.self-block ≡ take k.args.self.block_len k.args.self.block ++ [ 0x80 ] ++ replicate (55 - k.args.self.block_len) 0))
+                ((k.if-block_len-gt56.self-state
+                  ≡ sha256_compress k.args.self.state (take k.args.self.block_len k.args.self.block ++ [ 0x80 ] ++ replicate (63 - k.args.self.block_len) 0))
+                 × (take 56 k.pad_lo.self-block ≡ replicate 56 0)) =
+      elim (dec_lt k.args.self.block_len 56) [
+        | yes hlt ↦
+            let hlt_t : ltb k.args.self.block_len 56 ≡ true = (ltb-eq-true_iff k.args.self.block_len 56).1 hlt in
+            let p = cond_true hlt_t inv.2 in
+            let sub_eq : 56 - (k.args.self.block_len + 1) ≡ 55 - k.args.self.block_len = omega in
+            to_cond_true hlt_t
+              (p.0,
+               pad_block_eq k.pad_lo.self-block k.args.self.block k.args.self.block_len 56
+                 (omega k.ranges-pad_lo.self-block-length)
+                 (omega k.ranges.self-block-length)
+                 hlt p.2
+                 (λ j h1 h2. p.3 j h1 (omega (bl_eq, h2)))
+               ∙ ap (λ m. take k.args.self.block_len k.args.self.block ++ [ 0x80 ] ++ replicate m 0) sub_eq)
+        | no hge ↦
+            let hlt_f : ltb k.args.self.block_len 56 ≡ false = (ltb-eq-false_iff k.args.self.block_len 56).1 (omega hge) in
+            let p = cond_false hlt_f inv.2 in
+            to_cond_false hlt_f
+              (p.0,
+               ap (λ m. take m k.pad_lo.self-block) (sym bl_eq) ∙ p.1 ∙ ap (λ m. replicate m 0) bl_eq)
+      ] in
+    (omega, omega inv.1, lb_eq, mid, refl)
+
+pub sha256-impl-Sha256-finalize-write_len-preserved : sha256-impl-Sha256-finalize-write_len-preserved-goal
+sha256-impl-Sha256-finalize-write_len-preserved k =
+    let inv = k.write_len.invariant in
+    let i = k.write_len.i in
+    let blk' = set k.write_len.self-block (56 + i) k.element-len_bytes.value in
+    (omega (k.i.is, k.write_len-test.is),
+     inv.1, inv.2,
+     rw (take-set_of_le 56 k.write_len.self-block (56 + i) k.element-len_bytes.value omega) inv.3,
+     ap (λ m. take m (drop 56 blk')) k.i.is
+     ∙ ap (take (i + 1)) (drop-set-add 56 k.write_len.self-block i k.element-len_bytes.value)
+     ∙ written_next (drop 56 k.write_len.self-block) i k.element-len_bytes.value (omega (k.ranges-write_len.self-block-length, k.write_len-test.is, lengths))
+     ∙ ap (λ xs. xs ++ [ k.element-len_bytes.value ]) inv.4
+     ∙ sym (take_next k.to_be_bytes-len_bytes.result i k.element-len_bytes.is)
+     ∙ sym (ap (λ m. take m k.to_be_bytes-len_bytes.result) k.i.is))
+
+pub sha256-impl-Sha256-finalize-write_out-preserved : sha256-impl-Sha256-finalize-write_out-preserved-goal
+sha256-impl-Sha256-finalize-write_out-preserved k =
+    let inv = k.write_out.invariant in
+    let off = k.off.result in
+    let w = k.write_out.w in
+    let b0 = k.element-b.value in
+    let b1 = k.element-b-2.value in
+    let b2 = k.element-b-3.value in
+    let b3 = k.element-b-4.value in
+    let out1 = set k.write_out.out off b0 in
+    let out2 = set out1 (off + 1) b1 in
+    let out3 = set out2 (off + 2) b2 in
+    let out4 = set out3 (off + 3) b3 in
+    let ho : off + 3 < length k.write_out.out = omega (k.off.is, k.write_out-test.is, k.ranges-write_out.out-length) in
+    let o4 : k.w.result * 4 ≡ (off + 3) + 1 = omega (k.w.is, k.off.is) in
+    let o3 : off + 3 ≡ (off + 2) + 1 = omega in
+    let o2 : off + 2 ≡ (off + 1) + 1 = omega in
+    let w_out : take (k.w.result * 4) out4 ≡ take (w * 4) k.write_out.out ++ [ b0, b1, b2, b3 ] =
+      ap (λ n. take n out4) o4
+      ∙ written_next out3 (off + 3) b3 (omega (ho, lengths))
+      ∙ ap (λ xs. xs ++ [ b3 ])
+          (ap (λ n. take n out3) o3
+           ∙ written_next out2 (off + 2) b2 (omega (ho, lengths))
+           ∙ ap (λ xs. xs ++ [ b2 ])
+               (ap (λ n. take n out2) o2
+                ∙ written_next out1 (off + 1) b1 (omega (ho, lengths))
+                ∙ ap (λ xs. xs ++ [ b1 ])
+                    (written_next k.write_out.out off b0 (omega ho) ∙ ap (λ n. take n k.write_out.out ++ [ b0 ]) k.off.is)))
+      ∙ grind only append_assoc in
+    let be4 : k.to_be_bytes-b.result ≡ [ b0, b1, b2, b3 ] =
+      sym (take-length k.to_be_bytes-b.result)
+      ∙ ap (λ n. take n k.to_be_bytes-b.result) (k.to_be_bytes-b.range-length)
+      ∙ take4_drop k.to_be_bytes-b.result 0 b0 b1 b2 b3
+          k.element-b.is k.element-b-2.is k.element-b-3.is k.element-b-4.is in
+    let rhs : words_to_be_bytes (take k.w.result k.borrow-compress-2.new)
+              ≡ words_to_be_bytes (take w k.borrow-compress-2.new) ++ [ b0, b1, b2, b3 ] =
+      ap (λ n. words_to_be_bytes (take n k.borrow-compress-2.new)) k.w.is
+      ∙ ap words_to_be_bytes (take_next k.borrow-compress-2.new w k.element-self-state.is)
+      ∙ words_to_be_bytes_append (take w k.borrow-compress-2.new) [ k.element-self-state.value ]
+      ∙ ap (λ xs. words_to_be_bytes (take w k.borrow-compress-2.new) ++ xs)
+          (append-nil (big_endian 4 k.element-self-state.value)
+           ∙ sym k.to_be_bytes-b.ensures.value
+           ∙ be4) in
+    (omega (k.w.is, k.write_out-test.is),
+     w_out ∙ ap (λ xs. xs ++ [ b0, b1, b2, b3 ]) inv.1 ∙ sym rhs)
+
+replicate_add : (a b v : ℕ) → replicate (a + b) v ≡ replicate a v ++ replicate b v
+unfolding replicate
+replicate_add zero b v = ap (λ n. replicate n v) (zero-add b)
+replicate_add (suc a) b v =
+    ap (λ n. replicate n v) (suc-add a b) ∙ ap (λ xs. v ∷ xs) (replicate_add a b v)
+
+len_be8 : (x : ℕ) → length (big_endian 8 x) ≡ 8
+unfolding big_endian
+len_be8 _ = refl
+
+add_words8_len : (xs ys : List ℕ) → length xs ≡ 8 → length ys ≡ 8 → length (add_words8 xs ys) ≡ 8
+unfolding add_words8
+add_words8_len (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ []) (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ []) _ _ = refl
+add_words8_len [] _ hx _ = absurd (omega hx)
+add_words8_len (_ ∷ []) _ hx _ = absurd (omega hx)
+add_words8_len (_ ∷ _ ∷ []) _ hx _ = absurd (omega hx)
+add_words8_len (_ ∷ _ ∷ _ ∷ []) _ hx _ = absurd (omega hx)
+add_words8_len (_ ∷ _ ∷ _ ∷ _ ∷ []) _ hx _ = absurd (omega hx)
+add_words8_len (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ []) _ hx _ = absurd (omega hx)
+add_words8_len (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ []) _ hx _ = absurd (omega hx)
+add_words8_len (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ []) _ hx _ = absurd (omega hx)
+add_words8_len (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _) _ hx _ = absurd (omega hx)
+add_words8_len (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ []) [] _ hy = absurd (omega hy)
+add_words8_len (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ []) (_ ∷ []) _ hy = absurd (omega hy)
+add_words8_len (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ []) (_ ∷ _ ∷ []) _ hy = absurd (omega hy)
+add_words8_len (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ []) (_ ∷ _ ∷ _ ∷ []) _ hy = absurd (omega hy)
+add_words8_len (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ []) (_ ∷ _ ∷ _ ∷ _ ∷ []) _ hy = absurd (omega hy)
+add_words8_len (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ []) (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ []) _ hy = absurd (omega hy)
+add_words8_len (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ []) (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ []) _ hy = absurd (omega hy)
+add_words8_len (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ []) (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ []) _ hy = absurd (omega hy)
+add_words8_len (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ []) (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _) _ hy = absurd (omega hy)
+
+sha256_round_len : (r : ℕ) (st : List ℕ) (wt : ℕ) → length st ≡ 8 → length (sha256_round r st wt) ≡ 8
+unfolding sha256_round
+sha256_round_len _ (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ []) _ _ = refl
+sha256_round_len _ [] _ h = absurd (omega h)
+sha256_round_len _ (_ ∷ []) _ h = absurd (omega h)
+sha256_round_len _ (_ ∷ _ ∷ []) _ h = absurd (omega h)
+sha256_round_len _ (_ ∷ _ ∷ _ ∷ []) _ h = absurd (omega h)
+sha256_round_len _ (_ ∷ _ ∷ _ ∷ _ ∷ []) _ h = absurd (omega h)
+sha256_round_len _ (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ []) _ h = absurd (omega h)
+sha256_round_len _ (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ []) _ h = absurd (omega h)
+sha256_round_len _ (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ []) _ h = absurd (omega h)
+sha256_round_len _ (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _) _ h = absurd (omega h)
+
+sha256_rounds_len : (rem r : ℕ) (st w : List ℕ) → length st ≡ 8 → length (sha256_rounds rem r st w) ≡ 8
+unfolding sha256_rounds
+sha256_rounds_len zero _ _ _ h = h
+sha256_rounds_len (suc rem) r st w h =
+    sha256_rounds_len rem (suc r) (sha256_round r st (get_or w r 0)) w (sha256_round_len r st (get_or w r 0) h)
+
+sha256_compress_len : (st blk : List ℕ) → length st ≡ 8 → length (sha256_compress st blk) ≡ 8
+unfolding sha256_compress
+sha256_compress_len st blk h =
+    add_words8_len st (sha256_rounds 64 0 st (sha256_schedule blk)) h
+      (sha256_rounds_len 64 0 st (sha256_schedule blk) h)
+
+sha256_process_len : (fuel : ℕ) (st bs : List ℕ) → length st ≡ 8 → length (sha256_process_fuel fuel st bs) ≡ 8
+unfolding sha256_process_fuel
+sha256_process_len zero _ _ h = h
+sha256_process_len (suc fuel) st bs h =
+    elim (ltb (length bs) 64) as (λ b. length (cond b st (sha256_process_fuel fuel (sha256_compress st (take 64 bs)) (drop 64 bs))) ≡ 8) [
+      | true ↦ h
+      | false ↦ sha256_process_len fuel (sha256_compress st (take 64 bs)) (drop 64 bs) (sha256_compress_len st (take 64 bs) h)
+    ]
+
+pub sha256-impl-Sha256-finalize-returns : sha256-impl-Sha256-finalize-returns-goal
+unfolding sha256_digest sha256_pad sha256_pad_zeros
+sha256-impl-Sha256-finalize-returns k =
+    λ s hs.
+      let w_eq : k.write_out.w ≡ 8 = omega (k.write_out.invariant.0, k.write_out-test.is) in
+      let i_eq : k.write_len.i ≡ 8 = omega (k.write_len.invariant.0, k.write_len-test.is) in
+      let bit_eq : (k.args.self.total_bytes * 8) % U64_MOD ≡ (length s * 8) % U64_MOD =
+        ap (λ x. (x * 8) % U64_MOD) hs.1 ∙ mod-mul-mod (length s) 8 U64_MOD in
+      let bl = k.args.self.block_len in
+      let blk0 = k.args.self.block in
+      let blk_fin = k.write_len.self-block in
+      let full = length s / 64 * 64 in
+      let pfx = take full s in
+      let tail = big_endian 8 ((length s * 8) % U64_MOD) in
+      let len_bytes_eq : k.to_be_bytes-len_bytes.result ≡ tail =
+        k.write_len.invariant.2 ∙ ap (big_endian 8) bit_eq in
+      let tail_len : length tail ≡ 8 = len_be8 ((length s * 8) % U64_MOD) in
+      let drp56_len : length (drop 56 blk_fin) ≡ 8 = omega (k.ranges-write_len.self-block-length, lengths) in
+      let tail8 : drop 56 blk_fin ≡ tail =
+        sym (take-length (drop 56 blk_fin))
+        ∙ ap (λ m. take m (drop 56 blk_fin)) drp56_len
+        ∙ ap (λ m. take m (drop 56 blk_fin)) (sym i_eq)
+        ∙ k.write_len.invariant.4
+        ∙ ap (λ m. take m k.to_be_bytes-len_bytes.result) i_eq
+        ∙ ap (take 8) len_bytes_eq
+        ∙ ap (λ m. take m tail) (sym tail_len)
+        ∙ take-length tail in
+      let blk_fin_eq : blk_fin ≡ take 56 blk_fin ++ tail =
+        sym (take-append-drop 56 blk_fin) ∙ ap (λ xs. take 56 blk_fin ++ xs) tail8 in
+      let s_eq : s ≡ pfx ++ take bl blk0 =
+        sym (take-append-drop full s) ∙ ap (λ xs. pfx ++ xs) (sym hs.0.1) in
+      let pfx_len : length pfx ≡ (length s / 64) * 64 = omega (hs.0.0, lengths) in
+      let st_fin_eq : k.borrow-compress-2.new ≡ sha256_process_fuel (length (sha256_pad s) / 64) sha256_iv (sha256_pad s) =
+        let blk_fin_len : length blk_fin ≡ 64 = k.ranges-write_len.self-block-length in
+        elim (dec_lt bl 56) [
+          | yes hlt ↦
+              let lt_t : ltb bl 56 ≡ true = (ltb-eq-true_iff bl 56).1 hlt in
+              let p = cond_true lt_t k.write_len.invariant.3 in
+              let z_eq : (55 + 64 - length s % 64) % 64 ≡ 55 - bl = omega (hs.0.0, hlt) in
+              let pad_eq : (s ++ [ 0x80 ] ++ replicate ((55 + 64 - length s % 64) % 64) 0 ++ tail) ≡ pfx ++ blk_fin =
+                ap (λ z. s ++ [ 0x80 ] ++ replicate z 0 ++ tail) z_eq
+                ∙ ap (λ x. x ++ [ 0x80 ] ++ replicate (55 - bl) 0 ++ tail) s_eq
+                ∙ ap (λ x. x ++ replicate (55 - bl) 0 ++ tail) (append_assoc pfx (take bl blk0) [ 0x80 ])
+                ∙ ap (λ x. x ++ tail) (append_assoc pfx (take bl blk0 ++ [ 0x80 ]) (replicate (55 - bl) 0))
+                ∙ append_assoc pfx (take bl blk0 ++ [ 0x80 ] ++ replicate (55 - bl) 0) tail
+                ∙ ap (λ x. pfx ++ x) (ap (λ y. y ++ tail) (sym p.1) ∙ sym blk_fin_eq) in
+              let div_eq : length (s ++ [ 0x80 ] ++ replicate ((55 + 64 - length s % 64) % 64) 0 ++ tail) / 64
+                           ≡ suc (length s / 64) =
+                ap (λ xs. length xs / 64) pad_eq ∙ omega (pfx_len, blk_fin_len, lengths) in
+              k.compress-2.ensures.value
+              ∙ ap (λ st. sha256_compress st blk_fin) (p.0 ∙ hs.0.2)
+              ∙ sym (sha256_process_snoc (length s / 64) sha256_iv pfx blk_fin pfx_len blk_fin_len)
+              ∙ ap (λ n. sha256_process_fuel n sha256_iv (pfx ++ blk_fin)) (sym div_eq)
+              ∙ ap (sha256_process_fuel (length (s ++ [ 0x80 ] ++ replicate ((55 + 64 - length s % 64) % 64) 0 ++ tail) / 64) sha256_iv) (sym pad_eq)
+          | no hge ↦
+              let lt_f : ltb bl 56 ≡ false = (ltb-eq-false_iff bl 56).1 (omega hge) in
+              let p = cond_false lt_f k.write_len.invariant.3 in
+              let blk1 = take bl blk0 ++ [ 0x80 ] ++ replicate (63 - bl) 0 in
+              let blk1_len : length blk1 ≡ 64 = omega (k.ranges.self-block-length, k.write_len.invariant.1, hge, lengths) in
+              let z_eq : (55 + 64 - length s % 64) % 64 ≡ (63 - bl) + 56 =
+                omega (hs.0.0, hge, k.write_len.invariant.1) in
+              let pad_eq : (s ++ [ 0x80 ] ++ replicate ((55 + 64 - length s % 64) % 64) 0 ++ tail) ≡ (pfx ++ blk1) ++ blk_fin =
+                ap (λ z. s ++ [ 0x80 ] ++ replicate z 0 ++ tail) z_eq
+                ∙ ap (λ rs. s ++ [ 0x80 ] ++ rs ++ tail) (replicate_add (63 - bl) 56 0)
+                ∙ ap (λ x. x ++ [ 0x80 ] ++ (replicate (63 - bl) 0 ++ replicate 56 0) ++ tail) s_eq
+                ∙ ap (λ x. x ++ (replicate (63 - bl) 0 ++ replicate 56 0) ++ tail) (append_assoc pfx (take bl blk0) [ 0x80 ])
+                ∙ ap (λ x. x ++ tail) (sym (append_assoc (pfx ++ (take bl blk0 ++ [ 0x80 ])) (replicate (63 - bl) 0) (replicate 56 0)))
+                ∙ ap (λ x. (x ++ replicate 56 0) ++ tail) (append_assoc pfx (take bl blk0 ++ [ 0x80 ]) (replicate (63 - bl) 0))
+                ∙ append_assoc (pfx ++ blk1) (replicate 56 0) tail
+                ∙ ap (λ x. (pfx ++ blk1) ++ x) (ap (λ y. y ++ tail) (sym p.1) ∙ sym blk_fin_eq) in
+              let div_eq : length (s ++ [ 0x80 ] ++ replicate ((55 + 64 - length s % 64) % 64) 0 ++ tail) / 64
+                           ≡ suc (suc (length s / 64)) =
+                ap (λ xs. length xs / 64) pad_eq ∙ omega (pfx_len, blk1_len, blk_fin_len, lengths) in
+              k.compress-2.ensures.value
+              ∙ ap (λ st. sha256_compress st blk_fin) (p.0 ∙ ap (λ st. sha256_compress st blk1) hs.0.2 ∙ sym (sha256_process_snoc (length s / 64) sha256_iv pfx blk1 pfx_len blk1_len))
+              ∙ sym (sha256_process_snoc (suc (length s / 64)) sha256_iv (pfx ++ blk1) blk_fin (omega (pfx_len, blk1_len, lengths)) blk_fin_len)
+              ∙ ap (λ n. sha256_process_fuel n sha256_iv ((pfx ++ blk1) ++ blk_fin)) (sym div_eq)
+              ∙ ap (sha256_process_fuel (length (s ++ [ 0x80 ] ++ replicate ((55 + 64 - length s % 64) % 64) 0 ++ tail) / 64) sha256_iv) (sym pad_eq)
+        ] in
+      let out_len32 : length k.write_out.out ≡ 32 = k.ranges-write_out.out-length in
+      let st_fin_len : length k.borrow-compress-2.new ≡ 8 =
+        ap length st_fin_eq ∙ sha256_process_len (length (sha256_pad s) / 64) sha256_iv (sha256_pad s) refl in
+      sym (take-length k.write_out.out)
+      ∙ ap (λ m. take m k.write_out.out) out_len32
+      ∙ ap (λ w. take (w * 4) k.write_out.out) (sym w_eq)
+      ∙ k.write_out.invariant.1
+      ∙ ap (λ w. words_to_be_bytes (take w k.borrow-compress-2.new)) w_eq
+      ∙ ap words_to_be_bytes (ap (λ m. take m k.borrow-compress-2.new) (sym st_fin_len) ∙ take-length k.borrow-compress-2.new)
+      ∙ ap words_to_be_bytes st_fin_eq
+
+-- ---- Function goal proofs
+
+pub sha256-sha256-returns : sha256-sha256-returns-goal
+sha256-sha256-returns k =
+    let h0 = k.new-h.ensures.value in
+    let h1 = k.update.ensures.value [] h0 in
+    k.finalize.ensures.value ([] ++ k.args.data.now) h1
+
+pub sha256-sha256_crlf_normalized_b64-norm-preserved : sha256-sha256_crlf_normalized_b64-norm-preserved-goal
+unfolding normalize_crlf_go
+sha256-sha256_crlf_normalized_b64-norm-preserved k =
+    let s = k.norm.invariant.2.0 in
+    let hs = k.norm.invariant.2.1 in
+    let heq = k.norm.invariant.2.2 in
+    let drp = drop_next k.args.script.now k.norm.i k.element-script.is in
+    let eq_step = ap (λ xs. s ++ normalize_crlf_go k.norm.pending_cr xs) drp in
+    let next_witness :
+        (s' : List ℕ)
+        × Sha256Holds k.if-b-eq13.h.state k.if-b-eq13.h.block k.if-b-eq13.h.block_len k.if-b-eq13.h.total_bytes s'
+        × (s' ++ normalize_crlf_go k.if-b-eq13.pending_cr (drop (k.norm.i + 1) k.args.script.now)
+           ≡ normalize_crlf_go false k.args.script.now) =
+      elim k.if-b-eq13.branch [
+        | inl w13 ↦ elim w13.if-pending_cr.branch [
+          | inl wp ↦ (s ++ [ 10 ],
+                      rw (w13.h-is, wp.h-is) (wp.update_byte.ensures.value s hs),
+                      grind only (append_assoc, w13.if-b-eq13.is, wp.if-pending_cr.is,
+                                  w13.pending_cr-is, eq_step, heq))
+          | inr wnp ↦ (s, rw (w13.h-is, wnp.h-is) hs,
+                       grind only (append_assoc, w13.if-b-eq13.is, wnp.if-pending_cr.is,
+                                   w13.pending_cr-is, eq_step, heq))
+        ]
+        | inr wn13 ↦ elim wn13.if-b-eq10.branch [
+          | inl w10 ↦ (s ++ [ 10 ],
+                       rw (wn13.h-is, w10.h-is) (w10.update_byte-then-b-eq10.ensures.value s hs),
+                       grind only (append_assoc, wn13.if-b-eq13.is, w10.if-b-eq10.is,
+                                   wn13.pending_cr-is, eq_step, heq))
+          | inr wn10 ↦ elim wn10.if-pending_cr-else-b-eq10.branch [
+            | inl wp ↦
+                let h1 = wp.update_byte-then-pending_cr.ensures.value s hs in
+                let h2 = wn10.update_byte-else-b-eq10.ensures.value (s ++ [ 10 ]) (rw wp.h-is h1) in
+                (s ++ [ 10 ] ++ [ k.element-script.value ], rw (wn13.h-is, wn10.h-is) h2,
+                 grind only (append_assoc, wn13.if-b-eq13.is, wn10.if-b-eq10.is, wp.if-pending_cr-else-b-eq10.is,
+                             wn13.pending_cr-is, eq_step, heq))
+            | inr wnp ↦
+                let h1 = wn10.update_byte-else-b-eq10.ensures.value s (rw wnp.h-is hs) in
+                (s ++ [ k.element-script.value ], rw (wn13.h-is, wn10.h-is) h1,
+                 grind only (append_assoc, wn13.if-b-eq13.is, wn10.if-b-eq10.is, wnp.if-pending_cr-else-b-eq10.is,
+                             wn13.pending_cr-is, eq_step, heq))
+          ]
+        ]
+      ] in
+    (omega (k.i.is, k.norm-test.is),
+     k.norm.invariant.1,
+     (next_witness.0, next_witness.1,
+      ap (λ j. next_witness.0 ++ normalize_crlf_go k.if-b-eq13.pending_cr (drop j k.args.script.now)) k.i.is
+      ∙ next_witness.2))
+
+pub sha256-sha256_crlf_normalized_b64-returns : sha256-sha256_crlf_normalized_b64-returns-goal
+unfolding normalize_crlf normalize_crlf_go
+sha256-sha256_crlf_normalized_b64-returns k =
+    let i_eq : k.norm.i ≡ length k.args.script.now = omega (k.norm.invariant.0, k.norm.invariant.1, k.norm-test.is) in
+    let drp_nil : drop k.norm.i k.args.script.now ≡ [] = drop_of_length-le k.args.script.now (omega i_eq) in
+    let s = k.norm.invariant.2.0 in
+    let hs = k.norm.invariant.2.1 in
+    let heq : s ++ cond k.norm.pending_cr [ 10 ] [] ≡ normalize_crlf_go false k.args.script.now =
+      sym (ap (λ xs. s ++ normalize_crlf_go k.norm.pending_cr xs) drp_nil)
+      ∙ k.norm.invariant.2.2 in
+    let dig : k.finalize-digest.result ≡ sha256_digest (normalize_crlf_go false k.args.script.now) =
+      elim k.if-pending_cr-2.branch [
+        | inl wp ↦
+            let h1 = wp.update_byte-then-pending_cr-2.ensures.value s hs in
+            let s_eq : s ++ [ 10 ] ≡ normalize_crlf_go false k.args.script.now =
+              sym (ap (λ p. s ++ cond p [ 10 ] []) wp.if-pending_cr-2.is) ∙ heq in
+            k.finalize-digest.ensures.value (s ++ [ 10 ]) (rw wp.h-is h1) ∙ ap sha256_digest s_eq
+        | inr wnp ↦
+            let s_eq : s ≡ normalize_crlf_go false k.args.script.now =
+              sym (append-nil s) ∙ sym (ap (λ p. s ++ cond p [ 10 ] []) wnp.if-pending_cr-2.is) ∙ heq in
+            k.finalize-digest.ensures.value s (rw wnp.h-is hs) ∙ ap sha256_digest s_eq
+      ] in
+    k.base64_encode_32.ensures.value ∙ ap b64_encode_spec dig
+
+pub sha256-dedupe_hash_v2-returns : sha256-dedupe_hash_v2-returns-goal
+unfolding dedupe_hash_v2_spec dedupe_frame_v2 dedupe_frame_fields
+sha256-dedupe_hash_v2-returns k =
+    let f = k.args.fields.now in
+    let d1 = dedupe_frame_field (unwrap_opt_ref f.default_fallback_url) in
+    let d2 = dedupe_frame_field (unwrap_opt_ref f.ios_deep_link) in
+    let d3 = dedupe_frame_field (unwrap_opt_ref f.ios_fallback_url) in
+    let d4 = dedupe_frame_field (unwrap_opt_ref f.android_deep_link) in
+    let d5 = dedupe_frame_field (unwrap_opt_ref f.android_fallback_url) in
+    let d6 = dedupe_frame_field (unwrap_opt_ref f.og_title) in
+    let d7 = dedupe_frame_field (unwrap_opt_ref f.og_description) in
+    let d8 = dedupe_frame_field (unwrap_opt_ref f.og_image_url) in
+    let d9 = dedupe_frame_field (unwrap_opt_ref f.webhook_url) in
+    let p0 = [ 0x76, 0x32, 0x00 ] in
+    let p1 = p0 ++ d1 in
+    let p2 = p1 ++ d2 in
+    let p3 = p2 ++ d3 in
+    let p4 = p3 ++ d4 in
+    let p5 = p4 ++ d5 in
+    let p6 = p5 ++ d6 in
+    let p7 = p6 ++ d7 in
+    let p8 = p7 ++ d8 in
+    let p9 = p8 ++ d9 in
+    let h0 = k.new-h.ensures.value in
+    let h1 = k.update.ensures.value [] h0 in
+    let h2 = cond_true k.if-not-update_dedupe_field.is (k.update_dedupe_field.ensures.value p0 h1) in
+    let h3 = cond_true k.if-not-update_dedupe_field-2.is (k.update_dedupe_field-2.ensures.value p1 h2) in
+    let h4 = cond_true k.if-not-update_dedupe_field-3.is (k.update_dedupe_field-3.ensures.value p2 h3) in
+    let h5 = cond_true k.if-not-update_dedupe_field-4.is (k.update_dedupe_field-4.ensures.value p3 h4) in
+    let h6 = cond_true k.if-not-update_dedupe_field-5.is (k.update_dedupe_field-5.ensures.value p4 h5) in
+    let h7 = cond_true k.if-not-update_dedupe_field-6.is (k.update_dedupe_field-6.ensures.value p5 h6) in
+    let h8 = cond_true k.if-not-update_dedupe_field-7.is (k.update_dedupe_field-7.ensures.value p6 h7) in
+    let h9 = cond_true k.if-not-update_dedupe_field-8.is (k.update_dedupe_field-8.ensures.value p7 h8) in
+    let h10 = cond_true k.if-not-update_dedupe_field-9.is (k.update_dedupe_field-9.ensures.value p8 h9) in
+    let dig = k.finalize.ensures.value p9 h10 in
+    let frame_eq : p9 ≡ p0 ++ (d1 ++ (d2 ++ (d3 ++ (d4 ++ (d5 ++ (d6 ++ (d7 ++ (d8 ++ (d9 ++ []))))))))) =
+      sym (ap (λ x. p0 ++ (d1 ++ (d2 ++ (d3 ++ (d4 ++ (d5 ++ (d6 ++ (d7 ++ (d8 ++ x))))))))) (append-nil d9)
+           ∙ sym (append_assoc p0 d1 (d2 ++ (d3 ++ (d4 ++ (d5 ++ (d6 ++ (d7 ++ (d8 ++ d9))))))))
+           ∙ sym (append_assoc p1 d2 (d3 ++ (d4 ++ (d5 ++ (d6 ++ (d7 ++ (d8 ++ d9)))))))
+           ∙ sym (append_assoc p2 d3 (d4 ++ (d5 ++ (d6 ++ (d7 ++ (d8 ++ d9))))))
+           ∙ sym (append_assoc p3 d4 (d5 ++ (d6 ++ (d7 ++ (d8 ++ d9)))))
+           ∙ sym (append_assoc p4 d5 (d6 ++ (d7 ++ (d8 ++ d9))))
+           ∙ sym (append_assoc p5 d6 (d7 ++ (d8 ++ d9)))
+           ∙ sym (append_assoc p6 d7 (d8 ++ d9))
+           ∙ sym (append_assoc p7 d8 d9)) in
+    dig ∙ ap sha256_digest frame_eq

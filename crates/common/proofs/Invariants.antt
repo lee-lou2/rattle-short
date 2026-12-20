@@ -1,0 +1,76 @@
+-- Loop invariants and termination measures for `common`.
+-- NOTE: Verify exact generated field names with `bazel run //crates/common:common.dev`
+-- once `build/rattle` finishes bootstrapping.
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.common.crate.given use
+    config-eq_ascii_icase-given,
+    config-impl-EnvSource-a-get-given,
+    config-parse_cors_origins-given,
+    config-parse_rate_bps-given,
+    config-parse_u64_bounded-given,
+    config-starts_with_bytes-given,
+    config-trim_ascii_bytes-given,
+    config-validate_origin_bytes-given
+
+abbrev pub config-impl-EnvSource-a-get {𝓁} : config-impl-EnvSource-a-get-given {𝓁, _}
+config-impl-EnvSource-a-get = record {
+  loop-i = λ now. now.i ≤ length now.entries.now;
+  loop-i-measure = λ now. length now.entries - now.i;
+}
+
+abbrev pub config-trim_ascii_bytes {𝓁} : config-trim_ascii_bytes-given {𝓁, _}
+config-trim_ascii_bytes = record {
+  loop-start = λ now. (now.start ≤ now.end) × (now.end ≤ length now.bytes.now);
+  loop-start-measure = λ now. now.end - now.start;
+  loop-end = λ now. (now.start ≤ now.end) × (now.end ≤ length now.bytes.now);
+  loop-end-measure = λ now. now.end - now.start;
+}
+
+abbrev pub config-eq_ascii_icase {𝓁} : config-eq_ascii_icase-given {𝓁, _}
+config-eq_ascii_icase = record {
+  loop-i = λ now. (now.i ≤ length now.a.now) × (length now.a.now ≡ length now.b.now);
+  loop-i-measure = λ now. length now.a - now.i;
+}
+
+abbrev pub config-parse_u64_bounded {𝓁} : config-parse_u64_bounded-given {𝓁, _}
+config-parse_u64_bounded = record {
+  loop-i = λ now. (now.i ≤ length now.bytes.now) × (now.acc ≤ now.max_val);
+  loop-i-measure = λ now. length now.bytes - now.i;
+}
+
+abbrev pub config-parse_rate_bps {𝓁} : config-parse_rate_bps-given {𝓁, _}
+config-parse_rate_bps = record {
+  loop-i = λ now.
+    (now.i ≤ length now.bytes.now)
+    × (now.scale ≤ 1000)
+    × (now.frac + now.scale * 10 ≤ 10000);
+  loop-i-measure = λ now. length now.bytes - now.i;
+}
+
+abbrev pub config-parse_cors_origins {𝓁} : config-parse_cors_origins-given {𝓁, _}
+config-parse_cors_origins = record {
+  loop-i = λ now. (now.start ≤ now.i) × (now.i ≤ length now.raw.now);
+  loop-i-measure = λ now. length now.raw + 1 - now.i;
+}
+
+abbrev pub config-starts_with_bytes {𝓁} : config-starts_with_bytes-given {𝓁, _}
+config-starts_with_bytes = record {
+  loop-i = λ now. (now.i ≤ length now.needle.now) × (length now.needle.now ≤ length now.haystack.now);
+  loop-i-measure = λ now. length now.needle - now.i;
+}
+
+abbrev pub config-validate_origin_bytes {𝓁} : config-validate_origin_bytes-given {𝓁, _}
+config-validate_origin_bytes = record {
+  loop-i = λ now.
+    (now.i ≤ length now.rest.now)
+    × elim now.colon_pos [ None ↦ ⊤ | Some p ↦ p < now.i ];
+  loop-i-measure = λ now. length now.rest - now.i;
+}

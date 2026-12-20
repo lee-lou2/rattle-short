@@ -1,0 +1,42 @@
+//! Static asset embedding helpers (workaround for missing `include_bytes!`).
+//!
+//! Verified upstream behavior:
+//! - `include_str!("path")` **IS** supported for valid UTF-8 files placed inside the crate's
+//!   `src/` directory, using a literal path (no `concat!` or macro-expanded path).
+//!   Store it in a `pub static` (not `const`) so only one `.rodata` copy is emitted.
+//!   Example (used by `crates/views/`):
+//!   ```rattle
+//!   pub static INDEX_HTML: &str = include_str!("index.html");
+//!   ```
+//! - `include_bytes!` is **NOT** supported in Rattle. For binary assets (e.g., favicon bytes),
+//!   generate a `.rt` file containing a `pub static` byte array literal (matching the pattern
+//!   of `TAGS` in `library/std/src/collections/hash_table/window.rt`):
+//!   ```rattle
+//!   pub static FAVICON_ICO: [u8; 4] = [0x00, 0x00, 0x01, 0x00];
+//!   ```
+
+/// Metadata + `.rodata` payload slice for a statically embedded response asset.
+#[derive(Clone, Copy)]
+pub struct StaticAsset {
+    pub content_type: &'static str,
+    pub bytes: &'static [u8],
+}
+
+impl StaticAsset {
+    #[inline]
+    pub fn len(self) -> usize
+        ensures { result ≡ length self.bytes.now }
+    {
+        self.bytes.len()
+    }
+
+    #[inline]
+    pub fn is_empty(self) -> bool
+        ensures { result ≡ eqb (length self.bytes.now) 0 }
+    {
+        self.bytes.len() == 0
+    }
+}
+
+/// Placeholder zero-byte static backing slice.
+pub static EMPTY_ASSET: [u8; 0] = [];

@@ -1,0 +1,1095 @@
+-- Formal AnTT theorems for strict RFC 4648 Base64 (`crates/codec/src/base64.rt`).
+-- Zero holes, zero axioms, zero `proved = False`.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Base64 {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use bit_and, bit_or, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.codec.crate.contracts {𝓁} use base64-B64_DEC-value, base64-B64_ENC-value
+from Rattle.codec.crate.needs {𝓁} use
+    base64-base64_decode-loop-i-init-goal,
+    base64-base64_decode-loop-i-preserved-goal,
+    base64-base64_decode-returns-goal,
+    base64-base64_decode-returns-then-len-expected_len-goal,
+    base64-base64_decode-returns-then-n-ne0-goal,
+    base64-base64_decode-returns-then-v0-ne0-goal,
+    base64-base64_decode-returns-then-v1-ne0-goal,
+    base64-base64_decode-returns-then-v2-ne0-goal,
+    base64-base64_encode-loop-i-preserved-goal,
+    base64-base64_encode-returns-clause-bytes-goal,
+    base64-base64_encode_18-loop-i-preserved-goal,
+    base64-base64_encode_18-returns-goal,
+    base64-base64_encode_32-loop-i-preserved-goal,
+    base64-base64_encode_32-returns-goal
+from Rattle.codec.specs.Base64 use
+    b64_char, b64_dec_val, b64_decode_spec, b64_encode_spec
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next, take_next, written_next
+from native.Bits use
+    bit_and-bit_or_distrib_right, bit_and-two-pow-sub-one, bit_or-eq-zero_iff,
+    mul-two-pow-bit_or
+from native.Bool use eq_of_all_below, eqb, leb, ltb, ltb-eq-false_iff, ltb-eq-true_iff, of_all_below
+from native.Decide use dec_lt
+from native.List use
+    drop, drop_of_length-le, get_elem?, get_elem?-eq-get_or, get_or, get_or-append_right, length,
+    lengths, set, take, take-length
+from std.Bool use Bool, beq, cond, false, true, ◌&&◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌↔◌, ◌≢◌
+from std.Option use Option, none as None, some as Some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub b64_enc_eq_spec : (v : ℕ) → v < 64 → get_or base64-B64_ENC-value v 0 ≡ b64_char v
+unfolding b64_char
+b64_enc_eq_spec = eq_of_all_below 64 _ b64_char refl
+
+pub b64_dec_eq_spec : (b : ℕ) → b < 256 → get_or base64-B64_DEC-value b 0x80 ≡ b64_dec_val b
+unfolding b64_dec_val
+b64_dec_eq_spec = eq_of_all_below 256 _ b64_dec_val refl
+
+pub b64_decode_encode_char : (v : ℕ) → v < 64 → b64_dec_val (b64_char v) ≡ v
+unfolding b64_dec_val b64_char
+b64_decode_encode_char = eq_of_all_below 64 _ (λ v. v) refl
+
+b64_dec_bit7_flag : (b : ℕ) → b < 256 → beq (eqb (bit_and (b64_dec_val b) 128) 0) (ltb (b64_dec_val b) 64) ≡ true
+unfolding b64_dec_val
+b64_dec_bit7_flag =
+    of_all_below 256 (λ b. beq (eqb (bit_and (b64_dec_val b) 128) 0) (ltb (b64_dec_val b) 64)) refl
+
+pub b64_dec_bit7_zero_iff :
+    (b : ℕ) → b < 256 → (bit_and (b64_dec_val b) 128 ≡ 0) ↔ (b64_dec_val b < 64)
+b64_dec_bit7_zero_iff b lt = grind_qf (b64_dec_bit7_flag b lt)
+
+pub bit7_or2_zero_iff :
+    (a b : ℕ) → (bit_and (bit_or a b) 128 ≡ 0) ↔ ((bit_and a 128 ≡ 0) × (bit_and b 128 ≡ 0))
+bit7_or2_zero_iff a b =
+    (λ h. (bit_or-eq-zero_iff (bit_and a 128) (bit_and b 128)).0
+            (sym (bit_and-bit_or_distrib_right a b 128) ∙ h),
+     λ p. bit_and-bit_or_distrib_right a b 128
+          ∙ (bit_or-eq-zero_iff (bit_and a 128) (bit_and b 128)).1 p)
+
+b64_enc_lookup : (idx v : ℕ) → idx < 64 → get_elem? base64-B64_ENC-value idx ≡ Some v → v ≡ b64_char idx
+b64_enc_lookup idx v lt ev =
+    let g : get_elem? base64-B64_ENC-value idx ≡ Some (get_or base64-B64_ENC-value idx 0) =
+      get_elem?-eq-get_or base64-B64_ENC-value 0 {n = idx} (omega lt) in
+    grind_qf (ev, g, b64_enc_eq_spec idx lt)
+
+b64_dec_lookup : (c v : ℕ) → c < 256 → get_elem? base64-B64_DEC-value c ≡ Some v → v ≡ b64_dec_val c
+b64_dec_lookup c v lt ev =
+    let g : get_elem? base64-B64_DEC-value c ≡ Some (get_or base64-B64_DEC-value c 0x80) =
+      get_elem?-eq-get_or base64-B64_DEC-value 0x80 {n = c} (omega lt) in
+    grind_qf (ev, g, b64_dec_eq_spec c lt)
+
+b64_enc_idx1 : (a b : ℕ) → a < 256 → b < 256
+    → bit_or (((bit_and a 3) * 16) % 256) (b / 16) ≡ (a % 4) * 16 + b / 16 % 16
+b64_enc_idx1 a b ha hb =
+    let m1 : bit_and a 3 ≡ a % 4 = bit_and-two-pow-sub-one 2 a in
+    let r1 : ((a % 4) * 16) % 256 ≡ (a % 4) * 16 = omega in
+    let r2 : b / 16 ≡ b / 16 % 16 = omega hb in
+    let step : bit_or ((a % 4) * 16) (b / 16) ≡ (a % 4) * 16 + b / 16 =
+      mul-two-pow-bit_or 4 (a % 4) (b / 16) (omega hb) in
+    ap (λ x. bit_or ((x * 16) % 256) (b / 16)) m1
+    ∙ ap (λ x. bit_or x (b / 16)) r1
+    ∙ step
+    ∙ ap (λ x. (a % 4) * 16 + x) r2
+
+b64_enc_idx1_tail : (a : ℕ) → a < 256 → ((bit_and a 3) * 16) % 256 ≡ (a % 4) * 16
+b64_enc_idx1_tail a ha =
+    let m1 : bit_and a 3 ≡ a % 4 = bit_and-two-pow-sub-one 2 a in
+    let r1 : ((a % 4) * 16) % 256 ≡ (a % 4) * 16 = omega in
+    ap (λ x. (x * 16) % 256) m1 ∙ r1
+
+b64_enc_idx2 : (b c : ℕ) → b < 256 → c < 256
+    → bit_or (((bit_and b 15) * 4) % 256) (c / 64) ≡ (b % 16) * 4 + c / 64 % 4
+b64_enc_idx2 b c hb hc =
+    let m1 : bit_and b 15 ≡ b % 16 = bit_and-two-pow-sub-one 4 b in
+    let r1 : ((b % 16) * 4) % 256 ≡ (b % 16) * 4 = omega in
+    let r2 : c / 64 ≡ c / 64 % 4 = omega hc in
+    let step : bit_or ((b % 16) * 4) (c / 64) ≡ (b % 16) * 4 + c / 64 =
+      mul-two-pow-bit_or 2 (b % 16) (c / 64) (omega hc) in
+    ap (λ x. bit_or ((x * 4) % 256) (c / 64)) m1
+    ∙ ap (λ x. bit_or x (c / 64)) r1
+    ∙ step
+    ∙ ap (λ x. (b % 16) * 4 + x) r2
+
+b64_enc_idx2_tail : (b : ℕ) → b < 256 → ((bit_and b 15) * 4) % 256 ≡ (b % 16) * 4
+b64_enc_idx2_tail b hb =
+    let m1 : bit_and b 15 ≡ b % 16 = bit_and-two-pow-sub-one 4 b in
+    let r1 : ((b % 16) * 4) % 256 ≡ (b % 16) * 4 = omega in
+    ap (λ x. (x * 4) % 256) m1 ∙ r1
+
+b64_dec_byte0 : (v0 v1 : ℕ) → v0 < 64 → v1 < 64
+    → bit_or ((v0 * 4) % 256) (v1 / 16) ≡ v0 * 4 + v1 / 16
+b64_dec_byte0 v0 v1 h0 h1 =
+    let r0 : (v0 * 4) % 256 ≡ v0 * 4 = omega h0 in
+    ap (λ x. bit_or x (v1 / 16)) r0 ∙ mul-two-pow-bit_or 2 v0 (v1 / 16) (omega h1)
+
+b64_dec_byte1 : (v1 v2 : ℕ) → v1 < 64 → v2 < 64
+    → bit_or (((bit_and v1 15) * 16) % 256) (v2 / 4) ≡ (v1 % 16) * 16 + v2 / 4
+b64_dec_byte1 v1 v2 h1 h2 =
+    let m1 : bit_and v1 15 ≡ v1 % 16 = bit_and-two-pow-sub-one 4 v1 in
+    let r1 : ((v1 % 16) * 16) % 256 ≡ (v1 % 16) * 16 = omega in
+    ap (λ x. bit_or ((x * 16) % 256) (v2 / 4)) m1
+    ∙ ap (λ x. bit_or x (v2 / 4)) r1
+    ∙ mul-two-pow-bit_or 4 (v1 % 16) (v2 / 4) (omega h2)
+
+b64_dec_byte2 : (v2 v3 : ℕ) → v2 < 64 → v3 < 64
+    → bit_or (((bit_and v2 3) * 64) % 256) v3 ≡ (v2 % 4) * 64 + v3
+b64_dec_byte2 v2 v3 h2 h3 =
+    let m2 : bit_and v2 3 ≡ v2 % 4 = bit_and-two-pow-sub-one 2 v2 in
+    let r2 : ((v2 % 4) * 64) % 256 ≡ (v2 % 4) * 64 = omega in
+    ap (λ x. bit_or ((x * 64) % 256) v3) m2
+    ∙ ap (λ x. bit_or x v3) r2
+    ∙ mul-two-pow-bit_or 6 (v2 % 4) v3 h3
+
+pub b64_encode_append_tail :
+    (xs tail : List ℕ) → length xs % 3 ≡ 0 → b64_encode_spec (xs ++ tail) ≡ b64_encode_spec xs ++ b64_encode_spec tail
+unfolding b64_encode_spec
+b64_encode_append_tail [] tail _ = refl
+b64_encode_append_tail (_ ∷ []) _ h = absurd (omega h)
+b64_encode_append_tail (_ ∷ _ ∷ []) _ h = absurd (omega h)
+b64_encode_append_tail (a ∷ b ∷ c ∷ rest) tail h =
+    ap (λ r. b64_char (a / 4 % 64) ∷ b64_char ((a % 4) * 16 + b / 16 % 16)
+             ∷ b64_char ((b % 16) * 4 + c / 64 % 4) ∷ b64_char (c % 64) ∷ r)
+       (b64_encode_append_tail rest tail (omega h))
+
+pub b64_decode_rejects_bad_len : (xs : List ℕ) → length xs % 4 ≢ 0 → b64_decode_spec xs ≡ None
+unfolding b64_decode_spec
+b64_decode_rejects_bad_len [] h = absurd (h refl)
+b64_decode_rejects_bad_len (_ ∷ []) _ = refl
+b64_decode_rejects_bad_len (_ ∷ _ ∷ []) _ = refl
+b64_decode_rejects_bad_len (_ ∷ _ ∷ _ ∷ []) _ = refl
+b64_decode_rejects_bad_len (_ ∷ _ ∷ _ ∷ _ ∷ []) h = absurd (h refl)
+b64_decode_rejects_bad_len (c0 ∷ c1 ∷ c2 ∷ c3 ∷ r0 ∷ rs) h =
+    grind only (b64_decode_rejects_bad_len (r0 ∷ rs) (omega h))
+
+pub b64_decode_rejects_nonzero_pad2 :
+    (c0 c1 : ℕ) → b64_dec_val c1 % 16 ≢ 0 → b64_decode_spec [ c0, c1, 0x3d, 0x3d ] ≡ None
+unfolding b64_decode_spec
+b64_decode_rejects_nonzero_pad2 c0 c1 nz = grind_qf nz
+
+pub b64_decode_rejects_nonzero_pad1 :
+    (c0 c1 c2 : ℕ) → b64_dec_val c2 % 4 ≢ 0 → b64_decode_spec [ c0, c1, c2, 0x3d ] ≡ None
+unfolding b64_decode_spec
+b64_decode_rejects_nonzero_pad1 c0 c1 c2 nz = grind_qf nz
+
+b64_decode_len_step :
+    (c0 c1 c2 c3 : ℕ) (rest dec : List ℕ)
+    → 0 < length rest
+    → length rest % 4 ≡ 0
+    → ((tail : List ℕ) → b64_decode_spec rest ≡ Some tail
+       → length tail ≡ length rest / 4 * 3
+         - cond (eqb (get_or rest (length rest - 1) 0) 61)
+             (cond (eqb (get_or rest (length rest - 2) 0) 61) 2 1)
+             0)
+    → cond (ltb (b64_dec_val c0) 64 && ltb (b64_dec_val c1) 64 && ltb (b64_dec_val c2) 64 && ltb (b64_dec_val c3) 64)
+        (elim (b64_decode_spec rest) [
+          | Some tail ↦ Some ((b64_dec_val c0 * 4 + b64_dec_val c1 / 16)
+                             ∷ ((b64_dec_val c1 % 16) * 16 + b64_dec_val c2 / 4)
+                             ∷ ((b64_dec_val c2 % 4) * 64 + b64_dec_val c3) ∷ tail)
+          | None ↦ None
+        ])
+        None
+      ≡ Some dec
+    → length dec ≡ (4 + length rest) / 4 * 3
+      - cond (eqb (get_or (c0 ∷ c1 ∷ c2 ∷ c3 ∷ rest) (length rest + 3) 0) 61)
+          (cond (eqb (get_or (c0 ∷ c1 ∷ c2 ∷ c3 ∷ rest) (length rest + 2) 0) 61) 2 1)
+          0
+b64_decode_len_step c0 c1 c2 c3 rest dec hpos hmod ih eq =
+    let g1 : get_or (c0 ∷ c1 ∷ c2 ∷ c3 ∷ rest) (length rest + 3) 0 ≡ get_or rest (length rest - 1) 0 =
+      get_or-append_right [ c0, c1, c2, c3 ] rest 0 (length rest + 3) (omega (hpos, hmod))
+      ∙ ap (λ i. get_or rest i 0) (omega (hpos, hmod)) in
+    let g2 : get_or (c0 ∷ c1 ∷ c2 ∷ c3 ∷ rest) (length rest + 2) 0 ≡ get_or rest (length rest - 2) 0 =
+      get_or-append_right [ c0, c1, c2, c3 ] rest 0 (length rest + 2) (omega (hpos, hmod))
+      ∙ ap (λ i. get_or rest i 0) (omega (hpos, hmod)) in
+    let ok = ltb (b64_dec_val c0) 64 && ltb (b64_dec_val c1) 64 && ltb (b64_dec_val c2) 64 && ltb (b64_dec_val c3) 64 in
+    grind only (eq, g1, g2, hpos, hmod, ih)
+
+b64_decode_len_k :
+    (k : ℕ) (xs dec : List ℕ)
+    → 0 < k
+    → length xs ≡ k * 4
+    → b64_decode_spec xs ≡ Some dec
+    → length dec ≡ length xs / 4 * 3
+      - cond (eqb (get_or xs (length xs - 1) 0) 61)
+          (cond (eqb (get_or xs (length xs - 2) 0) 61) 2 1)
+          0
+unfolding b64_decode_spec
+b64_decode_len_k zero _ _ pos _ _ = absurd (omega pos)
+b64_decode_len_k (suc _) [] _ _ len _ = absurd (omega len)
+b64_decode_len_k (suc _) (_ ∷ []) _ _ len _ = absurd (omega len)
+b64_decode_len_k (suc _) (_ ∷ _ ∷ []) _ _ len _ = absurd (omega len)
+b64_decode_len_k (suc _) (_ ∷ _ ∷ _ ∷ []) _ _ len _ = absurd (omega len)
+b64_decode_len_k (suc _) (c0 ∷ c1 ∷ c2 ∷ c3 ∷ []) dec _ _ eq = grind_qf eq
+b64_decode_len_k (suc k) (c0 ∷ c1 ∷ c2 ∷ c3 ∷ r0 ∷ rs) dec _ len eq =
+    let xs = c0 ∷ c1 ∷ c2 ∷ c3 ∷ r0 ∷ rs in
+    let s_div : (4 + length (r0 ∷ rs)) / 4 ≡ length xs / 4 = omega in
+    let s_i1 : length (r0 ∷ rs) + 3 ≡ length xs - 1 = omega in
+    let s_i2 : length (r0 ∷ rs) + 2 ≡ length xs - 2 = omega in
+    b64_decode_len_step c0 c1 c2 c3 (r0 ∷ rs) dec omega (omega len)
+      (λ tail t_eq. b64_decode_len_k k (r0 ∷ rs) tail (omega len) (omega len) t_eq)
+      eq
+    ∙ ap (λ q. q * 3 - cond (eqb (get_or xs (length (r0 ∷ rs) + 3) 0) 61) (cond (eqb (get_or xs (length (r0 ∷ rs) + 2) 0) 61) 2 1) 0) s_div
+    ∙ ap (λ i. length xs / 4 * 3 - cond (eqb (get_or xs i 0) 61) (cond (eqb (get_or xs (length (r0 ∷ rs) + 2) 0) 61) 2 1) 0) s_i1
+    ∙ ap (λ i. length xs / 4 * 3 - cond (eqb (get_or xs (length xs - 1) 0) 61) (cond (eqb (get_or xs i 0) 61) 2 1) 0) s_i2
+
+pub b64_decode_len :
+    (xs dec : List ℕ)
+    → 0 < length xs
+    → length xs % 4 ≡ 0
+    → b64_decode_spec xs ≡ Some dec
+    → length dec ≡ length xs / 4 * 3
+      - cond (eqb (get_or xs (length xs - 1) 0) 61)
+          (cond (eqb (get_or xs (length xs - 2) 0) 61) 2 1)
+          0
+b64_decode_len xs dec hpos hmod eq =
+    b64_decode_len_k (length xs / 4) xs dec (omega (hpos, hmod)) (omega hmod) eq
+
+-- Exact round-trip: strict RFC 4648 decode inverts encode on all byte lists (`b < 256`).
+pub b64_roundtrip : (bs : List ℕ) → ((i : ℕ) → i < length bs → get_or bs i 0 < 256) → b64_decode_spec (b64_encode_spec bs) ≡ Some bs
+unfolding b64_encode_spec b64_decode_spec
+b64_roundtrip [] _ = refl
+b64_roundtrip (a ∷ []) bound =
+    let ha : a < 256 = bound 0 omega in
+    grind_qf (b64_decode_encode_char (a / 4 % 64) omega,
+              b64_decode_encode_char ((a % 4) * 16) omega)
+b64_roundtrip (a ∷ b ∷ []) bound =
+    let ha : a < 256 = bound 0 omega in
+    let hb : b < 256 = bound 1 omega in
+    grind_qf (b64_decode_encode_char (a / 4 % 64) omega,
+              b64_decode_encode_char ((a % 4) * 16 + b / 16 % 16) omega,
+              b64_decode_encode_char ((b % 16) * 4) omega)
+b64_roundtrip (a ∷ b ∷ c ∷ rest) bound =
+    let ha : a < 256 = bound 0 omega in
+    let hb : b < 256 = bound 1 omega in
+    let hc : c < 256 = bound 2 omega in
+    let ih = b64_roundtrip rest (λ i lt. bound (suc (suc (suc i))) omega) in
+    grind_qf (b64_decode_encode_char (a / 4 % 64) omega,
+              b64_decode_encode_char ((a % 4) * 16 + b / 16 % 16) omega,
+              b64_decode_encode_char ((b % 16) * 4 + c / 64 % 4) omega,
+              b64_decode_encode_char (c % 64) omega,
+              ih)
+
+-- Shared 3-byte -> 4-char step for all three Base64 encoders.
+b64_enc_step3 :
+    (src out : List ℕ) (i o a b c v0 v1 v2 v3 : ℕ)
+    → i % 3 ≡ 0
+    → i + 2 < length src
+    → o + 3 < length out
+    → a < 256 → b < 256 → c < 256
+    → get_elem? src i ≡ Some a
+    → get_elem? src (i + 1) ≡ Some b
+    → get_elem? src (i + 2) ≡ Some c
+    → get_elem? base64-B64_ENC-value (a / 2 ^ 2) ≡ Some v0
+    → get_elem? base64-B64_ENC-value (bit_or (((bit_and a 3) * (2 ^ 4)) % (2 ^ 8)) (b / (2 ^ 4))) ≡ Some v1
+    → get_elem? base64-B64_ENC-value (bit_or (((bit_and b 15) * (2 ^ 2)) % (2 ^ 8)) (c / (2 ^ 6))) ≡ Some v2
+    → get_elem? base64-B64_ENC-value (bit_and c 63) ≡ Some v3
+    → take o out ≡ b64_encode_spec (take i src)
+    → take (o + 4) (set (set (set (set out o v0) (o + 1) v1) (o + 2) v2) (o + 3) v3)
+      ≡ b64_encode_spec (take (i + 3) src)
+b64_enc_step3 src out i o a b c v0 v1 v2 v3 imod hi ho ha hb hc ea eb ec ev0 ev1 ev2 ev3 inv =
+    let out1 = set out o v0 in
+    let out2 = set out1 (o + 1) v1 in
+    let out3 = set out2 (o + 2) v2 in
+    let out4 = set out3 (o + 3) v3 in
+    let o4 : o + 4 ≡ (o + 3) + 1 = omega in
+    let o3 : o + 3 ≡ (o + 2) + 1 = omega in
+    let o2 : o + 2 ≡ (o + 1) + 1 = omega in
+    let i3 : i + 3 ≡ (i + 2) + 1 = omega in
+    let i2 : i + 2 ≡ (i + 1) + 1 = omega in
+    let w_out : take (o + 4) out4 ≡ take o out ++ [ v0, v1, v2, v3 ] =
+      ap (λ n. take n out4) o4
+      ∙ written_next out3 (o + 3) v3 (omega (ho, lengths))
+      ∙ ap (λ xs. xs ++ [ v3 ])
+          (ap (λ n. take n out3) o3
+           ∙ written_next out2 (o + 2) v2 (omega (ho, lengths))
+           ∙ ap (λ xs. xs ++ [ v2 ])
+               (ap (λ n. take n out2) o2
+                ∙ written_next out1 (o + 1) v1 (omega (ho, lengths))
+                ∙ ap (λ xs. xs ++ [ v1 ]) (written_next out o v0 (omega ho))))
+      ∙ grind only (append_assoc) in
+    let t_src : take (i + 3) src ≡ take i src ++ [ a, b, c ] =
+      ap (λ n. take n src) i3
+      ∙ take_next src (i + 2) ec
+      ∙ ap (λ xs. xs ++ [ c ])
+          (ap (λ n. take n src) i2
+           ∙ take_next src (i + 1) eb
+           ∙ ap (λ xs. xs ++ [ b ]) (take_next src i ea))
+      ∙ grind only (append_assoc) in
+    let i0_eq : a / 4 ≡ a / 4 % 64 = omega ha in
+    let e0 : v0 ≡ b64_char (a / 4 % 64) =
+      b64_enc_lookup (a / 4) v0 (omega ha) ev0 ∙ ap b64_char i0_eq in
+    let i1_eq : bit_or (((bit_and a 3) * 16) % 256) (b / 16) ≡ (a % 4) * 16 + b / 16 % 16 =
+      b64_enc_idx1 a b ha hb in
+    let e1 : v1 ≡ b64_char ((a % 4) * 16 + b / 16 % 16) =
+      b64_enc_lookup (bit_or (((bit_and a 3) * 16) % 256) (b / 16)) v1 (omega (i1_eq, ha, hb)) ev1 ∙ ap b64_char i1_eq in
+    let i2_eq : bit_or (((bit_and b 15) * 4) % 256) (c / 64) ≡ (b % 16) * 4 + c / 64 % 4 =
+      b64_enc_idx2 b c hb hc in
+    let e2 : v2 ≡ b64_char ((b % 16) * 4 + c / 64 % 4) =
+      b64_enc_lookup (bit_or (((bit_and b 15) * 4) % 256) (c / 64)) v2 (omega (i2_eq, hb, hc)) ev2 ∙ ap b64_char i2_eq in
+    let i3_eq : bit_and c 63 ≡ c % 64 = bit_and-two-pow-sub-one 6 c in
+    let e3 : v3 ≡ b64_char (c % 64) =
+      b64_enc_lookup (bit_and c 63) v3 (omega i3_eq) ev3 ∙ ap b64_char i3_eq in
+    w_out
+    ∙ ap (λ xs. xs ++ [ v0, v1, v2, v3 ]) inv
+    ∙ sym (ap b64_encode_spec t_src
+           ∙ b64_encode_append_tail (take i src) [ a, b, c ] (omega (hi, imod, lengths))
+           ∙ grind only (e0, e1, e2, e3))
+
+b64_enc_rem1 :
+    (src out : List ℕ) (i o a v0 v1 : ℕ)
+    → i % 3 ≡ 0
+    → length src ≡ i + 1
+    → o + 3 < length out
+    → a < 256
+    → get_elem? src i ≡ Some a
+    → get_elem? base64-B64_ENC-value (a / 2 ^ 2) ≡ Some v0
+    → get_elem? base64-B64_ENC-value (((bit_and a 3) * (2 ^ 4)) % (2 ^ 8)) ≡ Some v1
+    → take o out ≡ b64_encode_spec (take i src)
+    → take (o + 4) (set (set (set (set out o v0) (o + 1) v1) (o + 2) 61) (o + 3) 61)
+      ≡ b64_encode_spec src
+b64_enc_rem1 src out i o a v0 v1 imod hlen ho ha ea ev0 ev1 inv =
+    let out1 = set out o v0 in
+    let out2 = set out1 (o + 1) v1 in
+    let out3 = set out2 (o + 2) 61 in
+    let out4 = set out3 (o + 3) 61 in
+    let o4 : o + 4 ≡ (o + 3) + 1 = omega in
+    let o3 : o + 3 ≡ (o + 2) + 1 = omega in
+    let o2 : o + 2 ≡ (o + 1) + 1 = omega in
+    let w_out : take (o + 4) out4 ≡ take o out ++ [ v0, v1, 61, 61 ] =
+      ap (λ n. take n out4) o4
+      ∙ written_next out3 (o + 3) 61 (omega (ho, lengths))
+      ∙ ap (λ xs. xs ++ [ 61 ])
+          (ap (λ n. take n out3) o3
+           ∙ written_next out2 (o + 2) 61 (omega (ho, lengths))
+           ∙ ap (λ xs. xs ++ [ 61 ])
+               (ap (λ n. take n out2) o2
+                ∙ written_next out1 (o + 1) v1 (omega (ho, lengths))
+                ∙ ap (λ xs. xs ++ [ v1 ]) (written_next out o v0 (omega ho))))
+      ∙ grind only (append_assoc) in
+    let t_src : src ≡ take i src ++ [ a ] =
+      sym (take-length src) ∙ ap (λ n. take n src) hlen ∙ take_next src i ea in
+    let i0_eq : a / 4 ≡ a / 4 % 64 = omega ha in
+    let e0 : v0 ≡ b64_char (a / 4 % 64) =
+      b64_enc_lookup (a / 4) v0 (omega ha) ev0 ∙ ap b64_char i0_eq in
+    let i1_eq = b64_enc_idx1_tail a ha in
+    let e1 : v1 ≡ b64_char ((a % 4) * 16) =
+      b64_enc_lookup (((bit_and a 3) * 16) % 256) v1 (omega i1_eq) ev1 ∙ ap b64_char i1_eq in
+    w_out
+    ∙ ap (λ xs. xs ++ [ v0, v1, 61, 61 ]) inv
+    ∙ sym (ap b64_encode_spec t_src
+           ∙ b64_encode_append_tail (take i src) [ a ] (omega (hlen, imod, lengths))
+           ∙ grind only (e0, e1))
+
+b64_enc_rem2 :
+    (src out : List ℕ) (i o a b v0 v1 v2 : ℕ)
+    → i % 3 ≡ 0
+    → length src ≡ i + 2
+    → o + 3 < length out
+    → a < 256 → b < 256
+    → get_elem? src i ≡ Some a
+    → get_elem? src (i + 1) ≡ Some b
+    → get_elem? base64-B64_ENC-value (a / 2 ^ 2) ≡ Some v0
+    → get_elem? base64-B64_ENC-value (bit_or (((bit_and a 3) * (2 ^ 4)) % (2 ^ 8)) (b / (2 ^ 4))) ≡ Some v1
+    → get_elem? base64-B64_ENC-value (((bit_and b 15) * (2 ^ 2)) % (2 ^ 8)) ≡ Some v2
+    → take o out ≡ b64_encode_spec (take i src)
+    → take (o + 4) (set (set (set (set out o v0) (o + 1) v1) (o + 2) v2) (o + 3) 61)
+      ≡ b64_encode_spec src
+b64_enc_rem2 src out i o a b v0 v1 v2 imod hlen ho ha hb ea eb ev0 ev1 ev2 inv =
+    let out1 = set out o v0 in
+    let out2 = set out1 (o + 1) v1 in
+    let out3 = set out2 (o + 2) v2 in
+    let out4 = set out3 (o + 3) 61 in
+    let o4 : o + 4 ≡ (o + 3) + 1 = omega in
+    let o3 : o + 3 ≡ (o + 2) + 1 = omega in
+    let o2 : o + 2 ≡ (o + 1) + 1 = omega in
+    let i2 : i + 2 ≡ (i + 1) + 1 = omega in
+    let w_out : take (o + 4) out4 ≡ take o out ++ [ v0, v1, v2, 61 ] =
+      ap (λ n. take n out4) o4
+      ∙ written_next out3 (o + 3) 61 (omega (ho, lengths))
+      ∙ ap (λ xs. xs ++ [ 61 ])
+          (ap (λ n. take n out3) o3
+           ∙ written_next out2 (o + 2) v2 (omega (ho, lengths))
+           ∙ ap (λ xs. xs ++ [ v2 ])
+               (ap (λ n. take n out2) o2
+                ∙ written_next out1 (o + 1) v1 (omega (ho, lengths))
+                ∙ ap (λ xs. xs ++ [ v1 ]) (written_next out o v0 (omega ho))))
+      ∙ grind only (append_assoc) in
+    let t_src : src ≡ take i src ++ [ a, b ] =
+      sym (take-length src)
+      ∙ ap (λ n. take n src) (hlen ∙ i2)
+      ∙ take_next src (i + 1) eb
+      ∙ ap (λ xs. xs ++ [ b ]) (take_next src i ea)
+      ∙ grind only (append_assoc) in
+    let i0_eq : a / 4 ≡ a / 4 % 64 = omega ha in
+    let e0 : v0 ≡ b64_char (a / 4 % 64) =
+      b64_enc_lookup (a / 4) v0 (omega ha) ev0 ∙ ap b64_char i0_eq in
+    let i1_eq = b64_enc_idx1 a b ha hb in
+    let e1 : v1 ≡ b64_char ((a % 4) * 16 + b / 16 % 16) =
+      b64_enc_lookup (bit_or (((bit_and a 3) * 16) % 256) (b / 16)) v1 (omega (i1_eq, ha, hb)) ev1 ∙ ap b64_char i1_eq in
+    let i2_eq = b64_enc_idx2_tail b hb in
+    let e2 : v2 ≡ b64_char ((b % 16) * 4) =
+      b64_enc_lookup (((bit_and b 15) * 4) % 256) v2 (omega i2_eq) ev2 ∙ ap b64_char i2_eq in
+    w_out
+    ∙ ap (λ xs. xs ++ [ v0, v1, v2, 61 ]) inv
+    ∙ sym (ap b64_encode_spec t_src
+           ∙ b64_encode_append_tail (take i src) [ a, b ] (omega (hlen, imod, lengths))
+           ∙ grind only (e0, e1, e2))
+
+-- ---- Function goal proofs
+
+pub base64-base64_encode_18-loop-i-preserved : base64-base64_encode_18-loop-i-preserved-goal
+base64-base64_encode_18-loop-i-preserved k =
+    let out4 = set (set (set (set k.loop-i.out k.loop-i.o k.element-value.value) (k.loop-i.o + 1) k.element-value-2.value) (k.loop-i.o + 2) k.element-value-3.value) (k.loop-i.o + 3) k.element-value-4.value in
+    let inv = k.loop-i.invariant in
+    (omega (k.i.is, k.loop-i-test.is, inv.1),
+     omega (k.i.is, inv.1),
+     omega (k.i.is, k.o.is, inv.2),
+     ap (λ o. take o out4) k.o.is
+     ∙ b64_enc_step3 k.args.input.now k.loop-i.out k.loop-i.i k.loop-i.o
+         k.element-input.value k.element-input-2.value k.element-input-3.value
+         k.element-value.value k.element-value-2.value k.element-value-3.value k.element-value-4.value
+         inv.1 (omega (k.ranges.input-length, k.loop-i-test.is, inv.1))
+         (omega (k.ranges-loop-i.out-length, k.loop-i-test.is, inv.1, inv.2))
+         k.ranges-a.a k.ranges-b.b k.ranges-c.c
+         k.element-input.is k.element-input-2.is k.element-input-3.is
+         k.element-value.is k.element-value-2.is k.element-value-3.is k.element-value-4.is
+         inv.3
+     ∙ sym (ap (λ i. b64_encode_spec (take i k.args.input.now)) k.i.is))
+
+pub base64-base64_encode_18-returns : base64-base64_encode_18-returns-goal
+base64-base64_encode_18-returns k =
+    let i_eq : k.loop-i.i ≡ 18 = omega (k.loop-i.invariant.0, k.loop-i-test.is) in
+    let o_eq : k.loop-i.o ≡ 24 = omega (i_eq, k.loop-i.invariant.2) in
+    let o_len : k.loop-i.o ≡ length k.loop-i.out = omega (o_eq, k.ranges-loop-i.out-length) in
+    let i_len : k.loop-i.i ≡ length k.args.input.now = omega (i_eq, k.ranges.input-length) in
+    sym (ap (λ n. take n k.loop-i.out) o_len ∙ take-length k.loop-i.out)
+    ∙ k.loop-i.invariant.3
+    ∙ ap b64_encode_spec (ap (λ n. take n k.args.input.now) i_len ∙ take-length k.args.input.now)
+
+pub base64-base64_encode_32-loop-i-preserved : base64-base64_encode_32-loop-i-preserved-goal
+base64-base64_encode_32-loop-i-preserved k =
+    let out4 = set (set (set (set k.loop-i.out k.loop-i.o k.element-value.value) (k.loop-i.o + 1) k.element-value-2.value) (k.loop-i.o + 2) k.element-value-3.value) (k.loop-i.o + 3) k.element-value-4.value in
+    let inv = k.loop-i.invariant in
+    (omega (k.i.is, k.loop-i-test.is, inv.1),
+     omega (k.i.is, inv.1),
+     omega (k.i.is, k.o.is, inv.2),
+     ap (λ o. take o out4) k.o.is
+     ∙ b64_enc_step3 k.args.digest.now k.loop-i.out k.loop-i.i k.loop-i.o
+         k.element-digest.value k.element-digest-2.value k.element-digest-3.value
+         k.element-value.value k.element-value-2.value k.element-value-3.value k.element-value-4.value
+         inv.1 (omega (k.ranges.digest-length, k.loop-i-test.is, inv.1))
+         (omega (k.ranges-loop-i.out-length, k.loop-i-test.is, inv.1, inv.2))
+         k.ranges-a.a k.ranges-b.b k.ranges-c.c
+         k.element-digest.is k.element-digest-2.is k.element-digest-3.is
+         k.element-value.is k.element-value-2.is k.element-value-3.is k.element-value-4.is
+         inv.3
+     ∙ sym (ap (λ i. b64_encode_spec (take i k.args.digest.now)) k.i.is))
+
+pub base64-base64_encode_32-returns : base64-base64_encode_32-returns-goal
+base64-base64_encode_32-returns k =
+    let inv = k.loop-i.invariant in
+    let i_eq : k.loop-i.i ≡ 30 = omega (inv.0, k.loop-i-test.is) in
+    let o_eq : k.loop-i.o ≡ 40 = omega (i_eq, inv.2) in
+    let out4 = set (set (set (set k.loop-i.out 40 k.element-value.value) 41 k.element-value-2.value) 42 k.element-value-3.value) 43 61 in
+    let out4_len : length out4 ≡ 40 + 4 = omega (k.ranges-loop-i.out-length, lengths) in
+    sym (take-length out4)
+    ∙ ap (λ n. take n out4) out4_len
+    ∙ b64_enc_rem2 k.args.digest.now k.loop-i.out 30 40
+        k.element-digest.value k.element-digest-2.value
+        k.element-value.value k.element-value-2.value k.element-value-3.value
+        refl (omega k.ranges.digest-length) (omega k.ranges-loop-i.out-length)
+        k.ranges-a.a k.ranges-b.b
+        k.element-digest.is k.element-digest-2.is
+        k.element-value.is k.element-value-2.is k.element-value-3.is
+        (sym (ap (λ o. take o k.loop-i.out) o_eq) ∙ inv.3 ∙ ap (λ i. b64_encode_spec (take i k.args.digest.now)) i_eq)
+
+pub base64-base64_encode-loop-i-preserved : base64-base64_encode-loop-i-preserved-goal
+base64-base64_encode-loop-i-preserved k =
+    let out4 = set (set (set (set k.loop-i.out k.loop-i.o k.element-value.value) (k.loop-i.o + 1) k.element-value-2.value) (k.loop-i.o + 2) k.element-value-3.value) (k.loop-i.o + 3) k.element-value-4.value in
+    let inv = k.loop-i.invariant in
+    (omega (k.i.is, k.loop-i-test.is, inv.1, inv.2),
+     inv.1,
+     omega (k.i.is, inv.2),
+     omega (k.i.is, k.o.is, inv.3),
+     ap (λ o. take o out4) k.o.is
+     ∙ b64_enc_step3 k.args.input.now k.loop-i.out k.loop-i.i k.loop-i.o
+         k.element-input.value k.element-input-2.value k.element-input-3.value
+         k.element-value.value k.element-value-2.value k.element-value-3.value k.element-value-4.value
+         inv.2 (omega (inv.1, k.loop-i-test.is, inv.2))
+         (omega (k.loop-i.out-keeps_length, k.requires, inv.1, inv.2, inv.3, k.loop-i-test.is))
+         k.ranges-a.a k.ranges-b.b k.ranges-c.c
+         k.element-input.is k.element-input-2.is k.element-input-3.is
+         k.element-value.is k.element-value-2.is k.element-value-3.is k.element-value-4.is
+         inv.4
+     ∙ sym (ap (λ i. b64_encode_spec (take i k.args.input.now)) k.i.is))
+
+pub base64-base64_encode-returns-clause-bytes : base64-base64_encode-returns-clause-bytes-goal
+base64-base64_encode-returns-clause-bytes k =
+    let inv = k.loop-i.invariant in
+    let i_eq : k.loop-i.i ≡ k.full.result = omega (inv.0, k.loop-i-test.is) in
+    let rem_le : k.len-n.result - k.full.result < 3 = omega (inv.1, k.len-n.ensures.value) in
+    elim k.if-rem-eq1.branch as (λ _. take k.if-rem-eq1.o k.args.out.new ≡ b64_encode_spec k.args.input.now) [
+      | inl w1 ↦
+          let hlen : length k.args.input.now ≡ k.loop-i.i + 1 =
+            omega (i_eq, k.rem.is, w1.if-rem-eq1.is, k.len-n.ensures.value) in
+          let ho : k.loop-i.o + 3 < length k.loop-i.out =
+            omega (k.loop-i.out-keeps_length, k.requires, hlen, inv.2, inv.3) in
+          ap (λ xs. take k.if-rem-eq1.o xs) k.end-out
+          ∙ ap (λ o. take o k.if-rem-eq1.out) (w1.o-is ∙ w1.o.is)
+          ∙ ap (take (k.loop-i.o + 4)) w1.out-is
+          ∙ b64_enc_rem1 k.args.input.now k.loop-i.out k.loop-i.i k.loop-i.o
+              w1.element-input.value w1.element-value.value w1.element-value-2.value
+              inv.2 hlen ho w1.ranges-a.a
+              w1.element-input.is w1.element-value.is w1.element-value-2.is inv.4
+      | inr wn1 ↦ elim wn1.if-rem-eq2.branch as (λ _. take k.if-rem-eq1.o k.args.out.new ≡ b64_encode_spec k.args.input.now) [
+        | inl w2 ↦
+            let hlen : length k.args.input.now ≡ k.loop-i.i + 2 =
+              omega (i_eq, k.rem.is, w2.if-rem-eq2.is, k.len-n.ensures.value) in
+            let ho : k.loop-i.o + 3 < length k.loop-i.out =
+              omega (k.loop-i.out-keeps_length, k.requires, hlen, inv.2, inv.3) in
+            ap (λ o. take o k.args.out.new) (wn1.o-is ∙ w2.o-is ∙ w2.o.is)
+            ∙ ap (take (k.loop-i.o + 4)) (k.end-out ∙ wn1.out-is ∙ w2.out-is)
+            ∙ b64_enc_rem2 k.args.input.now k.loop-i.out k.loop-i.i k.loop-i.o
+                w2.element-input.value w2.element-input-2.value
+                w2.element-value.value w2.element-value-2.value w2.element-value-3.value
+                inv.2 hlen ho w2.ranges-a.a w2.ranges-b.b
+                w2.element-input.is w2.element-input-2.is
+                w2.element-value.is w2.element-value-2.is w2.element-value-3.is inv.4
+        | inr wn2 ↦
+            let i_len : k.loop-i.i ≡ length k.args.input.now =
+              omega (i_eq, k.rem.is, wn1.if-rem-eq1.is, wn2.if-rem-eq2.is, rem_le, k.len-n.ensures.value) in
+            ap (λ o. take o k.args.out.new) (wn1.o-is ∙ wn2.o-is)
+            ∙ ap (take k.loop-i.o) (k.end-out ∙ wn1.out-is ∙ wn2.out-is)
+            ∙ inv.4
+            ∙ ap b64_encode_spec (ap (λ i. take i k.args.input.now) i_len ∙ take-length k.args.input.now)
+      ]
+    ]
+
+b64_decode_none_goal :
+    (r : Option (List ℕ)) (cap : ℕ) (res : Option ℕ)
+    → r ≡ None
+    → res ≡ None
+    → elim r [ | Some decoded ↦ cond (leb (length decoded) cap) ⊥ (res ≡ None) | None ↦ res ≡ None ]
+b64_decode_none_goal None _ _ _ h = h
+b64_decode_none_goal (Some _) _ _ eq _ = absurd (grind_qf eq)
+
+b64_decode_cap_goal :
+    (r : Option (List ℕ)) (cap : ℕ) (res : Option ℕ)
+    → ((dec : List ℕ) → r ≡ Some dec → cap < length dec)
+    → res ≡ None
+    → elim r [ | Some decoded ↦ cond (leb (length decoded) cap) ⊥ (res ≡ None) | None ↦ res ≡ None ]
+b64_decode_cap_goal None _ _ _ h = h
+b64_decode_cap_goal (Some dec) cap res hres h =
+    let gt : cap < length dec = hres dec refl in
+    let f : leb (length dec) cap ≡ false = grind only gt in
+    subst (λ b. cond b ⊥ (res ≡ None)) (sym f) h
+
+pub base64-base64_decode-returns-then-n-ne0 : base64-base64_decode-returns-then-n-ne0-goal
+base64-base64_decode-returns-then-n-ne0 k =
+    let bad : length k.args.input.now % 4 ≢ 0 =
+      λ e. k.if-n-ne0.is (ap (λ n. n % 4) k.len-n.ensures.value ∙ e) in
+    b64_decode_none_goal (b64_decode_spec k.args.input.now) (length k.args.out.old) None
+      (b64_decode_rejects_bad_len k.args.input.now bad) refl
+
+pub base64-base64_decode-returns-then-len-expected_len : base64-base64_decode-returns-then-len-expected_len-goal
+base64-base64_decode-returns-then-len-expected_len k =
+    let inp = k.args.input.now in
+    let n_eq = k.len-n.ensures.value in
+    let hpos : 0 < length inp = omega (n_eq, k.if-n-eq0.is) in
+    let hmod : length inp % 4 ≡ 0 = ap (λ m. m % 4) (sym n_eq) ∙ k.if-n-ne0.is in
+    let pad_eq : k.if-input-eq61.pad ≡ cond (eqb (get_or inp (length inp - 1) 0) 61)
+                                          (cond (eqb (get_or inp (length inp - 2) 0) 61) 2 1) 0 =
+      elim k.if-input-eq61.branch as (λ _. k.if-input-eq61.pad ≡ cond (eqb (get_or inp (length inp - 1) 0) 61) (cond (eqb (get_or inp (length inp - 2) 0) 61) 2 1) 0) [
+        | inl w ↦
+            let g1 : get_or inp (length inp - 1) 0 ≡ 61 =
+              let ge = get_elem?-eq-get_or inp 0 {n = k.len-n.result - 1} (omega (n_eq, hpos)) in
+              grind only (k.element-input.is, ge, w.if-input-eq61.is, n_eq) in
+            elim w.if-input-eq61-then-input-eq61.branch as (λ _. k.if-input-eq61.pad ≡ cond (eqb (get_or inp (length inp - 1) 0) 61) (cond (eqb (get_or inp (length inp - 2) 0) 61) 2 1) 0) [
+              | inl w2 ↦
+                  let g2 : get_or inp (length inp - 2) 0 ≡ 61 =
+                    let ge = get_elem?-eq-get_or inp 0 {n = k.len-n.result - 2} (omega (n_eq, hpos, hmod)) in
+                    grind only (w.element-input-2.is, ge, w2.if-input-eq61-then-input-eq61.is, n_eq) in
+                  grind only (w.pad-is, w2.pad-is, g1, g2)
+              | inr w1 ↦
+                  let g2 : get_or inp (length inp - 2) 0 ≢ 61 =
+                    let ge = get_elem?-eq-get_or inp 0 {n = k.len-n.result - 2} (omega (n_eq, hpos, hmod)) in
+                    grind only (w.element-input-2.is, ge, w1.if-input-eq61-then-input-eq61.is, n_eq) in
+                  grind only (w.pad-is, w1.pad-is, g1, g2)
+            ]
+        | inr w0 ↦
+            let g1 : get_or inp (length inp - 1) 0 ≢ 61 =
+              let ge = get_elem?-eq-get_or inp 0 {n = k.len-n.result - 1} (omega (n_eq, hpos)) in
+              grind only (k.element-input.is, ge, w0.if-input-eq61.is, n_eq) in
+            grind only (w0.pad-is, g1)
+      ] in
+    b64_decode_cap_goal (b64_decode_spec inp) (length k.args.out.old) None
+      (λ dec eq.
+         let dlen = b64_decode_len inp dec hpos hmod eq in
+         omega (dlen, pad_eq, n_eq, k.expected_len.is, k.len.ensures.value, k.if-len-expected_len.is))
+      refl
+
+pub base64-base64_decode-loop-i-init : base64-base64_decode-loop-i-init-goal
+base64-base64_decode-loop-i-init k =
+    let inp = k.args.input.now in
+    let n_eq = k.len-n.ensures.value in
+    let hpos : 0 < length inp = omega (n_eq, k.if-n-eq0.is) in
+    let hmod : length inp % 4 ≡ 0 = ap (λ m. m % 4) (sym n_eq) ∙ k.if-n-ne0.is in
+    let ge1 : get_elem? inp (k.len-n.result - 1) ≡ Some (get_or inp (k.len-n.result - 1) 0) =
+      get_elem?-eq-get_or inp 0 {n = k.len-n.result - 1} (omega (n_eq, hpos)) in
+    let g1_val : get_or inp (length inp - 1) 0 ≡ k.element-input.value =
+      grind only (k.element-input.is, ge1, n_eq) in
+    let pad_facts = elim k.if-input-eq61.branch as (λ _. (k.if-input-eq61.pad ≤ 2) × (k.if-input-eq61.pad ≡ 0 → get_or inp (length inp - 1) 0 ≢ 61) × (k.if-input-eq61.pad ≡ 1 → (get_or inp (length inp - 1) 0 ≡ 61) × (get_or inp (length inp - 2) 0 ≢ 61)) × (k.if-input-eq61.pad ≡ 2 → (get_or inp (length inp - 1) 0 ≡ 61) × (get_or inp (length inp - 2) 0 ≡ 61))) [
+      | inl w ↦
+          let ge2 : get_elem? inp (k.len-n.result - 2) ≡ Some (get_or inp (k.len-n.result - 2) 0) =
+            get_elem?-eq-get_or inp 0 {n = k.len-n.result - 2} (omega (n_eq, hpos, hmod)) in
+          let g2_val : get_or inp (length inp - 2) 0 ≡ w.element-input-2.value =
+            grind only (w.element-input-2.is, ge2, n_eq) in
+          elim w.if-input-eq61-then-input-eq61.branch as (λ _. (k.if-input-eq61.pad ≤ 2) × (k.if-input-eq61.pad ≡ 0 → get_or inp (length inp - 1) 0 ≢ 61) × (k.if-input-eq61.pad ≡ 1 → (get_or inp (length inp - 1) 0 ≡ 61) × (get_or inp (length inp - 2) 0 ≢ 61)) × (k.if-input-eq61.pad ≡ 2 → (get_or inp (length inp - 1) 0 ≡ 61) × (get_or inp (length inp - 2) 0 ≡ 61))) [
+            | inl w2 ↦ (omega (w.pad-is, w2.pad-is), λ h. absurd (omega (w.pad-is, w2.pad-is, h)), λ h. absurd (omega (w.pad-is, w2.pad-is, h)), λ _. (g1_val ∙ w.if-input-eq61.is, g2_val ∙ w2.if-input-eq61-then-input-eq61.is))
+            | inr w1 ↦ (omega (w.pad-is, w1.pad-is), λ h. absurd (omega (w.pad-is, w1.pad-is, h)), λ _. (g1_val ∙ w.if-input-eq61.is, λ e. w1.if-input-eq61-then-input-eq61.is (sym g2_val ∙ e)), λ h. absurd (omega (w.pad-is, w1.pad-is, h)))
+          ]
+      | inr w0 ↦ (omega w0.pad-is, λ _. λ e. w0.if-input-eq61.is (sym g1_val ∙ e), λ h. absurd (omega (w0.pad-is, h)), λ h. absurd (omega (w0.pad-is, h)))
+    ] in
+    let tail_eq : b64_decode_spec inp ≡ elim (b64_decode_spec inp) [ | Some rest ↦ Some rest | None ↦ None ] =
+      elim (b64_decode_spec inp) as (λ r. r ≡ elim r [ | Some rest ↦ Some rest | None ↦ None ]) [ | Some _ ↦ refl | None ↦ refl ] in
+    (omega, pad_facts.0, hpos, hmod,
+     grind only (k.if-pad-gt0.branch, n_eq, hpos, hmod, ltb-eq-true_iff, ltb-eq-false_iff),
+     k.expected_len.is ∙ ap (λ m. (m / 4) * 3 - k.if-input-eq61.pad) n_eq,
+     omega (k.if-len-expected_len.is, k.len.ensures.value),
+     omega, omega, omega,
+     pad_facts.1, pad_facts.2, pad_facts.3,
+     tail_eq)
+
+pub base64-base64_decode-loop-i-preserved : base64-base64_decode-loop-i-preserved-goal
+unfolding b64_decode_spec
+base64-base64_decode-loop-i-preserved k =
+    let inv = k.loop-i.invariant in
+    let i = k.loop-i.i in
+    let o = k.loop-i.o in
+    let inp = k.args.input.now in
+    let c0 = k.element-input-2.value in
+    let c1 = k.element-input-3.value in
+    let c2 = k.element-input-4.value in
+    let c3 = k.element-input-5.value in
+    let v0 = k.element-value.value in
+    let v1 = k.element-value-2.value in
+    let v2 = k.element-value-3.value in
+    let v3 = k.element-value-4.value in
+    let h0 = (bit7_or2_zero_iff (bit_or (bit_or v0 v1) v2) v3).0 k.if-v0-ne0.is in
+    let h1 = (bit7_or2_zero_iff (bit_or v0 v1) v2).0 h0.0 in
+    let h2 = (bit7_or2_zero_iff v0 v1).0 h1.0 in
+    let lv0 = b64_dec_lookup c0 v0 k.ranges-input-2.value k.element-value.is in
+    let lv1 = b64_dec_lookup c1 v1 k.ranges-input-3.value k.element-value-2.is in
+    let lv2 = b64_dec_lookup c2 v2 k.ranges-input-4.value k.element-value-3.is in
+    let lv3 = b64_dec_lookup c3 v3 k.ranges-input-5.value k.element-value-4.is in
+    let b0_lt = (b64_dec_bit7_zero_iff c0 k.ranges-input-2.value).0 (ap (λ x. bit_and x 128) (sym lv0) ∙ h2.0) in
+    let b1_lt = (b64_dec_bit7_zero_iff c1 k.ranges-input-3.value).0 (ap (λ x. bit_and x 128) (sym lv1) ∙ h2.1) in
+    let b2_lt = (b64_dec_bit7_zero_iff c2 k.ranges-input-4.value).0 (ap (λ x. bit_and x 128) (sym lv2) ∙ h1.1) in
+    let b3_lt = (b64_dec_bit7_zero_iff c3 k.ranges-input-5.value).0 (ap (λ x. bit_and x 128) (sym lv3) ∙ h0.1) in
+    let v0_lt : v0 < 64 = subst (λ x. x < 64) (sym lv0) b0_lt in
+    let v1_lt : v1 < 64 = subst (λ x. x < 64) (sym lv1) b1_lt in
+    let v2_lt : v2 < 64 = subst (λ x. x < 64) (sym lv2) b2_lt in
+    let v3_lt : v3 < 64 = subst (λ x. x < 64) (sym lv3) b3_lt in
+    let o3 : o + 3 ≡ (o + 2) + 1 = omega in
+    let o2 : o + 2 ≡ (o + 1) + 1 = omega in
+    let e0 = bit_or ((v0 * (2 ^ 2)) % (2 ^ 8)) (v1 / (2 ^ 4)) in
+    let e1 = bit_or (((bit_and v1 15) * (2 ^ 4)) % (2 ^ 8)) (v2 / (2 ^ 2)) in
+    let e2 = bit_or (((bit_and v2 3) * (2 ^ 6)) % (2 ^ 8)) v3 in
+    let out1 = set k.loop-i.out o e0 in
+    let out2 = set out1 (o + 1) e1 in
+    let out3 = set out2 (o + 2) e2 in
+    let ho : o + 2 < length k.loop-i.out =
+      elim (dec_lt 0 k.if-input-eq61.pad) [
+        | yes hpos_p ↦
+            let lt_t : ltb 0 k.if-input-eq61.pad ≡ true = (ltb-eq-true_iff 0 k.if-input-eq61.pad).1 hpos_p in
+            let fe4 : k.if-pad-gt0.full_end + 4 ≡ length inp =
+              sym (ap (λ b. k.if-pad-gt0.full_end + cond b 4 0) lt_t) ∙ inv.4 in
+            omega (inv.1, inv.2, inv.3, fe4, inv.5, inv.6, inv.7, inv.8, k.loop-i-test.is, k.loop-i.out-keeps_length, hpos_p)
+        | no hnp ↦
+            let lt_f : ltb 0 k.if-input-eq61.pad ≡ false = (ltb-eq-false_iff 0 k.if-input-eq61.pad).1 (omega hnp) in
+            let fe0 : k.if-pad-gt0.full_end ≡ length inp =
+              omega (sym (ap (λ b. k.if-pad-gt0.full_end + cond b 4 0) lt_f) ∙ inv.4) in
+            omega (inv.1, inv.2, inv.3, fe0, inv.5, inv.6, inv.7, inv.8, k.loop-i-test.is, k.loop-i.out-keeps_length, hnp)
+      ] in
+    let w_out : take (o + 3) out3 ≡ take o k.loop-i.out ++ [ v0 * 4 + v1 / 16, (v1 % 16) * 16 + v2 / 4, (v2 % 4) * 64 + v3 ] =
+      ap (λ n. take n out3) o3
+      ∙ written_next out2 (o + 2) e2 (omega (ho, lengths))
+      ∙ ap (λ xs. xs ++ [ e2 ])
+          (ap (λ n. take n out2) o2
+           ∙ written_next out1 (o + 1) e1 (omega (ho, lengths))
+           ∙ ap (λ xs. xs ++ [ e1 ]) (written_next k.loop-i.out o e0 (omega ho)))
+      ∙ grind only (append_assoc, b64_dec_byte0 v0 v1 v0_lt v1_lt, b64_dec_byte1 v1 v2 v1_lt v2_lt, b64_dec_byte2 v2 v3 v2_lt v3_lt) in
+    grind only (k.i.is, k.o.is, k.loop-i-test.is, inv, lv0, lv1, lv2, lv3, b0_lt, b1_lt, b2_lt, b3_lt,
+                k.element-input-2.is, k.element-input-3.is, k.element-input-4.is, k.element-input-5.is,
+                w_out, drop_next, append_assoc, lengths)
+
+b64_drop4 :
+    (inp : List ℕ) (i c0 c1 c2 c3 : ℕ)
+    → get_elem? inp i ≡ Some c0
+    → get_elem? inp (i + 1) ≡ Some c1
+    → get_elem? inp (i + 2) ≡ Some c2
+    → get_elem? inp (i + 3) ≡ Some c3
+    → drop i inp ≡ c0 ∷ c1 ∷ c2 ∷ c3 ∷ drop (i + 4) inp
+b64_drop4 inp i c0 c1 c2 c3 e0 e1 e2 e3 =
+    let p1 : (i + 1) + 1 ≡ i + 2 = omega in
+    let p2 : (i + 2) + 1 ≡ i + 3 = omega in
+    let p3 : (i + 3) + 1 ≡ i + 4 = omega in
+    drop_next inp i e0
+    ∙ ap (λ xs. c0 ∷ xs) (drop_next inp (i + 1) e1)
+    ∙ ap (λ xs. c0 ∷ c1 ∷ xs) (ap (λ m. drop m inp) p1 ∙ drop_next inp (i + 2) e2)
+    ∙ ap (λ xs. c0 ∷ c1 ∷ c2 ∷ xs) (ap (λ m. drop m inp) p2 ∙ drop_next inp (i + 3) e3)
+    ∙ ap (λ m. c0 ∷ c1 ∷ c2 ∷ c3 ∷ drop m inp) p3
+
+b64_flag4_false :
+    (c0 c1 c2 c3 v0 v1 v2 v3 : ℕ)
+    → c0 < 256 → c1 < 256 → c2 < 256 → c3 < 256
+    → v0 ≡ b64_dec_val c0 → v1 ≡ b64_dec_val c1 → v2 ≡ b64_dec_val c2 → v3 ≡ b64_dec_val c3
+    → ¬ (bit_and (bit_or (bit_or (bit_or v0 v1) v2) v3) 128 ≡ 0)
+    → (ltb (b64_dec_val c0) 64 && ltb (b64_dec_val c1) 64 && ltb (b64_dec_val c2) 64 && ltb (b64_dec_val c3) 64) ≡ false
+b64_flag4_false c0 c1 c2 c3 v0 v1 v2 v3 h0 h1 h2 h3 lv0 lv1 lv2 lv3 ne0 =
+    let f = ltb (b64_dec_val c0) 64 && ltb (b64_dec_val c1) 64 && ltb (b64_dec_val c2) 64 && ltb (b64_dec_val c3) 64 in
+    elim f as (λ b. (f ≡ b) → b ≡ false) [
+      | true ↦ λ ht.
+          let b0 : bit_and v0 128 ≡ 0 = ap (λ x. bit_and x 128) lv0 ∙ (b64_dec_bit7_zero_iff c0 h0).1 (grind only ht) in
+          let b1 : bit_and v1 128 ≡ 0 = ap (λ x. bit_and x 128) lv1 ∙ (b64_dec_bit7_zero_iff c1 h1).1 (grind only ht) in
+          let b2 : bit_and v2 128 ≡ 0 = ap (λ x. bit_and x 128) lv2 ∙ (b64_dec_bit7_zero_iff c2 h2).1 (grind only ht) in
+          let b3 : bit_and v3 128 ≡ 0 = ap (λ x. bit_and x 128) lv3 ∙ (b64_dec_bit7_zero_iff c3 h3).1 (grind only ht) in
+          let z01 = (bit7_or2_zero_iff v0 v1).1 (b0, b1) in
+          let z012 = (bit7_or2_zero_iff (bit_or v0 v1) v2).1 (z01, b2) in
+          let z0123 = (bit7_or2_zero_iff (bit_or (bit_or v0 v1) v2) v3).1 (z012, b3) in
+          absurd (ne0 z0123)
+      | false ↦ λ _. refl
+    ] refl
+
+b64_decode_bad_block4 :
+    (c0 c1 c2 c3 : ℕ) (rest : List ℕ)
+    → (ltb (b64_dec_val c0) 64 && ltb (b64_dec_val c1) 64 && ltb (b64_dec_val c2) 64 && ltb (b64_dec_val c3) 64) ≡ false
+    → (rest ≡ [] → c3 ≢ 61)
+    → b64_decode_spec (c0 ∷ c1 ∷ c2 ∷ c3 ∷ rest) ≡ None
+unfolding b64_decode_spec
+b64_decode_bad_block4 c0 c1 c2 c3 [] bad ne61 =
+    let ne61_b : eqb c3 61 ≡ false = grind only (ne61 refl) in
+    grind only (bad, ne61_b)
+b64_decode_bad_block4 c0 c1 c2 c3 (_ ∷ _) bad _ =
+    grind only bad
+
+b64_decode_spec_pad2 :
+    (inp : List ℕ) (i c0 c1 : ℕ)
+    → length inp ≡ i + 4
+    → get_elem? inp i ≡ Some c0
+    → get_elem? inp (i + 1) ≡ Some c1
+    → get_or inp (length inp - 1) 0 ≡ 61
+    → get_or inp (length inp - 2) 0 ≡ 61
+    → b64_dec_val c0 < 64
+    → b64_dec_val c1 < 64
+    → b64_dec_val c1 % 16 ≡ 0
+    → b64_decode_spec (drop i inp) ≡ Some [ b64_dec_val c0 * 4 + b64_dec_val c1 / 16 ]
+unfolding b64_decode_spec
+b64_decode_spec_pad2 inp i c0 c1 hlen e0 e1 g1 g2 h0 h1 m1 =
+    let j2 : i + 2 ≡ length inp - 2 = omega hlen in
+    let j1 : i + 3 ≡ length inp - 1 = omega hlen in
+    let e2 : get_elem? inp (i + 2) ≡ Some 61 =
+      get_elem?-eq-get_or inp 0 {n = i + 2} (omega hlen)
+      ∙ ap Some (ap (λ j. get_or inp j 0) j2 ∙ g2) in
+    let e3 : get_elem? inp (i + 3) ≡ Some 61 =
+      get_elem?-eq-get_or inp 0 {n = i + 3} (omega hlen)
+      ∙ ap Some (ap (λ j. get_or inp j 0) j1 ∙ g1) in
+    let drp_nil : drop (i + 4) inp ≡ [] = drop_of_length-le inp (omega hlen) in
+    let drp4 : drop i inp ≡ [ c0, c1, 61, 61 ] =
+      b64_drop4 inp i c0 c1 61 61 e0 e1 e2 e3 ∙ ap (λ xs. c0 ∷ c1 ∷ 61 ∷ 61 ∷ xs) drp_nil in
+    ap b64_decode_spec drp4 ∙ grind only (h0, h1, m1)
+
+b64_decode_spec_pad1 :
+    (inp : List ℕ) (i c0 c1 c2 : ℕ)
+    → length inp ≡ i + 4
+    → get_elem? inp i ≡ Some c0
+    → get_elem? inp (i + 1) ≡ Some c1
+    → get_elem? inp (i + 2) ≡ Some c2
+    → get_or inp (length inp - 1) 0 ≡ 61
+    → get_or inp (length inp - 2) 0 ≢ 61
+    → b64_dec_val c0 < 64
+    → b64_dec_val c1 < 64
+    → b64_dec_val c2 < 64
+    → b64_dec_val c2 % 4 ≡ 0
+    → b64_decode_spec (drop i inp)
+      ≡ Some [ b64_dec_val c0 * 4 + b64_dec_val c1 / 16, (b64_dec_val c1 % 16) * 16 + b64_dec_val c2 / 4 ]
+unfolding b64_decode_spec
+b64_decode_spec_pad1 inp i c0 c1 c2 hlen e0 e1 e2 g1 ng2 h0 h1 h2 m2 =
+    let j1 : i + 3 ≡ length inp - 1 = omega hlen in
+    let e3 : get_elem? inp (i + 3) ≡ Some 61 =
+      get_elem?-eq-get_or inp 0 {n = i + 3} (omega hlen)
+      ∙ ap Some (ap (λ j. get_or inp j 0) j1 ∙ g1) in
+    let j2 : length inp - 2 ≡ i + 2 = omega hlen in
+    let c2_ne : c2 ≢ 61 =
+      λ eq. ng2 (ap (λ j. get_or inp j 0) j2 ∙ grind only (e2, get_elem?-eq-get_or inp 0 {n = i + 2} (omega hlen), eq)) in
+    let drp_nil : drop (i + 4) inp ≡ [] = drop_of_length-le inp (omega hlen) in
+    let drp4 : drop i inp ≡ [ c0, c1, c2, 61 ] =
+      b64_drop4 inp i c0 c1 c2 61 e0 e1 e2 e3 ∙ ap (λ xs. c0 ∷ c1 ∷ c2 ∷ 61 ∷ xs) drp_nil in
+    ap b64_decode_spec drp4 ∙ grind only (c2_ne, h0, h1, h2, m2)
+
+b64_decode_spec_pad0 :
+    (inp : List ℕ) (i : ℕ) → i ≡ length inp → b64_decode_spec (drop i inp) ≡ Some []
+unfolding b64_decode_spec
+b64_decode_spec_pad0 inp i hi =
+    ap b64_decode_spec (drop_of_length-le inp (omega hi))
+
+pub base64-base64_decode-returns-then-v0-ne0 : base64-base64_decode-returns-then-v0-ne0-goal
+base64-base64_decode-returns-then-v0-ne0 k =
+    let inv = k.loop-i.invariant in
+    let inp = k.args.input.now in
+    let i = k.loop-i.i in
+    let c0 = k.element-input-2.value in
+    let c1 = k.element-input-3.value in
+    let c2 = k.element-input-4.value in
+    let c3 = k.element-input-5.value in
+    let v0 = k.element-value.value in
+    let v1 = k.element-value-2.value in
+    let v2 = k.element-value-3.value in
+    let v3 = k.element-value-4.value in
+    let lv0 = b64_dec_lookup c0 v0 k.ranges-input-2.value k.element-value.is in
+    let lv1 = b64_dec_lookup c1 v1 k.ranges-input-3.value k.element-value-2.is in
+    let lv2 = b64_dec_lookup c2 v2 k.ranges-input-4.value k.element-value-3.is in
+    let lv3 = b64_dec_lookup c3 v3 k.ranges-input-5.value k.element-value-4.is in
+    let bad = b64_flag4_false c0 c1 c2 c3 v0 v1 v2 v3
+                k.ranges-input-2.value k.ranges-input-3.value k.ranges-input-4.value k.ranges-input-5.value
+                lv0 lv1 lv2 lv3 k.if-v0-ne0.is in
+    let drp4 = b64_drop4 inp i c0 c1 c2 c3
+                 k.element-input-2.is k.element-input-3.is k.element-input-4.is k.element-input-5.is in
+    let ne61 : (drop (i + 4) inp ≡ []) → c3 ≢ 61 =
+      elim (dec_lt 0 k.if-input-eq61.pad) [
+        | yes hpos_p ↦
+            let lt_t : ltb 0 k.if-input-eq61.pad ≡ true = (ltb-eq-true_iff 0 k.if-input-eq61.pad).1 hpos_p in
+            let fe4 : k.if-pad-gt0.full_end + 4 ≡ length inp =
+              sym (ap (λ b. k.if-pad-gt0.full_end + cond b 4 0) lt_t) ∙ inv.4 in
+            λ hnil. absurd (omega (fe4, k.loop-i-test.is, inv.3, inv.7, ap length hnil, lengths))
+        | no hnp ↦
+            let p0 : k.if-input-eq61.pad ≡ 0 = omega hnp in
+            let lt_f : ltb 0 k.if-input-eq61.pad ≡ false = (ltb-eq-false_iff 0 k.if-input-eq61.pad).1 (omega p0) in
+            let fe0 : k.if-pad-gt0.full_end ≡ length inp =
+              omega (sym (ap (λ b. k.if-pad-gt0.full_end + cond b 4 0) lt_f) ∙ inv.4) in
+            let last_ne : get_or inp (length inp - 1) 0 ≢ 61 = inv.10 p0 in
+            λ hnil.
+              let len_eq : i + 3 ≡ length inp - 1 =
+                omega (ap length hnil, lengths, inv.2, inv.3, inv.7, fe0, k.loop-i-test.is) in
+              let ge3 = get_elem?-eq-get_or inp 0 {n = i + 3}
+                (omega (ap length hnil, lengths, inv.2, inv.3, inv.7, fe0, k.loop-i-test.is)) in
+              let c3_eq : get_or inp (length inp - 1) 0 ≡ c3 =
+                ap (λ j. get_or inp j 0) (sym len_eq) ∙ grind only (ge3, k.element-input-5.is) in
+              λ eq. last_ne (c3_eq ∙ eq)
+      ] in
+    let tail_none : b64_decode_spec (drop i inp) ≡ None =
+      ap b64_decode_spec drp4 ∙ b64_decode_bad_block4 c0 c1 c2 c3 (drop (i + 4) inp) bad ne61 in
+    let spec_none : b64_decode_spec inp ≡ None =
+      inv.13 ∙ ap (λ r. elim r [ | Some rest ↦ Some (take k.loop-i.o k.loop-i.out ++ rest) | None ↦ None ]) tail_none in
+    b64_decode_none_goal (b64_decode_spec inp) (length k.args.out.old) None spec_none refl
+
+pub base64-base64_decode-returns-then-v1-ne0 : base64-base64_decode-returns-then-v1-ne0-goal
+unfolding b64_decode_spec
+base64-base64_decode-returns-then-v1-ne0 k =
+    let lv0 = b64_dec_lookup k.element-input-2.value k.element-value.value k.ranges-input-2.value k.element-value.is in
+    let lv1 = b64_dec_lookup k.element-input-3.value k.element-value-2.value k.ranges-input-3.value k.element-value-2.is in
+    grind only (k.loop-i.invariant, k.loop-i-test.is, k.if-pad-eq2.is, k.after-if-v0-ne0-then-pad-eq2.branch,
+                lv0, lv1, k.element-input-2.is, k.element-input-3.is,
+                k.ranges-input-2.value, k.ranges-input-3.value,
+                b64_dec_bit7_zero_iff, bit7_or2_zero_iff, bit_and-two-pow-sub-one,
+                drop_next, get_elem?-eq-get_or, lengths)
+
+pub base64-base64_decode-returns-then-v2-ne0 : base64-base64_decode-returns-then-v2-ne0-goal
+unfolding b64_decode_spec
+base64-base64_decode-returns-then-v2-ne0 k =
+    let lv0 = b64_dec_lookup k.element-input-2.value k.element-value.value k.ranges-input-2.value k.element-value.is in
+    let lv1 = b64_dec_lookup k.element-input-3.value k.element-value-2.value k.ranges-input-3.value k.element-value-2.is in
+    let lv2 = b64_dec_lookup k.element-input-4.value k.element-value-3.value k.ranges-input-4.value k.element-value-3.is in
+    grind only (k.loop-i.invariant, k.loop-i-test.is, k.if-pad-eq2.is, k.if-pad-eq1.is,
+                k.after-if-v0-ne0-then-pad-eq1-2.branch,
+                lv0, lv1, lv2, k.element-input-2.is, k.element-input-3.is, k.element-input-4.is,
+                k.ranges-input-2.value, k.ranges-input-3.value, k.ranges-input-4.value,
+                b64_dec_bit7_zero_iff, bit7_or2_zero_iff, bit_and-two-pow-sub-one,
+                drop_next, get_elem?-eq-get_or, lengths)
+
+b64_decode_some_ok :
+    (r : Option (List ℕ)) (cap n : ℕ) (out decoded : List ℕ)
+    → r ≡ Some decoded → n ≡ length decoded → n ≤ cap → take n out ≡ decoded
+    → elim r [ | Some d ↦ cond (leb (length d) cap) ((n ≡ length d) × (take n out ≡ d)) (Some n ≡ None) | None ↦ Some n ≡ None ]
+b64_decode_some_ok (Some d) cap n out decoded eq hn hle ht =
+    let hd : d ≡ decoded = grind_qf eq in
+    let lt_t : leb (length d) cap ≡ true = grind only (hd, hn, hle) in
+    subst (λ b. cond b ((n ≡ length d) × (take n out ≡ d)) (Some n ≡ None)) (sym lt_t)
+      (hn ∙ ap length (sym hd), ht ∙ sym hd)
+b64_decode_some_ok None _ _ _ _ eq _ _ _ = absurd (grind_qf eq)
+
+b64_finish_pad2 :
+    (inp out : List ℕ) (i o c0 c1 v0 v1 : ℕ)
+    → length inp ≡ i + 4
+    → o + 1 ≤ length out
+    → get_elem? inp i ≡ Some c0
+    → get_elem? inp (i + 1) ≡ Some c1
+    → get_or inp (length inp - 1) 0 ≡ 61
+    → get_or inp (length inp - 2) 0 ≡ 61
+    → c0 < 256 → c1 < 256
+    → get_elem? base64-B64_DEC-value c0 ≡ Some v0
+    → get_elem? base64-B64_DEC-value c1 ≡ Some v1
+    → bit_and (bit_or v0 v1) 128 ≡ 0
+    → bit_and v1 15 ≡ 0
+    → b64_decode_spec inp
+      ≡ elim (b64_decode_spec (drop i inp)) [
+          | Some rest ↦ Some (take o out ++ rest)
+          | None ↦ None
+        ]
+    → (b64_decode_spec inp ≡ Some (take o out ++ [ b64_dec_val c0 * 4 + b64_dec_val c1 / 16 ]))
+      × (o + 1 ≡ length (take o out ++ [ b64_dec_val c0 * 4 + b64_dec_val c1 / 16 ]))
+      × (take (o + 1) (set out o (bit_or ((v0 * 4) % 256) (v1 / 16)))
+         ≡ take o out ++ [ b64_dec_val c0 * 4 + b64_dec_val c1 / 16 ])
+b64_finish_pad2 inp out i o c0 c1 v0 v1 hlen ho e0 e1 g1 g2 hc0 hc1 ev0 ev1 hz hm hinv =
+    let lv0 = b64_dec_lookup c0 v0 hc0 ev0 in
+    let lv1 = b64_dec_lookup c1 v1 hc1 ev1 in
+    let ps = (bit7_or2_zero_iff v0 v1).0 hz in
+    let b0_lt : b64_dec_val c0 < 64 = (b64_dec_bit7_zero_iff c0 hc0).0 (ap (λ x. bit_and x 128) (sym lv0) ∙ ps.0) in
+    let b1_lt : b64_dec_val c1 < 64 = (b64_dec_bit7_zero_iff c1 hc1).0 (ap (λ x. bit_and x 128) (sym lv1) ∙ ps.1) in
+    let v0_lt : v0 < 64 = subst (λ x. x < 64) (sym lv0) b0_lt in
+    let v1_lt : v1 < 64 = subst (λ x. x < 64) (sym lv1) b1_lt in
+    let m1 : b64_dec_val c1 % 16 ≡ 0 = sym (bit_and-two-pow-sub-one 4 (b64_dec_val c1)) ∙ ap (λ x. bit_and x 15) (sym lv1) ∙ hm in
+    let tail_eq = b64_decode_spec_pad2 inp i c0 c1 hlen e0 e1 g1 g2 b0_lt b1_lt m1 in
+    let spec_eq = hinv ∙ ap (λ r. elim r [ | Some rest ↦ Some (take o out ++ rest) | None ↦ None ]) tail_eq in
+    let byte_eq : bit_or ((v0 * 4) % 256) (v1 / 16) ≡ b64_dec_val c0 * 4 + b64_dec_val c1 / 16 =
+      b64_dec_byte0 v0 v1 v0_lt v1_lt
+      ∙ ap (λ x. x * 4 + v1 / 16) lv0
+      ∙ ap (λ y. b64_dec_val c0 * 4 + y / 16) lv1 in
+    (spec_eq,
+     omega (ho, lengths),
+     written_next out o (bit_or ((v0 * 4) % 256) (v1 / 16)) (omega ho)
+     ∙ ap (λ b. take o out ++ [ b ]) byte_eq)
+
+b64_finish_pad1 :
+    (inp out : List ℕ) (i o c0 c1 c2 v0 v1 v2 : ℕ)
+    → length inp ≡ i + 4
+    → o + 2 ≤ length out
+    → get_elem? inp i ≡ Some c0
+    → get_elem? inp (i + 1) ≡ Some c1
+    → get_elem? inp (i + 2) ≡ Some c2
+    → get_or inp (length inp - 1) 0 ≡ 61
+    → get_or inp (length inp - 2) 0 ≢ 61
+    → c0 < 256 → c1 < 256 → c2 < 256
+    → get_elem? base64-B64_DEC-value c0 ≡ Some v0
+    → get_elem? base64-B64_DEC-value c1 ≡ Some v1
+    → get_elem? base64-B64_DEC-value c2 ≡ Some v2
+    → bit_and (bit_or (bit_or v0 v1) v2) 128 ≡ 0
+    → bit_and v2 3 ≡ 0
+    → b64_decode_spec inp
+      ≡ elim (b64_decode_spec (drop i inp)) [
+          | Some rest ↦ Some (take o out ++ rest)
+          | None ↦ None
+        ]
+    → (b64_decode_spec inp
+       ≡ Some (take o out ++ [ b64_dec_val c0 * 4 + b64_dec_val c1 / 16, (b64_dec_val c1 % 16) * 16 + b64_dec_val c2 / 4 ]))
+      × (o + 2 ≡ length (take o out ++ [ b64_dec_val c0 * 4 + b64_dec_val c1 / 16, (b64_dec_val c1 % 16) * 16 + b64_dec_val c2 / 4 ]))
+      × (take (o + 2) (set (set out o (bit_or ((v0 * 4) % 256) (v1 / 16))) (o + 1) (bit_or (((bit_and v1 15) * 16) % 256) (v2 / 4)))
+         ≡ take o out ++ [ b64_dec_val c0 * 4 + b64_dec_val c1 / 16, (b64_dec_val c1 % 16) * 16 + b64_dec_val c2 / 4 ])
+b64_finish_pad1 inp out i o c0 c1 c2 v0 v1 v2 hlen ho e0 e1 e2 g1 ng2 hc0 hc1 hc2 ev0 ev1 ev2 hz hm hinv =
+    let lv0 = b64_dec_lookup c0 v0 hc0 ev0 in
+    let lv1 = b64_dec_lookup c1 v1 hc1 ev1 in
+    let lv2 = b64_dec_lookup c2 v2 hc2 ev2 in
+    let p0 = (bit7_or2_zero_iff (bit_or v0 v1) v2).0 hz in
+    let p1 = (bit7_or2_zero_iff v0 v1).0 p0.0 in
+    let b0_lt : b64_dec_val c0 < 64 = (b64_dec_bit7_zero_iff c0 hc0).0 (ap (λ x. bit_and x 128) (sym lv0) ∙ p1.0) in
+    let b1_lt : b64_dec_val c1 < 64 = (b64_dec_bit7_zero_iff c1 hc1).0 (ap (λ x. bit_and x 128) (sym lv1) ∙ p1.1) in
+    let b2_lt : b64_dec_val c2 < 64 = (b64_dec_bit7_zero_iff c2 hc2).0 (ap (λ x. bit_and x 128) (sym lv2) ∙ p0.1) in
+    let v0_lt : v0 < 64 = subst (λ x. x < 64) (sym lv0) b0_lt in
+    let v1_lt : v1 < 64 = subst (λ x. x < 64) (sym lv1) b1_lt in
+    let v2_lt : v2 < 64 = subst (λ x. x < 64) (sym lv2) b2_lt in
+    let m2 : b64_dec_val c2 % 4 ≡ 0 = sym (bit_and-two-pow-sub-one 2 (b64_dec_val c2)) ∙ ap (λ x. bit_and x 3) (sym lv2) ∙ hm in
+    let tail_eq = b64_decode_spec_pad1 inp i c0 c1 c2 hlen e0 e1 e2 g1 ng2 b0_lt b1_lt b2_lt m2 in
+    let spec_eq = hinv ∙ ap (λ r. elim r [ | Some rest ↦ Some (take o out ++ rest) | None ↦ None ]) tail_eq in
+    let byte0_eq : bit_or ((v0 * 4) % 256) (v1 / 16) ≡ b64_dec_val c0 * 4 + b64_dec_val c1 / 16 =
+      b64_dec_byte0 v0 v1 v0_lt v1_lt
+      ∙ ap (λ x. x * 4 + v1 / 16) lv0
+      ∙ ap (λ y. b64_dec_val c0 * 4 + y / 16) lv1 in
+    let byte1_eq : bit_or (((bit_and v1 15) * 16) % 256) (v2 / 4) ≡ (b64_dec_val c1 % 16) * 16 + b64_dec_val c2 / 4 =
+      b64_dec_byte1 v1 v2 v1_lt v2_lt
+      ∙ ap (λ x. (x % 16) * 16 + v2 / 4) lv1
+      ∙ ap (λ y. (b64_dec_val c1 % 16) * 16 + y / 4) lv2 in
+    let b0 = bit_or ((v0 * 4) % 256) (v1 / 16) in
+    let b1 = bit_or (((bit_and v1 15) * 16) % 256) (v2 / 4) in
+    let o2 : o + 2 ≡ (o + 1) + 1 = omega in
+    let out1 = set out o b0 in
+    let w_eq : take (o + 2) (set out1 (o + 1) b1) ≡ take o out ++ [ b0, b1 ] =
+      ap (λ n. take n (set out1 (o + 1) b1)) o2
+      ∙ written_next out1 (o + 1) b1 (omega (ho, lengths))
+      ∙ ap (λ xs. xs ++ [ b1 ]) (written_next out o b0 (omega ho))
+      ∙ append_assoc (take o out) [ b0 ] [ b1 ] in
+    (spec_eq,
+     omega (ho, lengths),
+     w_eq ∙ ap (λ x. take o out ++ [ x, b1 ]) byte0_eq ∙ ap (λ y. take o out ++ [ b64_dec_val c0 * 4 + b64_dec_val c1 / 16, y ]) byte1_eq)
+
+b64_finish_pad0 :
+    (inp out : List ℕ) (i o : ℕ)
+    → i ≡ length inp
+    → o ≤ length out
+    → b64_decode_spec inp
+      ≡ elim (b64_decode_spec (drop i inp)) [
+          | Some rest ↦ Some (take o out ++ rest)
+          | None ↦ None
+        ]
+    → (b64_decode_spec inp ≡ Some (take o out))
+      × (o ≡ length (take o out))
+b64_finish_pad0 inp out i o hi ho hinv =
+    (hinv ∙ ap (λ r. elim r [ | Some rest ↦ Some (take o out ++ rest) | None ↦ None ]) (b64_decode_spec_pad0 inp i hi) ∙ ap Some (append-nil (take o out)),
+     omega (ho, lengths))
+
+pub base64-base64_decode-returns : base64-base64_decode-returns-goal
+base64-base64_decode-returns k =
+    let inv = k.loop-i.invariant in
+    let pad = k.if-input-eq61.pad in
+    let i_eq : k.loop-i.i ≡ k.if-pad-gt0.full_end = omega (inv.0, k.loop-i-test.is) in
+    elim k.if-pad-eq2.branch [
+      | inl w2 ↦
+          let p2 : pad ≡ 2 = w2.if-pad-eq2.is in
+          let lt_t : ltb 0 pad ≡ true = (ltb-eq-true_iff 0 pad).1 (omega p2) in
+          let fe4 : k.if-pad-gt0.full_end + 4 ≡ length k.args.input.now =
+            sym (ap (λ b. k.if-pad-gt0.full_end + cond b 4 0) lt_t) ∙ inv.4 in
+          let eq61 = inv.12 p2 in
+          let fin = b64_finish_pad2 k.args.input.now k.loop-i.out k.loop-i.i k.loop-i.o
+                      w2.element-input-2.value w2.element-input-3.value
+                      w2.element-value.value w2.element-value-2.value
+                      (omega (i_eq, fe4))
+                      (omega (inv.5, inv.6, inv.8, inv.9, p2, i_eq, fe4, k.loop-i.out-keeps_length))
+                      w2.element-input-2.is w2.element-input-3.is
+                      eq61.0 eq61.1
+                      w2.ranges-input-2.value w2.ranges-input-3.value
+                      w2.element-value.is w2.element-value-2.is
+                      w2.if-v0-ne0-then-pad-eq2.is w2.if-v1-ne0.is inv.13 in
+          grind only (k.end-out, w2.out-is, w2.o-is, w2.o.is, k.loop-i.out-keeps_length,
+                      fin, b64_decode_some_ok, inv.5, inv.6, inv.8, inv.9, p2, i_eq, fe4, lengths)
+      | inr wn2 ↦
+          elim wn2.if-pad-eq1.branch [
+            | inl w1 ↦
+                let p1 : pad ≡ 1 = w1.if-pad-eq1.is in
+                let lt_t : ltb 0 pad ≡ true = (ltb-eq-true_iff 0 pad).1 (omega p1) in
+                let fe4 : k.if-pad-gt0.full_end + 4 ≡ length k.args.input.now =
+                  sym (ap (λ b. k.if-pad-gt0.full_end + cond b 4 0) lt_t) ∙ inv.4 in
+                let eq61 = inv.11 p1 in
+                let fin = b64_finish_pad1 k.args.input.now k.loop-i.out k.loop-i.i k.loop-i.o
+                            w1.element-input-2.value w1.element-input-3.value w1.element-input-4.value
+                            w1.element-value.value w1.element-value-2.value w1.element-value-3.value
+                            (omega (i_eq, fe4))
+                            (omega (inv.5, inv.6, inv.8, inv.9, p1, i_eq, fe4, k.loop-i.out-keeps_length))
+                            w1.element-input-2.is w1.element-input-3.is w1.element-input-4.is
+                            eq61.0 eq61.1
+                            w1.ranges-input-2.value w1.ranges-input-3.value w1.ranges-input-4.value
+                            w1.element-value.is w1.element-value-2.is w1.element-value-3.is
+                            w1.if-v0-ne0-then-pad-eq1.is w1.if-v2-ne0.is inv.13 in
+                grind only (k.end-out, wn2.out-is, wn2.o-is, w1.out-is, w1.o-is, w1.o.is, k.loop-i.out-keeps_length,
+                            fin, b64_decode_some_ok, inv.5, inv.6, inv.8, inv.9, p1, i_eq, fe4, lengths)
+            | inr w0 ↦
+                let p0 : pad ≡ 0 = omega (inv.1, wn2.if-pad-eq2.is, w0.if-pad-eq1.is) in
+                let lt_f : ltb 0 pad ≡ false = (ltb-eq-false_iff 0 pad).1 (omega p0) in
+                let fe0 : k.if-pad-gt0.full_end ≡ length k.args.input.now =
+                  omega (sym (ap (λ b. k.if-pad-gt0.full_end + cond b 4 0) lt_f) ∙ inv.4) in
+                let fin = b64_finish_pad0 k.args.input.now k.loop-i.out k.loop-i.i k.loop-i.o
+                            (omega (i_eq, fe0))
+                            (omega (inv.9, k.loop-i.out-keeps_length))
+                            inv.13 in
+                grind only (k.end-out, wn2.out-is, wn2.o-is, w0.out-is, w0.o-is, k.loop-i.out-keeps_length,
+                            fin, b64_decode_some_ok, inv.5, inv.6, inv.8, inv.9, p0, i_eq, fe0, lengths)
+          ]
+    ]

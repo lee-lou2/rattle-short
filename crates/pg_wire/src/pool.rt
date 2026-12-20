@@ -1,0 +1,375 @@
+//! Thread-safe bounded PostgreSQL connection pool with zero `unsafe` blocks.
+//!
+//! Uses `Mutex<PoolState>` + `std::io::pipe()` + `std::os::linux::poll` as an exact-timeout
+//! wakeup doorbell (`ACQUIRE_TIMEOUT = 3s`).
+//! - Uncontended fast path performs zero pipe syscalls.
+//! - Idle connections are reused LIFO (`Vec::pop()`) to keep the hottest PG backend warm.
+//! - `Mutex` is NEVER held during TCP connect, query execution, `Terminate ('X')`, or drop.
+
+use core::time::Duration;
+use std::io::{ErrorKind, PipeReader, PipeWriter, Read, Write, pipe};
+use std::os::fd::AsRawFd;
+use std::os::linux;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use common::DbConfig;
+use crate::conn::{PgConfig, PgConn, PgError};
+
+pub const DEFAULT_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_PENDING_WAKES: u32 = 256;
+const POLLIN: u8 = 1;
+const EINTR: isize = -4;
+
+#[derive(Drop)]
+struct PoolState {
+    idle: Vec<PgConn>,
+    created: u32,
+    max_connections: u32,
+    waiters: u32,
+    pending_wakes: u32,
+    closed: bool,
+    wake_r: PipeReader,
+    wake_w: PipeWriter,
+}
+
+impl PoolState {
+    /// Called ONLY while holding `PoolInner::state` mutex.
+    /// Guarantees `pending_wakes <= 256` (never fills Linux's 64 KiB pipe buffer).
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn post_wake_locked(&mut self) {
+        if self.waiters > self.pending_wakes && self.pending_wakes < MAX_PENDING_WAKES {
+            let one: [u8; 1] = [1];
+            if let Ok(1) = self.wake_w.write(&one) {
+                self.pending_wakes += 1;
+            }
+        }
+    }
+
+    /// Called ONLY while holding `PoolInner::state` mutex when `pending_wakes > 0`.
+    /// Because `pending_wakes` is incremented only after a 1-byte write succeeds under the
+    /// same mutex, reading 1 byte here is guaranteed not to block.
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn drain_one_wake_locked(&mut self) {
+        if self.pending_wakes == 0 {
+            return;
+        }
+        let mut buf: [u8; 1] = [0];
+        let mut tries: usize = 0;
+        while tries < 4 {
+            match self.wake_r.read(&mut buf) {
+                Ok(1) => {
+                    self.pending_wakes -= 1;
+                    return;
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => {
+                    tries += 1;
+                }
+                _ => return,
+            }
+        }
+    }
+}
+
+#[derive(Drop)]
+struct PoolInner {
+    config: PgConfig,
+    read_wake_fd: u32,
+    state: Mutex<PoolState>,
+}
+
+/// Thread-safe, clonable handle to the bounded PostgreSQL connection pool.
+#[derive(Clone, Drop)]
+pub struct PgPool {
+    inner: Arc<PoolInner>,
+}
+
+#[derive(Drop)]
+enum AcquireDecision {
+    GotIdle(PgConn),
+    CreateNew,
+    Wait,
+    Overloaded,
+    Closed,
+}
+
+impl PgPool {
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn connect(config: &DbConfig) -> Result<PgPool, PgError> {
+        PgPool::connect_pg(PgConfig::from_db_config(config))
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn connect_pg(config: PgConfig) -> Result<PgPool, PgError> {
+        if config.max_connections == 0 {
+            return Err(PgError::InvalidConfig("DB_MAX_CONNECTIONS must be >= 1"));
+        }
+        if config.host.is_empty() || config.port == 0 {
+            return Err(PgError::InvalidConfig("DB_HOST or DB_PORT invalid"));
+        }
+        let (wake_r, wake_w) = match pipe() {
+            Ok(pair) => pair,
+            Err(_) => return Err(PgError::Io),
+        };
+        let raw_fd = wake_r.as_raw_fd();
+        if raw_fd < 0 {
+            return Err(PgError::Io);
+        }
+        // Eagerly establish 1 initial connection to fail fast on bad credentials/host.
+        let initial = PgConn::connect(&config)?;
+        let mut idle = Vec::with_capacity(config.max_connections as usize);
+        idle.push(initial);
+        let max_conns = config.max_connections;
+        let inner = PoolInner {
+            config,
+            read_wake_fd: raw_fd.cast_unsigned(),
+            state: Mutex::new(PoolState {
+                idle,
+                created: 1,
+                max_connections: max_conns,
+                waiters: 0,
+                pending_wakes: 0,
+                closed: false,
+                wake_r,
+                wake_w,
+            }),
+        };
+        Ok(PgPool {
+            inner: Arc::new(inner),
+        })
+    }
+
+    #[total]
+    pub fn config(&self) -> &PgConfig {
+        &self.inner.config
+    }
+
+    /// Acquires a connection (idle LIFO or fresh up to `max_connections`) within 3s.
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn acquire(&self) -> Result<PgConn, PgError> {
+        self.acquire_with_timeout(DEFAULT_ACQUIRE_TIMEOUT)
+    }
+
+    /// Acquires a connection within an explicit caller-supplied timeout budget.
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn acquire_with_timeout(&self, timeout: Duration) -> Result<PgConn, PgError> {
+        if timeout.is_zero() {
+            return Err(PgError::Timeout);
+        }
+        let start = match Instant::try_now() {
+            Ok(t) => t,
+            Err(_) => return Err(PgError::Io),
+        };
+        let mut waiting = false;
+
+        loop {
+            let decision = {
+                let mut st = self.inner.state.lock();
+                if waiting {
+                    st.drain_one_wake_locked();
+                }
+                if st.closed {
+                    if waiting {
+                        if st.waiters > 0 {
+                            st.waiters -= 1;
+                        }
+                        if st.waiters > 0 {
+                            st.post_wake_locked();
+                        }
+                    }
+                    AcquireDecision::Closed
+                } else if let Some(conn) = st.idle.pop() {
+                    if waiting {
+                        if st.waiters > 0 {
+                            st.waiters -= 1;
+                        }
+                        if st.waiters > 0 && (!st.idle.is_empty() || st.created < st.max_connections) {
+                            st.post_wake_locked();
+                        }
+                    }
+                    AcquireDecision::GotIdle(conn)
+                } else if st.created < st.max_connections {
+                    st.created += 1;
+                    if waiting {
+                        if st.waiters > 0 {
+                            st.waiters -= 1;
+                        }
+                        if st.waiters > 0 && st.created < st.max_connections {
+                            st.post_wake_locked();
+                        }
+                    }
+                    AcquireDecision::CreateNew
+                } else {
+                    if !waiting {
+                        if st.waiters == u32::MAX {
+                            AcquireDecision::Overloaded
+                        } else {
+                            st.waiters += 1;
+                            waiting = true;
+                            AcquireDecision::Wait
+                        }
+                    } else {
+                        AcquireDecision::Wait
+                    }
+                }
+            };
+
+            match decision {
+                AcquireDecision::Closed => return Err(PgError::PoolClosed),
+                AcquireDecision::Overloaded => return Err(PgError::Timeout),
+                AcquireDecision::GotIdle(conn) => return Ok(conn),
+                AcquireDecision::CreateNew => match PgConn::connect(&self.inner.config) {
+                    Ok(conn) => return Ok(conn),
+                    Err(e) => {
+                        self.release_broken_slot();
+                        return Err(e);
+                    }
+                },
+                AcquireDecision::Wait => {
+                    let elapsed = match Instant::try_now() {
+                        Ok(now) => now.saturating_duration_since(start),
+                        Err(_) => {
+                            self.cancel_waiter();
+                            return Err(PgError::Io);
+                        }
+                    };
+                    let remaining = match timeout.checked_sub(elapsed) {
+                        Some(d) if !d.is_zero() => d,
+                        _ => {
+                            self.cancel_waiter();
+                            return Err(PgError::Timeout);
+                        }
+                    };
+                    let millis = remaining.as_millis();
+                    let timeout_ms: u32 = if millis == 0 {
+                        1
+                    } else if millis < 0x7fff_ffff {
+                        millis as u32
+                    } else {
+                        0x7fff_ffff
+                    };
+                    let [a, b, c, d] = self.inner.read_wake_fd.to_le_bytes();
+                    let mut pfd: [u8; 8] = [a, b, c, d, POLLIN, 0, 0, 0];
+                    let ret = linux::poll(&mut pfd, 1, timeout_ms);
+                    if ret == 0 {
+                        self.cancel_waiter();
+                        return Err(PgError::Timeout);
+                    }
+                    if ret < 0 && ret != EINTR {
+                        self.cancel_waiter();
+                        return Err(PgError::Io);
+                    }
+                }
+            }
+        }
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn cancel_waiter(&self) {
+        let mut st = self.inner.state.lock();
+        if st.waiters > 0 {
+            st.waiters -= 1;
+        }
+        if st.waiters > 0 && (st.closed || !st.idle.is_empty() || st.created < st.max_connections) {
+            st.post_wake_locked();
+        }
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn release_broken_slot(&self) {
+        let mut st = self.inner.state.lock();
+        if st.created > 0 {
+            st.created -= 1;
+        }
+        st.post_wake_locked();
+    }
+
+    /// Returns a connection to the pool. Unhealthy sockets are dropped immediately without
+    /// blocking on a `Terminate ('X')` write (keeps `ready_ping` strictly within 2s on dead peers).
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn release(&self, conn: PgConn) {
+        if !conn.is_healthy() {
+            drop(conn);
+            self.release_broken_slot();
+            return;
+        }
+        let mut reject: Option<PgConn> = None;
+        {
+            let mut st = self.inner.state.lock();
+            if st.closed {
+                if st.created > 0 {
+                    st.created -= 1;
+                }
+                reject = Some(conn);
+                st.post_wake_locked();
+            } else {
+                st.idle.push(conn);
+                st.post_wake_locked();
+            }
+        }
+        if let Some(mut c) = reject {
+            c.terminate();
+        }
+    }
+
+    /// Gracefully closes the pool: wakes all waiters, drains idle connections, and sends
+    /// `Terminate ('X')` outside the mutex. Idempotent.
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn close(&self) {
+        let mut to_close: Vec<PgConn> = Vec::new();
+        {
+            let mut st = self.inner.state.lock();
+            st.closed = true;
+            while let Some(conn) = st.idle.pop() {
+                if st.created > 0 {
+                    st.created -= 1;
+                }
+                to_close.push(conn);
+            }
+            let target = if st.waiters < MAX_PENDING_WAKES {
+                st.waiters
+            } else {
+                MAX_PENDING_WAKES
+            };
+            while st.pending_wakes < target {
+                let one: [u8; 1] = [1];
+                match st.wake_w.write(&one) {
+                    Ok(1) => {
+                        st.pending_wakes += 1;
+                    }
+                    _ => break,
+                }
+            }
+        }
+        while let Some(mut conn) = to_close.pop() {
+            conn.terminate();
+        }
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn shutdown(&self) {
+        self.close();
+    }
+}

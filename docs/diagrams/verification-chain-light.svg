@@ -1,0 +1,165 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 680" width="1120" height="680" role="img" aria-labelledby="vchain-light-title vchain-light-desc">
+  <title id="vchain-light-title">Formal Verification Chain and Honest TCB Boundary</title>
+  <desc id="vchain-light-desc">Five pure-Rattle AnTT contracts compose through MIR semantics, the AnTT proof checker with zero FFI axioms, and Rattle's verified self-hosted O3 backend into a static x86-64 ELF binary, separated from an explicit external TCB boundary listing what is trusted or not proven.</desc>
+  <defs>
+    <clipPath id="vchain-light-clip"><rect x="0.5" y="0.5" width="1119" height="679" rx="10"/></clipPath>
+    <pattern id="vchain-light-dots" width="22" height="22" patternUnits="userSpaceOnUse">
+      <circle cx="1" cy="1" r="0.85" fill="rgba(25,25,26,0.08)"/>
+    </pattern>
+    <marker id="vchain-light-arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+      <polygon points="0 0, 8 3, 0 6" fill="#475569"/>
+    </marker>
+    <marker id="vchain-light-arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+      <polygon points="0 0, 8 3, 0 6" fill="#4a5deb"/>
+    </marker>
+    <marker id="vchain-light-arrow-link" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+      <polygon points="0 0, 8 3, 0 6" fill="#2563eb"/>
+    </marker>
+    <marker id="vchain-light-arrow-slate" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+      <polygon points="0 0, 8 3, 0 6" fill="#64748b"/>
+    </marker>
+  </defs>
+  <g clip-path="url(#vchain-light-clip)">
+    <rect width="1120" height="680" fill="#f9fafb"/>
+    <rect x="0" y="76" width="1120" height="544" fill="url(#vchain-light-dots)" opacity="0.50"/>
+
+    <!-- Header -->
+    <text x="28" y="29" fill="#4a5deb" font-size="9" font-weight="600" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" letter-spacing="0.16em">VERIFICATION CHAIN · ANTT TO X86-64 MACHINE CODE</text>
+    <text x="28" y="52" fill="#19191a" font-size="20" font-weight="700" font-family="'Asta Sans', 'Inter', -apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Segoe UI', sans-serif" letter-spacing="-0.02em">Proof Chain &amp; Honest Trusted Computing Base</text>
+    <text x="28" y="68" fill="#475569" font-size="11" font-family="'Asta Sans', 'Inter', -apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Segoe UI', sans-serif">Every proven guarantee states both what AnTT checks mathematically and where the unverified real-world boundary begins.</text>
+    <line x1="0" y1="76" x2="1120" y2="76" stroke="rgba(25,25,26,0.12)" stroke-width="1"/>
+
+    <!-- Zone 1: Proven Inside Binary -->
+    <rect x="28" y="98" width="1064" height="378" rx="8" fill="rgba(25,25,26,0.025)" stroke="rgba(74,93,235,0.52)" stroke-width="1"/>
+    <rect x="48" y="91" width="376" height="14" rx="2" fill="#f9fafb"/>
+    <text x="236" y="101" text-anchor="middle" fill="#4a5deb" font-size="8" font-weight="600" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" letter-spacing="0.14em">PROVEN WITH 0 FFI AXIOMS · MIR → X86-64 ELF BYTES</text>
+
+    <!-- Arrows (behind nodes) -->
+  <path d="M 292,151.0 H 316 Q 324,151.0 324,159.0 V 279.0 Q 324,287.0 332,287.0 H 364" fill="none" stroke="#4a5deb" stroke-width="1.1"/>
+  <path d="M 292,219.0 H 316 Q 324,219.0 324,227.0 V 279.0 Q 324,287.0 332,287.0 H 364" fill="none" stroke="#4a5deb" stroke-width="1.1"/>
+  <line x1="292" y1="287.0" x2="364" y2="287.0" stroke="#4a5deb" stroke-width="1.3" marker-end="url(#vchain-light-arrow-accent)"/>
+  <path d="M 292,355.0 H 316 Q 324,355.0 324,347.0 V 295.0 Q 324,287.0 332,287.0 H 364" fill="none" stroke="#4a5deb" stroke-width="1.1"/>
+  <path d="M 292,423.0 H 316 Q 324,423.0 324,415.0 V 295.0 Q 324,287.0 332,287.0 H 364" fill="none" stroke="#4a5deb" stroke-width="1.1"/>
+
+    <line x1="564" y1="287.0" x2="624" y2="287.0" stroke="#4a5deb" stroke-width="1.5" marker-end="url(#vchain-light-arrow-accent)"/>
+    <line x1="824" y1="287.0" x2="884" y2="287.0" stroke="#4a5deb" stroke-width="1.5" marker-end="url(#vchain-light-arrow-accent)"/>
+
+    <!-- Edge labels -->
+    <rect x="300" y="261" width="56" height="16" rx="2" fill="#f9fafb"/>
+  <text x="328.0" y="272.0" text-anchor="middle" fill="#4a5deb" font-size="8.5" font-weight="500" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" letter-spacing="0.06em">COMPOSE</text>
+    <rect x="570" y="261" width="48" height="16" rx="2" fill="#f9fafb"/>
+  <text x="594.0" y="272.0" text-anchor="middle" fill="#4a5deb" font-size="8.5" font-weight="500" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" letter-spacing="0.06em">PROVE</text>
+    <rect x="830" y="261" width="48" height="16" rx="2" fill="#f9fafb"/>
+  <text x="854.0" y="272.0" text-anchor="middle" fill="#4a5deb" font-size="8.5" font-weight="500" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" letter-spacing="0.06em">EMIT</text>
+
+    <!-- Left column: 5 contracts -->
+  <rect x="44" y="122" width="248" height="58" rx="6" fill="#f9fafb"/>
+  <rect x="44" y="122" width="248" height="58" rx="6" fill="#ffffff" stroke="#19191a" stroke-width="1"/>
+  <text x="58" y="143" fill="#19191a" font-size="11.5" font-weight="700" font-family="'Asta Sans', 'Inter', -apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Segoe UI', sans-serif">Base62 Bijectivity</text>
+  <text x="58" y="158" fill="#4a5deb" font-size="8.5" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">codec/short_key.rt</text>
+  <text x="58" y="171" fill="#475569" font-size="8.3" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">Catches Rust id=3844 bug</text>
+  <rect x="44" y="190" width="248" height="58" rx="6" fill="#f9fafb"/>
+  <rect x="44" y="190" width="248" height="58" rx="6" fill="#ffffff" stroke="#19191a" stroke-width="1"/>
+  <text x="58" y="211" fill="#19191a" font-size="11.5" font-weight="700" font-family="'Asta Sans', 'Inter', -apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Segoe UI', sans-serif">Zero-CRLF / XSS URLs</text>
+  <text x="58" y="226" fill="#4a5deb" font-size="8.5" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">views · response.rt</text>
+  <text x="58" y="239" fill="#475569" font-size="8.3" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">HTML escape + CSP SHA-256</text>
+  <rect x="44" y="258" width="248" height="58" rx="6" fill="#f9fafb"/>
+  <rect x="44" y="258" width="248" height="58" rx="6" fill="#ffffff" stroke="#19191a" stroke-width="1"/>
+  <text x="58" y="279" fill="#19191a" font-size="11.5" font-weight="700" font-family="'Asta Sans', 'Inter', -apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Segoe UI', sans-serif">SSRF Global-IP</text>
+  <text x="58" y="294" fill="#4a5deb" font-size="8.5" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">security/ssrf.rt</text>
+  <text x="58" y="307" fill="#475569" font-size="8.3" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">21+ IPv4/IPv6 ranges blocked</text>
+  <rect x="44" y="326" width="248" height="58" rx="6" fill="#f9fafb"/>
+  <rect x="44" y="326" width="248" height="58" rx="6" fill="#ffffff" stroke="#19191a" stroke-width="1"/>
+  <text x="58" y="347" fill="#19191a" font-size="11.5" font-weight="700" font-family="'Asta Sans', 'Inter', -apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Segoe UI', sans-serif">GCRA Overflow-Free</text>
+  <text x="58" y="362" fill="#4a5deb" font-size="8.5" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">security/guard.rt</text>
+  <text x="58" y="375" fill="#475569" font-size="8.3" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">Monotonic rate + IPv6 /64</text>
+  <rect x="44" y="394" width="248" height="58" rx="6" fill="#f9fafb"/>
+  <rect x="44" y="394" width="248" height="58" rx="6" fill="#ffffff" stroke="#19191a" stroke-width="1"/>
+  <text x="58" y="415" fill="#19191a" font-size="11.5" font-weight="700" font-family="'Asta Sans', 'Inter', -apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Segoe UI', sans-serif">HTTP Parser Bounds</text>
+  <text x="58" y="430" fill="#4a5deb" font-size="8.5" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">http_engine/parser.rt</text>
+  <text x="58" y="443" fill="#475569" font-size="8.3" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">Smuggling-safe + nosniff</text>
+
+
+    <!-- Main proof pipeline boxes (vertically centered at bus_y=287) -->
+      <rect x="364" y="219" width="200" height="136" rx="6" fill="#f9fafb"/>
+  <rect x="364" y="219" width="200" height="136" rx="6" fill="rgba(74,93,235,0.08)" stroke="#4a5deb" stroke-width="1.4"/>
+  <rect x="374" y="229" width="86" height="15" rx="2" fill="none" stroke="#4a5deb" stroke-width="0.8" stroke-opacity="0.55"/>
+  <text x="417.0" y="239.5" text-anchor="middle" fill="#4a5deb" font-size="7.5" font-weight="600" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" letter-spacing="0.10em">FOCAL · ANTT</text>
+  <text x="464.0" y="263" text-anchor="middle" fill="#4a5deb" font-size="13" font-weight="700" font-family="'Asta Sans', 'Inter', -apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Segoe UI', sans-serif">MIR + Contracts</text>
+  <text x="464.0" y="279" text-anchor="middle" fill="#475569" font-size="9.5" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">requires / ensures</text>
+  <text x="464.0" y="294" text-anchor="middle" fill="#475569" font-size="9.5" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">specs/*.antt · proofs/</text>
+  <text x="464.0" y="309" text-anchor="middle" fill="#475569" font-size="9.5" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">0 proved=False · 0 holes</text>
+  <text x="464.0" y="324" text-anchor="middle" fill="#475569" font-size="9.5" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">no lem / ac / FFI axioms</text>
+
+      <rect x="624" y="219" width="200" height="136" rx="6" fill="#f9fafb"/>
+  <rect x="624" y="219" width="200" height="136" rx="6" fill="#ffffff" stroke="#19191a" stroke-width="1.0"/>
+  <rect x="634" y="229" width="62" height="15" rx="2" fill="none" stroke="#19191a" stroke-width="0.8" stroke-opacity="0.55"/>
+  <text x="665.0" y="239.5" text-anchor="middle" fill="#475569" font-size="7.5" font-weight="600" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" letter-spacing="0.10em">COMPILER</text>
+  <text x="724.0" y="263" text-anchor="middle" fill="#19191a" font-size="13" font-weight="700" font-family="'Asta Sans', 'Inter', -apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Segoe UI', sans-serif">Verified O3 Backend</text>
+  <text x="724.0" y="279" text-anchor="middle" fill="#475569" font-size="9.5" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">Self-hosted O3 compiler</text>
+  <text x="724.0" y="294" text-anchor="middle" fill="#475569" font-size="9.5" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">Preserves MIR semantics</text>
+  <text x="724.0" y="309" text-anchor="middle" fill="#475569" font-size="9.5" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">Lowers to x86-model</text>
+  <text x="724.0" y="324" text-anchor="middle" fill="#475569" font-size="9.5" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">ISA + Linux process spec</text>
+
+      <rect x="884" y="219" width="188" height="136" rx="6" fill="#f9fafb"/>
+  <rect x="884" y="219" width="188" height="136" rx="6" fill="rgba(21,128,61,0.08)" stroke="#15803d" stroke-width="1.1"/>
+  <rect x="894" y="229" width="50" height="15" rx="2" fill="none" stroke="#15803d" stroke-width="0.8" stroke-opacity="0.55"/>
+  <text x="919.0" y="239.5" text-anchor="middle" fill="#15803d" font-size="7.5" font-weight="600" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" letter-spacing="0.10em">OUTPUT</text>
+  <text x="978.0" y="263" text-anchor="middle" fill="#19191a" font-size="13" font-weight="700" font-family="'Asta Sans', 'Inter', -apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Segoe UI', sans-serif">x86-64 ELF Bytes</text>
+  <text x="978.0" y="279" text-anchor="middle" fill="#475569" font-size="9.5" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">Static binary · no glibc</text>
+  <text x="978.0" y="294" text-anchor="middle" fill="#475569" font-size="9.5" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">IsBuiltFrom verdict</text>
+  <text x="978.0" y="309" text-anchor="middle" fill="#475569" font-size="9.5" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">rattle-proofs.json</text>
+  <text x="978.0" y="324" text-anchor="middle" fill="#475569" font-size="9.5" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">FROM scratch ready</text>
+
+
+    <!-- Pure-Rattle syscall isolation pill -->
+    <rect x="364" y="408" width="708" height="44" rx="6" fill="#f9fafb" stroke="rgba(25,25,26,0.12)" stroke-width="0.9"/>
+    <text x="384" y="434" fill="#4a5deb" font-size="9" font-weight="600" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" letter-spacing="0.08em">SPECS/ALLOWS.ANTT</text>
+    <text x="530" y="434" fill="#475569" font-size="9.2" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">codec: no_more · common/views/security: allocations · csprng: getrandom</text>
+
+    <!-- Zone 2: External TCB Boundary (32px clear gap!) -->
+    <rect x="28" y="508" width="1064" height="104" rx="8" fill="rgba(100,116,139,0.05)" stroke="rgba(71,85,105,0.42)" stroke-width="1" stroke-dasharray="5,4"/>
+    <rect x="48" y="501" width="380" height="14" rx="2" fill="#f9fafb"/>
+    <text x="238" y="511" text-anchor="middle" fill="#475569" font-size="8" font-weight="600" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" letter-spacing="0.14em">EXTERNAL TCB &amp; NOT PROVEN · EXPLICIT TRUST BOUNDARY</text>
+  <rect x="44" y="528" width="196" height="74" rx="6" fill="#f9fafb"/>
+  <rect x="44" y="528" width="196" height="74" rx="6" fill="rgba(100,116,139,0.05)" stroke="rgba(71,85,105,0.42)" stroke-width="1" stroke-dasharray="4,3"/>
+  <text x="142.0" y="552" text-anchor="middle" fill="#19191a" font-size="11.5" font-weight="700" font-family="'Asta Sans', 'Inter', -apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Segoe UI', sans-serif">Frontend &amp; AnTT</text>
+  <text x="142.0" y="570" text-anchor="middle" fill="#475569" font-size="8.8" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">.rt → MIR is trusted</text>
+  <text x="142.0" y="586" text-anchor="middle" fill="#475569" font-size="8.5" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">Unaudited research preview</text>
+  <rect x="253" y="528" width="196" height="74" rx="6" fill="#f9fafb"/>
+  <rect x="253" y="528" width="196" height="74" rx="6" fill="rgba(100,116,139,0.05)" stroke="rgba(71,85,105,0.42)" stroke-width="1" stroke-dasharray="4,3"/>
+  <text x="351.0" y="552" text-anchor="middle" fill="#19191a" font-size="11.5" font-weight="700" font-family="'Asta Sans', 'Inter', -apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Segoe UI', sans-serif">x86-model vs Silicon</text>
+  <text x="351.0" y="570" text-anchor="middle" fill="#475569" font-size="8.8" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">Tested, not proved</text>
+  <text x="351.0" y="586" text-anchor="middle" fill="#475569" font-size="8.5" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">Hardware errata excluded</text>
+  <rect x="462" y="528" width="196" height="74" rx="6" fill="#f9fafb"/>
+  <rect x="462" y="528" width="196" height="74" rx="6" fill="rgba(100,116,139,0.05)" stroke="rgba(71,85,105,0.42)" stroke-width="1" stroke-dasharray="4,3"/>
+  <text x="560.0" y="552" text-anchor="middle" fill="#19191a" font-size="11.5" font-weight="700" font-family="'Asta Sans', 'Inter', -apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Segoe UI', sans-serif">Linux Kernel</text>
+  <text x="560.0" y="570" text-anchor="middle" fill="#475569" font-size="8.8" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">epoll · TCP · scheduler</text>
+  <text x="560.0" y="586" text-anchor="middle" fill="#475569" font-size="8.5" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">Syscalls assumed faithful</text>
+  <rect x="671" y="528" width="196" height="74" rx="6" fill="#f9fafb"/>
+  <rect x="671" y="528" width="196" height="74" rx="6" fill="rgba(100,116,139,0.05)" stroke="rgba(71,85,105,0.42)" stroke-width="1" stroke-dasharray="4,3"/>
+  <text x="769.0" y="552" text-anchor="middle" fill="#19191a" font-size="11.5" font-weight="700" font-family="'Asta Sans', 'Inter', -apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Segoe UI', sans-serif">PostgreSQL &amp; TLS</text>
+  <text x="769.0" y="570" text-anchor="middle" fill="#475569" font-size="8.8" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">DB engine · CF Tunnel</text>
+  <text x="769.0" y="586" text-anchor="middle" fill="#475569" font-size="8.5" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">External process boundary</text>
+  <rect x="880" y="528" width="196" height="74" rx="6" fill="#f9fafb"/>
+  <rect x="880" y="528" width="196" height="74" rx="6" fill="rgba(100,116,139,0.05)" stroke="rgba(71,85,105,0.42)" stroke-width="1" stroke-dasharray="4,3"/>
+  <text x="978.0" y="552" text-anchor="middle" fill="#19191a" font-size="11.5" font-weight="700" font-family="'Asta Sans', 'Inter', -apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Segoe UI', sans-serif">Out of Scope</text>
+  <text x="978.0" y="570" text-anchor="middle" fill="#475569" font-size="8.8" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">Constant-time · OOM</text>
+  <text x="978.0" y="586" text-anchor="middle" fill="#475569" font-size="8.5" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">Stack/heap abort unproven</text>
+
+
+    <!-- Legend strip -->
+    <line x1="0" y1="624" x2="1120" y2="624" stroke="rgba(25,25,26,0.12)" stroke-width="1"/>
+    <rect x="28" y="645" width="12" height="12" rx="2" fill="rgba(74,93,235,0.08)" stroke="#4a5deb" stroke-width="1.3"/>
+    <text x="48" y="655" fill="#475569" font-size="9.5" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">AnTT proof kernel</text>
+    <rect x="200" y="645" width="12" height="12" rx="2" fill="#ffffff" stroke="#19191a" stroke-width="1"/>
+    <text x="220" y="655" fill="#475569" font-size="9.5" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">Proven contract / stage</text>
+    <rect x="408" y="645" width="12" height="12" rx="2" fill="rgba(21,128,61,0.08)" stroke="#15803d" stroke-width="1.1"/>
+    <text x="428" y="655" fill="#475569" font-size="9.5" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">Static verified binary</text>
+    <rect x="616" y="645" width="12" height="12" rx="2" fill="rgba(100,116,139,0.05)" stroke="rgba(71,85,105,0.42)" stroke-width="1" stroke-dasharray="3,2"/>
+    <text x="636" y="655" fill="#475569" font-size="9.5" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">Trusted / out of scope</text>
+    <text x="1092" y="655" text-anchor="end" fill="#475569" font-size="9" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">Ref: rattle/docs/THREAT_MODEL.md</text>
+  </g>
+  <rect x="0.5" y="0.5" width="1119" height="679" rx="10" fill="none" stroke="#d8d8dd" stroke-width="1"/>
+</svg>

@@ -1,0 +1,285 @@
+//! Unit tests for pure PG v3 wire framing, binary BE bijections, MD5, SCRAM-SHA-256
+//! (including RFC 7677 test vectors), `DataRow` decoding, and C-string framing safety.
+
+use codec::base64::{base64_decode, base64_encode_32};
+use codec::hmac::{HmacSha256, ct_eq_32, hmac_sha256, xor_32};
+use codec::pbkdf2::pbkdf2_hmac_sha256;
+use codec::sha256::sha256;
+
+use crate::auth::{
+    AuthChallenge, encode_md5_auth, offers_scram_sha256, parse_auth_challenge,
+    parse_scram_server_final, parse_scram_server_first,
+};
+use crate::protocol::{
+    BE_DATA_ROW, BE_READY, FrameSplit, MAX_FRAME_LEN, MAX_FRAME_PAYLOAD, append_cstring,
+    decode_frame_header, decode_i32_be, decode_i64_be, decode_row_bool, decode_row_id_key,
+    decode_row_opt_u32, decode_row_two_bools, decode_u16_be, decode_u32_be, encode_bind_exec_sync_i64,
+    encode_frame_header, encode_i32_be, encode_i64_be, encode_startup, encode_u16_be,
+    encode_u32_be, parse_data_row_spans, parse_error_response, try_split_frame,
+};
+
+#[test]
+#[partial]
+fn be_integer_roundtrips()
+    panics_only_if { ⊤ }
+{
+    assert!(decode_u16_be(encode_u16_be(0)) == 0);
+    assert!(decode_u16_be(encode_u16_be(0x1234)) == 0x1234);
+    assert!(decode_u16_be(encode_u16_be(u16::MAX)) == u16::MAX);
+
+    assert!(decode_u32_be(encode_u32_be(0)) == 0);
+    assert!(decode_u32_be(encode_u32_be(0x0003_0000)) == 0x0003_0000);
+    assert!(decode_u32_be(encode_u32_be(u32::MAX)) == u32::MAX);
+
+    assert!(decode_i32_be(encode_i32_be(-1)) == -1);
+    assert!(decode_i32_be(encode_i32_be(i32::MIN)) == i32::MIN);
+    assert!(decode_i32_be(encode_i32_be(i32::MAX)) == i32::MAX);
+    assert!(decode_i32_be(encode_i32_be(0)) == 0);
+
+    assert!(decode_i64_be(encode_i64_be(-1)) == -1);
+    assert!(decode_i64_be(encode_i64_be(i64::MIN)) == i64::MIN);
+    assert!(decode_i64_be(encode_i64_be(i64::MAX)) == i64::MAX);
+    assert!(decode_i64_be(encode_i64_be(12345)) == 12345);
+}
+
+#[test]
+#[partial]
+fn frame_header_and_partial_split()
+    panics_only_if { ⊤ }
+{
+    let hdr = match encode_frame_header(BE_READY, 1) {
+        Some(h) => h,
+        None => unreachable!(),
+    };
+    assert!(hdr == [b'Z', 0, 0, 0, 5]);
+    let decoded = match decode_frame_header(hdr) {
+        Some(d) => d,
+        None => unreachable!(),
+    };
+    assert!(decoded.tag == BE_READY);
+    assert!(decoded.payload_len == 1);
+
+    // Reject oversized encode and invalid/negative decode lengths.
+    assert!(encode_frame_header(BE_READY, MAX_FRAME_PAYLOAD + 1).is_none());
+    assert!(decode_frame_header([BE_READY, 0, 0, 0, 3]).is_none());
+    assert!(decode_frame_header([BE_READY, 0x80, 0, 0, 0]).is_none());
+    assert!(decode_frame_header([BE_READY, 0x01, 0x00, 0x00, 0x01]).is_none());
+    assert!(MAX_FRAME_LEN == 16 * 1024 * 1024);
+
+    // Partial TCP read transitions.
+    assert!(match try_split_frame(&[b'Z', 0, 0]) {
+        FrameSplit::NeedMore(2) => true,
+        _ => false,
+    });
+    assert!(match try_split_frame(&[b'Z', 0, 0, 0, 5]) {
+        FrameSplit::NeedMore(1) => true,
+        _ => false,
+    });
+    assert!(match try_split_frame(&[b'Z', 0, 0, 0, 5, b'I', b'X']) {
+        FrameSplit::Complete {
+            tag,
+            payload_start,
+            payload_end,
+            next_offset,
+        } => tag == BE_READY && payload_start == 5 && payload_end == 6 && next_offset == 6,
+        _ => false,
+    });
+    assert!(match try_split_frame(&[b'Z', 0xFF, 0xFF, 0xFF, 0xFF]) {
+        FrameSplit::Invalid => true,
+        _ => false,
+    });
+}
+
+#[test]
+#[partial]
+fn cstring_rejects_embedded_nul()
+    panics_only_if { ⊤ }
+{
+    let mut out = Vec::new();
+    assert!(append_cstring(&mut out, b"postgres"));
+    assert!(out.as_slice() == b"postgres\0");
+    assert!(!append_cstring(&mut out, b"bad\0user"));
+    assert!(out.as_slice() == b"postgres\0");
+
+    let mut startup = Vec::new();
+    assert!(!encode_startup(&mut startup, b"a\0b", b"db", b"app"));
+    assert!(startup.is_empty());
+    assert!(encode_startup(&mut startup, b"postgres", b"postgres", b"rattle-short"));
+    assert!(startup.len() > 8);
+}
+
+#[test]
+#[partial]
+fn md5_auth_vector_matches_pg_spec()
+    panics_only_if { ⊤ }
+{
+    let mut out = Vec::new();
+    let salt: [u8; 4] = [0x01, 0x02, 0x03, 0x04];
+    assert!(encode_md5_auth(&mut out, b"postgres", b"secret", &salt));
+    // 'p' + len(40) + "md5bb41a296aab6baccb36ff243a562abff\0"
+    assert!(out.len() == 41);
+    assert!(out[0] == b'p');
+    assert!(&out.as_slice()[5..40] == b"md5bb41a296aab6baccb36ff243a562abff");
+    assert!(out[40] == 0);
+}
+
+#[test]
+#[partial]
+fn sasl_mechanism_filter_rejects_plus()
+    panics_only_if { ⊤ }
+{
+    assert!(!offers_scram_sha256(b"SCRAM-SHA-256-PLUS\0\0"));
+    assert!(offers_scram_sha256(b"SCRAM-SHA-256-PLUS\0SCRAM-SHA-256\0\0"));
+    assert!(!offers_scram_sha256(b"GSS\0SSPI\0\0"));
+    assert!(!offers_scram_sha256(b"SCRAM-SHA-256")); // missing NUL terminator
+}
+
+#[test]
+#[partial]
+fn scram_parsers_and_rfc7677_vector()
+    panics_only_if { ⊤ }
+{
+    // Rejects AuthenticationOk with trailing payload and accepts valid SASL challenge.
+    assert!(parse_auth_challenge(&[0, 0, 0, 0, 1]).is_none());
+    assert!(match parse_auth_challenge(&[0, 0, 0, 0]) {
+        Some(AuthChallenge::Ok) => true,
+        _ => false,
+    });
+
+    let cnonce = b"rOprNGfwEbeRWgbNEkqO";
+    let sfirst = b"r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096";
+    let parsed = match parse_scram_server_first(sfirst, cnonce) {
+        Some(p) => p,
+        None => unreachable!(),
+    };
+    assert!(parsed.iterations == 4096);
+
+    // Rejects equal-length nonce, wrong prefix, mandatory m=, dup r=, i=0, i>1_000_000, trailing comma.
+    assert!(parse_scram_server_first(b"r=rOprNGfwEbeRWgbNEkqO,s=AAAA,i=4096", cnonce).is_none());
+    assert!(parse_scram_server_first(b"r=WRONGPREFIX1234567890X,s=AAAA,i=4096", cnonce).is_none());
+    assert!(parse_scram_server_first(b"m=ext,r=rOprNGfwEbeRWgbNEkqOabc,s=AAAA,i=4096", cnonce).is_none());
+    assert!(parse_scram_server_first(b"r=rOprNGfwEbeRWgbNEkqO1,r=rOprNGfwEbeRWgbNEkqO2,s=AAAA,i=4096", cnonce).is_none());
+    assert!(parse_scram_server_first(b"r=rOprNGfwEbeRWgbNEkqO1,s=AAAA,i=0", cnonce).is_none());
+    assert!(parse_scram_server_first(b"r=rOprNGfwEbeRWgbNEkqO1,s=AAAA,i=1000001", cnonce).is_none());
+    assert!(parse_scram_server_first(b"r=rOprNGfwEbeRWgbNEkqO1,s=AAAA,i=4096,", cnonce).is_none());
+    assert!(parse_scram_server_first(b"r=rOprNGfwEbeRWgbNEkqO1,s=,i=4096", cnonce).is_none());
+
+    // Rejects server-final e=, m=, duplicate v=, empty v=.
+    assert!(parse_scram_server_final(b"e=invalid-proof").is_none());
+    assert!(parse_scram_server_final(b"m=foo,v=AAAA").is_none());
+    assert!(parse_scram_server_final(b"v=AAAA,v=BBBB").is_none());
+    assert!(parse_scram_server_final(b"v=").is_none());
+
+    // Full RFC 7677 §3 cryptographic verification using codec primitives.
+    let mut salt: [u8; 32] = [0; 32];
+    let salt_len = match base64_decode(&sfirst[parsed.salt_start..parsed.salt_end], &mut salt) {
+        Some(n) => n,
+        None => unreachable!(),
+    };
+    let salted = match pbkdf2_hmac_sha256(b"pencil", &salt[..salt_len], parsed.iterations) {
+        Some(k) => k,
+        None => unreachable!(),
+    };
+    let client_key = hmac_sha256(&salted, b"Client Key");
+    let stored_key = sha256(&client_key);
+    let server_key = hmac_sha256(&salted, b"Server Key");
+
+    let cfirst_bare = b"n=user,r=rOprNGfwEbeRWgbNEkqO";
+    let cfinal_nop = b"c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0";
+
+    let mut ch = HmacSha256::new(&stored_key);
+    ch.update(cfirst_bare);
+    ch.update(b",");
+    ch.update(sfirst);
+    ch.update(b",");
+    ch.update(cfinal_nop);
+    let proof = xor_32(&client_key, &ch.finalize());
+    let proof_b64 = base64_encode_32(&proof);
+    assert!(&proof_b64 == b"dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=");
+
+    let mut sh = HmacSha256::new(&server_key);
+    sh.update(cfirst_bare);
+    sh.update(b",");
+    sh.update(sfirst);
+    sh.update(b",");
+    sh.update(cfinal_nop);
+    let server_sig = sh.finalize();
+    let sfinal = b"v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=";
+    let pf = match parse_scram_server_final(sfinal) {
+        Some(p) => p,
+        None => unreachable!(),
+    };
+    let mut got_sig: [u8; 32] = [0; 32];
+    assert!(base64_decode(&sfinal[pf.sig_start..pf.sig_end], &mut got_sig) == Some(32));
+    assert!(ct_eq_32(&got_sig, &server_sig));
+}
+
+#[test]
+#[partial]
+fn data_row_bounds_and_decoders()
+    panics_only_if { ⊤ }
+{
+    // Valid 2-col (i64 id = 12345, text random_key = "AbXy").
+    let mut row = Vec::new();
+    row.extend_from_bytes(&encode_u16_be(2));
+    row.extend_from_bytes(&encode_i32_be(8));
+    row.extend_from_bytes(&encode_i64_be(12345));
+    row.extend_from_bytes(&encode_i32_be(4));
+    row.extend_from_bytes(b"AbXy");
+    let (id, (s, e)) = match decode_row_id_key(row.as_slice()) {
+        Some(v) => v,
+        None => unreachable!(),
+    };
+    assert!(id == 12345);
+    assert!(&row.as_slice()[s..e] == b"AbXy");
+
+    // Trailing garbage rejected.
+    row.push(0);
+    assert!(decode_row_id_key(row.as_slice()).is_none());
+
+    // Invalid negative length (-2) rejected; -1 (NULL) accepted.
+    let mut null_row = Vec::new();
+    null_row.extend_from_bytes(&encode_u16_be(1));
+    null_row.extend_from_bytes(&encode_i32_be(-1));
+    let mut spans: [Option<(usize, usize)>; 1] = [None; 1];
+    assert!(parse_data_row_spans(null_row.as_slice(), &mut spans) == Some(1));
+    assert!(spans[0].is_none());
+    assert!(decode_row_opt_u32(null_row.as_slice()) == Some(None));
+
+    let mut bad_neg = Vec::new();
+    bad_neg.extend_from_bytes(&encode_u16_be(1));
+    bad_neg.extend_from_bytes(&encode_i32_be(-2));
+    assert!(parse_data_row_spans(bad_neg.as_slice(), &mut spans).is_none());
+
+    // Bool / two-bool decoders.
+    let mut bool_row = Vec::new();
+    bool_row.extend_from_bytes(&encode_u16_be(1));
+    bool_row.extend_from_bytes(&encode_i32_be(1));
+    bool_row.push(b't');
+    assert!(decode_row_bool(bool_row.as_slice()) == Some(true));
+
+    let mut two_bool = Vec::new();
+    two_bool.extend_from_bytes(&encode_u16_be(2));
+    two_bool.extend_from_bytes(&encode_i32_be(1));
+    two_bool.push(b't');
+    two_bool.extend_from_bytes(&encode_i32_be(1));
+    two_bool.push(b'f');
+    assert!(decode_row_two_bools(two_bool.as_slice()) == Some((true, false)));
+
+    // ErrorResponse parses SQLSTATE 26000.
+    let err_info = parse_error_response(b"C26000\0Mprepared statement does not exist\0\0");
+    assert!(err_info.is_invalid_statement());
+    assert!(!err_info.is_fatal_connection());
+
+    // Warm pipelined Bind+Execute+Sync for s_find_id produces 3 valid back-to-back frames.
+    let mut wire = Vec::new();
+    let fmts: [u16; 11] = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    assert!(encode_bind_exec_sync_i64(&mut wire, b"s_find_id", 42, &fmts));
+    assert!(match try_split_frame(wire.as_slice()) {
+        FrameSplit::Complete { tag: b'B', .. } => true,
+        _ => false,
+    });
+    assert!(wire.len() >= 5);
+    assert!(wire[wire.len() - 5] == b'S');
+    let _ = BE_DATA_ROW;
+}

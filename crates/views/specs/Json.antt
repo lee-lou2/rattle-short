@@ -1,0 +1,26 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌≤◌
+from RattleGenerated.Prelude use
+    Bool, List, [], eqb, false, length, leb, ltb, not, true, ◌&&◌, ◌++◌, ◌||◌, ◌∷◌, ◌≡◌
+from std.Bool use cond
+
+abbrev pub MAX_BODY_BYTES : ℕ
+MAX_BODY_BYTES = 32768
+
+abbrev pub MAX_JSON_DEPTH : ℕ
+MAX_JSON_DEPTH = 64
+
+-- Bytes allowed unescaped inside a JSON string output (no '"' (34), '\\' (92), or 0x00..=0x1F).
+abbrev pub is_safe_json_content_byte : ℕ → Bool
+is_safe_json_content_byte b =
+    leb 0x20 b && not (eqb b 34) && not (eqb b 92)
+
+abbrev pub all_safe_json_content : List ℕ → Bool
+all_safe_json_content [] = true
+all_safe_json_content (b ∷ rest) = is_safe_json_content_byte b && all_safe_json_content rest
+
+-- Exact error status mapping matching `url-shortener/src/error.rs::ApiJson`.
+abbrev pub json_err_status : ℕ → ℕ
+json_err_status zero = 413 -- PayloadTooLarge
+json_err_status (suc zero) = 415 -- UnsupportedMediaType
+json_err_status (suc (suc zero)) = 422 -- UnprocessableEntity
+json_err_status _ = 400 -- BadRequest

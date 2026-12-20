@@ -1,0 +1,17 @@
+//! Shared configuration, error types, domain models, wire/service constants, and static asset helpers.
+//!
+//! Pure, total (except `SocketAddr::from_str` in `Config`), zero-FFI crate.
+
+#![targets("x86_64-linux")]
+#![total]
+
+pub mod assets;
+pub mod config;
+pub mod constants;
+pub mod error;
+pub mod model;
+
+pub use assets::StaticAsset;
+pub use config::{Config, ConfigError};
+pub use error::{AppError, AppResult};
+pub use model::{DbConfig, LinkFields, LinkIdentity, LinkRecord, ValidatedLinkFields};

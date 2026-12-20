@@ -1,0 +1,457 @@
+-- Loop invariants and termination measures for all `#[total]` loops in `crates/codec`.
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Numbers.Bits use big_endian, little_endian
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    length, ltb, refl, take, true, ℕ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌
+from Rattle.codec.specs.ShortKey use
+    I64_MAX, LEGACY_ID_MAX, base62_digit_char, base62_digit_value, decode_base62_acc,
+    encode_base62_fuel, is_valid_rk_bytes
+from Rattle.codec.specs.Hex use hex_encode_spec, hex_nibble
+from Rattle.codec.specs.Base64 use b64_char, b64_dec_val, b64_decode_spec, b64_encode_spec
+from Rattle.codec.specs.Sha256 use
+    Sha256Core, Sha256Holds, U64_MOD, extend_schedule, load_be32_words, normalize_crlf_go,
+    sha256_compress, sha256_iv, sha256_rounds, sha256_schedule, words_to_be_bytes
+from Rattle.codec.specs.Hmac use
+    HmacHolds, hmac_normalize_key, pbkdf2_hmac_sha256_spec, pbkdf2_iter, xor_bytes_spec,
+    xor_with_byte
+from Rattle.codec.specs.Md5 use
+    Md5Core, Md5Holds, load_le32_words, md5_compress, md5_iv, md5_rounds, words_to_le_bytes
+from Rattle.codec.types use Legacy, V1
+from native.List use get_or, replicate
+
+from Rattle.codec.crate.given use
+    short_key-parse_short_key-given,
+    short_key-encode_short_key_into-given,
+    hex-hex_encode_16-given,
+    hex-hex_encode_32-given,
+    hex-hex_encode-given,
+    base64-base64_encode_18-given,
+    base64-base64_encode_32-given,
+    base64-base64_encode-given,
+    base64-base64_decode-given,
+    sha256-compress-given,
+    sha256-impl-Sha256-update-given,
+    sha256-impl-Sha256-finalize-given,
+    sha256-sha256_crlf_normalized_b64-given,
+    hmac-impl-HmacSha256-new-given,
+    hmac-xor_32-given,
+    hmac-ct_eq_32-given,
+    hmac-ct_eq_slice-given,
+    pbkdf2-pbkdf2_hmac_sha256-given,
+    md5-compress-given,
+    md5-impl-Md5-update-given,
+    md5-impl-Md5-finalize-given,
+    md5-pg_md5_password-given
+
+-- ---- short_key
+
+abbrev pub short_key-parse_short_key {𝓁} : short_key-parse_short_key-given {𝓁, _}
+short_key-parse_short_key = record {
+  scan_short = λ now.
+    (1 ≤ now.i)
+    × (now.i ≤ now.mid_len)
+    × (now.mid_len ≤ 10)
+    × (now.mid_start + now.mid_len ≤ length now.key.now)
+    × (now.id < 62 ^ now.i)
+    × (0 < now.id)
+    × (decode_base62_acc now.id (take (now.mid_len - now.i) (drop (now.mid_start + now.i) now.key.now))
+       ≡ decode_base62_acc now.first (take (now.mid_len - 1) (drop (now.mid_start + 1) now.key.now)));
+  scan_short-measure = λ now. now.mid_len - now.i;
+  scan_long = λ now.
+    (1 ≤ now.i)
+    × (now.i ≤ 10)
+    × (now.mid_len ≡ 11)
+    × (now.mid_start + now.mid_len ≤ length now.key.now)
+    × (now.id < 62 ^ now.i)
+    × (0 < now.id)
+    × (decode_base62_acc now.id (take (10 - now.i) (drop (now.mid_start + now.i) now.key.now))
+       ≡ decode_base62_acc now.first (take 9 (drop (now.mid_start + 1) now.key.now)));
+  scan_long-measure = λ now. 10 - now.i;
+}
+
+abbrev pub short_key-encode_short_key_into {𝓁} : short_key-encode_short_key_into-given {𝓁, _}
+short_key-encode_short_key_into = record {
+  div_digits = λ now.
+    (now.start ≤ 11)
+    × (0 < now.id_u64)
+    × (now.id_u64 ≤ I64_MAX)
+    × (now.is_v1 ≡ eqb (length (elim now.args.rk [ V1 bs ↦ bs | Legacy bs ↦ bs ])) 4)
+    × (is_valid_rk_bytes (elim now.args.rk [ V1 bs ↦ bs | Legacy bs ↦ bs ]) ≡ true)
+    × (now.is_v1 ≡ false → now.id_u64 ≤ LEGACY_ID_MAX)
+    × (now.val < 62 ^ now.start)
+    × (encode_base62_fuel now.start now.val (drop now.start now.digits)
+       ≡ encode_base62_fuel 11 now.id_u64 []);
+  div_digits-measure = λ now. now.start;
+  copy_digits = λ now.
+    (now.i ≤ now.dlen)
+    × (now.dlen ≤ 11)
+    × (now.start + now.dlen ≡ 11)
+    × (0 < now.id_u64)
+    × (now.id_u64 ≤ I64_MAX)
+    × (now.val ≡ 0)
+    × (now.is_v1 ≡ eqb (length (elim now.args.rk [ V1 bs ↦ bs | Legacy bs ↦ bs ])) 4)
+    × (is_valid_rk_bytes (elim now.args.rk [ V1 bs ↦ bs | Legacy bs ↦ bs ]) ≡ true)
+    × (now.is_v1 ≡ false → now.id_u64 ≤ LEGACY_ID_MAX)
+    × (now.cursor ≡ (cond now.is_v1 2 1) + now.i)
+    × (now.cursor + (now.dlen - now.i) + (cond now.is_v1 2 1) ≤ 15)
+    × (take (cond now.is_v1 2 1) now.out.old
+       ≡ take (cond now.is_v1 2 1) (elim now.args.rk [ V1 bs ↦ bs | Legacy bs ↦ bs ]))
+    × (take now.i (drop (cond now.is_v1 2 1) now.out.old)
+       ≡ take now.i (drop now.start now.digits))
+    × ((j : ℕ) → now.cursor ≤ j → j < 15 → get_or now.out.old j 0 ≡ 0);
+  copy_digits-measure = λ now. now.dlen - now.i;
+}
+
+-- ---- hex
+
+abbrev pub hex-hex_encode_16 {𝓁} : hex-hex_encode_16-given {𝓁, _}
+hex-hex_encode_16 = record {
+  loop-i = λ now.
+    (now.i ≤ 16)
+    × (take (now.i * 2) now.out ≡ hex_encode_spec (take now.i now.digest.now));
+  loop-i-measure = λ now. 16 - now.i;
+}
+
+abbrev pub hex-hex_encode_32 {𝓁} : hex-hex_encode_32-given {𝓁, _}
+hex-hex_encode_32 = record {
+  loop-i = λ now.
+    (now.i ≤ 32)
+    × (take (now.i * 2) now.out ≡ hex_encode_spec (take now.i now.digest.now));
+  loop-i-measure = λ now. 32 - now.i;
+}
+
+abbrev pub hex-hex_encode {𝓁} : hex-hex_encode-given {𝓁, _}
+hex-hex_encode = record {
+  loop-i = λ now.
+    (now.i ≤ now.n)
+    × (now.n ≡ length now.input.now)
+    × (take (now.i * 2) now.out.old ≡ hex_encode_spec (take now.i now.input.now));
+  loop-i-measure = λ now. now.n - now.i;
+}
+
+-- ---- base64
+
+abbrev pub base64-base64_encode_18 {𝓁} : base64-base64_encode_18-given {𝓁, _}
+base64-base64_encode_18 = record {
+  loop-i = λ now.
+    (now.i ≤ 18)
+    × (now.i % 3 ≡ 0)
+    × (now.o * 3 ≡ now.i * 4)
+    × (take now.o now.out ≡ b64_encode_spec (take now.i now.input.now));
+  loop-i-measure = λ now. 18 - now.i;
+}
+
+abbrev pub base64-base64_encode_32 {𝓁} : base64-base64_encode_32-given {𝓁, _}
+base64-base64_encode_32 = record {
+  loop-i = λ now.
+    (now.i ≤ 30)
+    × (now.i % 3 ≡ 0)
+    × (now.o * 3 ≡ now.i * 4)
+    × (take now.o now.out ≡ b64_encode_spec (take now.i now.digest.now));
+  loop-i-measure = λ now. 30 - now.i;
+}
+
+abbrev pub base64-base64_encode {𝓁} : base64-base64_encode-given {𝓁, _}
+base64-base64_encode = record {
+  loop-i = λ now.
+    (now.i ≤ now.full)
+    × (now.full ≡ length now.input.now / 3 * 3)
+    × (now.i % 3 ≡ 0)
+    × (now.o * 3 ≡ now.i * 4)
+    × (take now.o now.out.old ≡ b64_encode_spec (take now.i now.input.now));
+  loop-i-measure = λ now. now.full - now.i;
+}
+
+abbrev pub base64-base64_decode {𝓁} : base64-base64_decode-given {𝓁, _}
+base64-base64_decode = record {
+  loop-i = λ now.
+    (now.i ≤ now.full_end)
+    × (now.pad ≤ 2)
+    × (0 < length now.input.now)
+    × (length now.input.now % 4 ≡ 0)
+    × (now.full_end + cond (ltb 0 now.pad) 4 0 ≡ length now.input.now)
+    × (now.expected_len ≡ length now.input.now / 4 * 3 - now.pad)
+    × (now.expected_len ≤ length now.out.old)
+    × (now.i % 4 ≡ 0)
+    × (now.o * 4 ≡ now.i * 3)
+    × (now.o ≤ length now.out.old)
+    × (now.pad ≡ 0 → get_or now.input.now (length now.input.now - 1) 0 ≢ 61)
+    × (now.pad ≡ 1 →
+        (get_or now.input.now (length now.input.now - 1) 0 ≡ 61)
+        × (get_or now.input.now (length now.input.now - 2) 0 ≢ 61))
+    × (now.pad ≡ 2 →
+        (get_or now.input.now (length now.input.now - 1) 0 ≡ 61)
+        × (get_or now.input.now (length now.input.now - 2) 0 ≡ 61))
+    × (b64_decode_spec now.input.now
+       ≡ elim (b64_decode_spec (drop now.i now.input.now)) [
+           | Some rest ↦ Some (take now.o now.out.old ++ rest)
+           | None ↦ None
+         ]);
+  loop-i-measure = λ now. now.full_end - now.i;
+}
+
+-- ---- sha256
+
+abbrev pub sha256-compress {𝓁} : sha256-compress-given {𝓁, _}
+sha256-compress = record {
+  load = λ now.
+    (now.i ≤ 16)
+    × (take now.i now.w ≡ load_be32_words now.i now.args.block.now);
+  load-measure = λ now. 16 - now.i;
+  expand = λ now.
+    (16 ≤ now.t)
+    × (now.t ≤ 64)
+    × (extend_schedule (64 - now.t) now.t (take now.t now.w) ≡ sha256_schedule now.args.block.now);
+  expand-measure = λ now. 64 - now.t;
+  rounds = λ now.
+    (now.r ≤ 64)
+    × (sha256_rounds (64 - now.r) now.r
+         [ now.a, now.b, now.c, now.d, now.e, now.f, now.g, now.h ]
+         now.w
+       ≡ sha256_rounds 64 0 now.args.state.old (sha256_schedule now.args.block.now));
+  rounds-measure = λ now. 64 - now.r;
+}
+
+abbrev pub sha256-impl-Sha256-update {𝓁} : sha256-impl-Sha256-update-given {𝓁, _}
+sha256-impl-Sha256-update = record {
+  feed = λ now.
+    (now.idx ≤ now.len)
+    × (now.len ≡ length now.data.now)
+    × (now.self.old.block_len < 64)
+    × (now.self.old.total_bytes ≡ (now.args.self.old.total_bytes + now.len) % U64_MOD)
+    × ((s : List ℕ)
+       → Sha256Core now.args.self.old.state now.args.self.old.block now.args.self.old.block_len s
+       → Sha256Core now.self.old.state now.self.old.block now.self.old.block_len (s ++ take now.idx now.data.now));
+  feed-measure = λ now. now.len - now.idx;
+  copy = λ now.
+    (now.j ≤ now.take_n)
+    × (now.idx + now.take_n ≤ now.len)
+    × (now.len ≡ length now.data.now)
+    × (now.self.old.block_len + now.take_n ≤ 64)
+    × (now.self.old.state ≡ now.self-initial.old.state)
+    × (now.self.old.block_len ≡ now.self-initial.old.block_len)
+    × (now.self.old.total_bytes ≡ now.self-initial.old.total_bytes)
+    × (take now.self.old.block_len now.self.old.block ≡ take now.self.old.block_len now.self-initial.old.block)
+    × (take now.j (drop now.self.old.block_len now.self.old.block) ≡ take now.j (drop now.idx now.data.now));
+  copy-measure = λ now. now.take_n - now.j;
+}
+
+abbrev pub sha256-impl-Sha256-finalize {𝓁} : sha256-impl-Sha256-finalize-given {𝓁, _}
+sha256-impl-Sha256-finalize = record {
+  pad_hi = λ now.
+    (now.self.block_len ≤ 64)
+    × (now.args.self.block_len < now.self.block_len)
+    × (56 ≤ now.args.self.block_len)
+    × (now.self.state ≡ now.args.self.state)
+    × (take (now.args.self.block_len + 1) now.self.block
+       ≡ take now.args.self.block_len now.args.self.block ++ [ 0x80 ])
+    × ((j : ℕ) → now.args.self.block_len + 1 ≤ j → j < now.self.block_len → get_or now.self.block j 0 ≡ 0);
+  pad_hi-measure = λ now. 64 - now.self.block_len;
+  pad_lo = λ now.
+    (now.self.block_len ≤ 56)
+    × (now.args.self.block_len < 64)
+    × cond (ltb now.args.self.block_len 56)
+        ((now.self.state ≡ now.args.self.state)
+         × (now.args.self.block_len < now.self.block_len)
+         × (take (now.args.self.block_len + 1) now.self.block
+            ≡ take now.args.self.block_len now.args.self.block ++ [ 0x80 ])
+         × ((j : ℕ) → now.args.self.block_len + 1 ≤ j → j < now.self.block_len → get_or now.self.block j 0 ≡ 0))
+        ((now.self.state
+          ≡ sha256_compress now.args.self.state
+              (take now.args.self.block_len now.args.self.block ++ [ 0x80 ] ++ replicate (63 - now.args.self.block_len) 0))
+         × (take now.self.block_len now.self.block ≡ replicate now.self.block_len 0));
+  pad_lo-measure = λ now. 56 - now.self.block_len;
+  write_len = λ now.
+    (now.i ≤ 8)
+    × (now.args.self.block_len < 64)
+    × (now.len_bytes ≡ big_endian 8 ((now.args.self.total_bytes * 8) % U64_MOD))
+    × cond (ltb now.args.self.block_len 56)
+        ((now.self.state ≡ now.args.self.state)
+         × (take 56 now.self.block
+            ≡ take now.args.self.block_len now.args.self.block ++ [ 0x80 ] ++ replicate (55 - now.args.self.block_len) 0))
+        ((now.self.state
+          ≡ sha256_compress now.args.self.state
+              (take now.args.self.block_len now.args.self.block ++ [ 0x80 ] ++ replicate (63 - now.args.self.block_len) 0))
+         × (take 56 now.self.block ≡ replicate 56 0))
+    × (take now.i (drop 56 now.self.block) ≡ take now.i now.len_bytes);
+  write_len-measure = λ now. 8 - now.i;
+  write_out = λ now.
+    (now.w ≤ 8)
+    × (take (now.w * 4) now.out ≡ words_to_be_bytes (take now.w now.self.state));
+  write_out-measure = λ now. 8 - now.w;
+}
+
+abbrev pub sha256-sha256_crlf_normalized_b64 {𝓁} : sha256-sha256_crlf_normalized_b64-given {𝓁, _}
+sha256-sha256_crlf_normalized_b64 = record {
+  norm = λ now.
+    (now.i ≤ now.n)
+    × (now.n ≡ length now.script.now)
+    × ((s : List ℕ)
+       × Sha256Holds now.h.state now.h.block now.h.block_len now.h.total_bytes s
+       × (s ++ normalize_crlf_go now.pending_cr (drop now.i now.script.now)
+          ≡ normalize_crlf_go false now.script.now));
+  norm-measure = λ now. now.n - now.i;
+}
+
+-- ---- hmac & pbkdf2
+
+abbrev pub hmac-impl-HmacSha256-new {𝓁} : hmac-impl-HmacSha256-new-given {𝓁, _}
+hmac-impl-HmacSha256-new = record {
+  copy_digest = λ now.
+    (now.i ≤ 32)
+    × (64 < length now.args.key.now)
+    × (take now.i now.k0 ≡ take now.i now.digest)
+    × ((j : ℕ) → now.i ≤ j → j < 64 → get_or now.k0 j 0 ≡ 0);
+  copy_digest-measure = λ now. 32 - now.i;
+  copy_key = λ now.
+    (now.i ≤ now.n)
+    × (now.n ≡ length now.args.key.now)
+    × (now.n ≤ 64)
+    × (take now.i now.k0 ≡ take now.i now.args.key.now)
+    × ((j : ℕ) → now.i ≤ j → j < 64 → get_or now.k0 j 0 ≡ 0);
+  copy_key-measure = λ now. now.n - now.i;
+  build_pads = λ now.
+    (now.i ≤ 64)
+    × (now.k0 ≡ hmac_normalize_key now.args.key.now)
+    × (take now.i now.ipad_block ≡ xor_with_byte 0x36 (take now.i now.k0))
+    × (take now.i now.opad_block ≡ xor_with_byte 0x5c (take now.i now.k0));
+  build_pads-measure = λ now. 64 - now.i;
+}
+
+abbrev pub hmac-xor_32 {𝓁} : hmac-xor_32-given {𝓁, _}
+hmac-xor_32 = record {
+  loop-i = λ now.
+    (now.i ≤ 32)
+    × (take now.i now.out ≡ xor_bytes_spec (take now.i now.a.now) (take now.i now.b.now));
+  loop-i-measure = λ now. 32 - now.i;
+}
+
+abbrev pub hmac-ct_eq_32 {𝓁} : hmac-ct_eq_32-given {𝓁, _}
+hmac-ct_eq_32 = record {
+  loop-i = λ now.
+    (now.i ≤ 32)
+    × (eqb now.diff 0 ≡ true ↔ (take now.i now.a.now ≡ take now.i now.b.now));
+  loop-i-measure = λ now. 32 - now.i;
+}
+
+abbrev pub hmac-ct_eq_slice {𝓁} : hmac-ct_eq_slice-given {𝓁, _}
+hmac-ct_eq_slice = record {
+  loop-i = λ now.
+    (now.i ≤ now.len)
+    × (now.len ≡ length now.a.now)
+    × (now.len ≡ length now.b.now)
+    × (eqb now.diff 0 ≡ true ↔ (take now.i now.a.now ≡ take now.i now.b.now));
+  loop-i-measure = λ now. now.len - now.i;
+}
+
+abbrev pub pbkdf2-pbkdf2_hmac_sha256 {𝓁} : pbkdf2-pbkdf2_hmac_sha256-given {𝓁, _}
+pbkdf2-pbkdf2_hmac_sha256 = record {
+  loop-iter = λ now.
+    (1 ≤ now.iter)
+    × (now.iter ≤ now.iterations)
+    × HmacHolds now.password.now
+        now.base.inner.state now.base.inner.block now.base.inner.block_len now.base.inner.total_bytes
+        now.base.opad.state now.base.opad.block now.base.opad.block_len now.base.opad.total_bytes
+        []
+    × (pbkdf2_iter (now.iterations - now.iter) now.password.now now.u now.dk
+       ≡ pbkdf2_hmac_sha256_spec now.password.now now.salt.now now.iterations);
+  loop-iter-measure = λ now. now.iterations - now.iter;
+}
+
+-- ---- md5
+
+abbrev pub md5-compress {𝓁} : md5-compress-given {𝓁, _}
+md5-compress = record {
+  load = λ now.
+    (now.i ≤ 16)
+    × (take now.i now.m ≡ load_le32_words now.i now.args.block.now);
+  load-measure = λ now. 16 - now.i;
+  rounds = λ now.
+    (now.r ≤ 64)
+    × (md5_rounds (64 - now.r) now.r [ now.a, now.b, now.c, now.d ] now.m
+       ≡ md5_rounds 64 0 now.args.state.old (load_le32_words 16 now.args.block.now));
+  rounds-measure = λ now. 64 - now.r;
+}
+
+abbrev pub md5-impl-Md5-update {𝓁} : md5-impl-Md5-update-given {𝓁, _}
+md5-impl-Md5-update = record {
+  feed = λ now.
+    (now.idx ≤ now.len)
+    × (now.len ≡ length now.data.now)
+    × (now.self.old.block_len < 64)
+    × (now.self.old.total_bytes ≡ (now.args.self.old.total_bytes + now.len) % U64_MOD)
+    × ((s : List ℕ)
+       → Md5Core now.args.self.old.state now.args.self.old.block now.args.self.old.block_len s
+       → Md5Core now.self.old.state now.self.old.block now.self.old.block_len (s ++ take now.idx now.data.now));
+  feed-measure = λ now. now.len - now.idx;
+  copy = λ now.
+    (now.j ≤ now.take_n)
+    × (now.idx + now.take_n ≤ now.len)
+    × (now.len ≡ length now.data.now)
+    × (now.self.old.block_len + now.take_n ≤ 64)
+    × (now.self.old.state ≡ now.self-initial.old.state)
+    × (now.self.old.block_len ≡ now.self-initial.old.block_len)
+    × (now.self.old.total_bytes ≡ now.self-initial.old.total_bytes)
+    × (take now.self.old.block_len now.self.old.block ≡ take now.self.old.block_len now.self-initial.old.block)
+    × (take now.j (drop now.self.old.block_len now.self.old.block) ≡ take now.j (drop now.idx now.data.now));
+  copy-measure = λ now. now.take_n - now.j;
+}
+
+abbrev pub md5-impl-Md5-finalize {𝓁} : md5-impl-Md5-finalize-given {𝓁, _}
+md5-impl-Md5-finalize = record {
+  pad_hi = λ now.
+    (now.self.block_len ≤ 64)
+    × (now.args.self.block_len < now.self.block_len)
+    × (56 ≤ now.args.self.block_len)
+    × (now.self.state ≡ now.args.self.state)
+    × (take (now.args.self.block_len + 1) now.self.block
+       ≡ take now.args.self.block_len now.args.self.block ++ [ 0x80 ])
+    × ((j : ℕ) → now.args.self.block_len + 1 ≤ j → j < now.self.block_len → get_or now.self.block j 0 ≡ 0);
+  pad_hi-measure = λ now. 64 - now.self.block_len;
+  pad_lo = λ now.
+    (now.self.block_len ≤ 56)
+    × (now.args.self.block_len < 64)
+    × cond (ltb now.args.self.block_len 56)
+        ((now.self.state ≡ now.args.self.state)
+         × (now.args.self.block_len < now.self.block_len)
+         × (take (now.args.self.block_len + 1) now.self.block
+            ≡ take now.args.self.block_len now.args.self.block ++ [ 0x80 ])
+         × ((j : ℕ) → now.args.self.block_len + 1 ≤ j → j < now.self.block_len → get_or now.self.block j 0 ≡ 0))
+        ((now.self.state
+          ≡ md5_compress now.args.self.state
+              (take now.args.self.block_len now.args.self.block ++ [ 0x80 ] ++ replicate (63 - now.args.self.block_len) 0))
+         × (take now.self.block_len now.self.block ≡ replicate now.self.block_len 0));
+  pad_lo-measure = λ now. 56 - now.self.block_len;
+  write_len = λ now.
+    (now.i ≤ 8)
+    × (now.args.self.block_len < 64)
+    × (now.len_bytes ≡ little_endian 8 ((now.args.self.total_bytes * 8) % U64_MOD))
+    × cond (ltb now.args.self.block_len 56)
+        ((now.self.state ≡ now.args.self.state)
+         × (take 56 now.self.block
+            ≡ take now.args.self.block_len now.args.self.block ++ [ 0x80 ] ++ replicate (55 - now.args.self.block_len) 0))
+        ((now.self.state
+          ≡ md5_compress now.args.self.state
+              (take now.args.self.block_len now.args.self.block ++ [ 0x80 ] ++ replicate (63 - now.args.self.block_len) 0))
+         × (take 56 now.self.block ≡ replicate 56 0))
+    × (take now.i (drop 56 now.self.block) ≡ take now.i now.len_bytes);
+  write_len-measure = λ now. 8 - now.i;
+  write_out = λ now.
+    (now.w ≤ 4)
+    × (take (now.w * 4) now.out ≡ words_to_le_bytes (take now.w now.self.state));
+  write_out-measure = λ now. 4 - now.w;
+}
+
+abbrev pub md5-pg_md5_password {𝓁} : md5-pg_md5_password-given {𝓁, _}
+md5-pg_md5_password = record {
+  loop-i = λ now.
+    (now.i ≤ 32)
+    × (take 3 now.out ≡ [ 109, 100, 53 ])
+    × (take now.i (drop 3 now.out) ≡ take now.i now.outer_hex);
+  loop-i-measure = λ now. 32 - now.i;
+}

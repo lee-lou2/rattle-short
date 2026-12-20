@@ -1,0 +1,348 @@
+//! SSRF IP filter and hostname policy with exact parity to `url-shortener/src/webhook.rs`.
+
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+/// Returns `true` iff an IPv4 address `(first, second, third, _)` is globally routable.
+///
+/// Rejects `0/8`, `10/8`, `100.64/10`, `127/8`, `169.254/16` (cloud metadata),
+/// `172.16/12`, `192.0.0/24`, `192.0.2/24`, `192.88.99/24`, `192.168/16`,
+/// `198.18/15`, `198.51.100/24`, `203.0.113/24`, and `224.0.0.0/3` (`224..=255`).
+#[inline]
+pub fn is_global_v4_octets(first: u8, second: u8, third: u8) -> bool
+    ensures { result ≡ specs.ssrf.is_global_v4_octets first second third }
+{
+    let blocked = first == 0
+        || first == 10
+        || first == 127
+        || first >= 224
+        || (first == 100 && second >= 64 && second <= 127)
+        || (first == 169 && second == 254)
+        || (first == 172 && second >= 16 && second <= 31)
+        || (first == 192 && second == 0 && (third == 0 || third == 2))
+        || (first == 192 && second == 88 && third == 99)
+        || (first == 192 && second == 168)
+        || (first == 198 && (second == 18 || second == 19))
+        || (first == 198 && second == 51 && third == 100)
+        || (first == 203 && second == 0 && third == 113);
+    !blocked
+}
+
+#[inline]
+pub fn is_global_ipv4(ip: Ipv4Addr) -> bool
+    ensures { result ≡ specs.ssrf.is_global_v4 ip }
+{
+    let bits = ip.to_bits();
+    is_global_v4_octets(
+        (bits >> 24) as u8,
+        ((bits >> 16) % 0x100) as u8,
+        ((bits >> 8) % 0x100) as u8,
+    )
+}
+
+#[inline]
+pub fn is_global_ipv6(ip: Ipv6Addr) -> bool
+    ensures { result ≡ specs.ssrf.is_global_v6 ip }
+{
+    let bits = ip.to_bits();
+    if (bits >> 32) == 0xffff {
+        return is_global_ipv4(Ipv4Addr::from_bits((bits % 0x1_0000_0000) as u32));
+    }
+    let first = (bits >> 112) as u16;
+    let second = ((bits >> 96) % 0x10000) as u16;
+    let in_global_unicast = first >= 0x2000 && first <= 0x3fff;
+    let blocked_prefix = (first == 0x2001 && (second <= 0x01ff || second == 0x0db8))
+        || first == 0x2002
+        || first == 0x3fff;
+    in_global_unicast && !blocked_prefix
+}
+
+#[inline]
+pub fn is_global_ip(ip: IpAddr) -> bool
+    ensures { result ≡ specs.ssrf.is_global_ip ip }
+{
+    match ip {
+        IpAddr::V4(v4) => is_global_ipv4(v4),
+        IpAddr::V6(v6) => is_global_ipv6(v6),
+    }
+}
+
+/// Fail-closed check for DNS answers: rejects empty lists and any list containing
+/// even one non-global IP (defeats round-robin / dual-stack SSRF bypasses).
+pub fn all_global_addrs(addrs: &[IpAddr]) -> bool
+    ensures { result ≡ specs.ssrf.all_global_addrs addrs.now }
+{
+    if addrs.is_empty() {
+        return false;
+    }
+    let mut i = 0;
+    while i < addrs.len() {
+        if !is_global_ip(addrs[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Strips all trailing `.` bytes from a domain slice.
+#[inline]
+pub fn strip_trailing_dots(host: &[u8]) -> &[u8]
+    ensures { length result.now ≤ length host.now }
+{
+    let mut end = host.len();
+    while end > 0 && host[end - 1] == b'.' {
+        end -= 1;
+    }
+    host.split_at(end).0
+}
+
+fn eq_ignore_ascii_case(a: &[u8], b: &[u8]) -> bool
+    ensures { result ≡ specs.ssrf.list_eq_ci a.now b.now }
+{
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if !a[i].eq_ignore_ascii_case(&b[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn ends_with_ignore_ascii_case(haystack: &[u8], needle: &[u8]) -> bool
+    ensures { result ≡ specs.ssrf.ends_with_ci haystack.now needle.now }
+{
+    if haystack.len() < needle.len() {
+        return false;
+    }
+    let start = haystack.len() - needle.len();
+    eq_ignore_ascii_case(haystack.split_at(start).1, needle)
+}
+
+/// Strict RFC dotted-quad IPv4 parser (`0..=255`, no leading zeros except `"0"`). Total.
+pub(crate) fn parse_ipv4_strict(bytes: &[u8]) -> Option<Ipv4Addr> {
+    if bytes.is_empty() || bytes.len() > 15 {
+        return None;
+    }
+    let mut octets: [u8; 4] = [0; 4];
+    let mut idx: usize = 0;
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        if idx >= 4 {
+            return None;
+        }
+        let mut val: u16 = 0;
+        let mut digits: usize = 0;
+        while i < bytes.len() && bytes[i] != b'.' {
+            let b = bytes[i];
+            if b < b'0' || b > b'9' || digits >= 3 {
+                return None;
+            }
+            if digits == 1 && val == 0 {
+                return None;
+            }
+            val = val * 10 + (b - b'0') as u16;
+            if val > 255 {
+                return None;
+            }
+            digits += 1;
+            i += 1;
+        }
+        if digits == 0 {
+            return None;
+        }
+        octets[idx] = val as u8;
+        idx += 1;
+        if i < bytes.len() {
+            if i + 1 >= bytes.len() {
+                return None;
+            }
+            i += 1;
+        }
+    }
+    if idx != 4 {
+        return None;
+    }
+    Some(Ipv4Addr::new(octets[0], octets[1], octets[2], octets[3]))
+}
+
+/// Strict RFC 4291 / RFC 3986 IPv6 parser (supports `::` compression and trailing IPv4). Total.
+pub(crate) fn parse_ipv6_strict(bytes: &[u8]) -> Option<Ipv6Addr> {
+    if bytes.len() < 2 || bytes.len() > 45 {
+        return None;
+    }
+    let mut segs: [u16; 8] = [0; 8];
+    let mut left: [u16; 8] = [0; 8];
+    let mut left_len: usize = 0;
+    let mut right: [u16; 8] = [0; 8];
+    let mut right_len: usize = 0;
+    let mut seen_dc = false;
+    let mut i: usize = 0;
+
+    if bytes[0] == b':' {
+        if bytes[1] != b':' {
+            return None;
+        }
+        seen_dc = true;
+        i = 2;
+        if i == bytes.len() {
+            return Some(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 0));
+        }
+    }
+
+    while i < bytes.len() {
+        let seg_start = i;
+        let mut val: u32 = 0;
+        let mut digits: usize = 0;
+        let mut is_v4 = false;
+        while i < bytes.len() && bytes[i] != b':' {
+            let b = bytes[i];
+            if b == b'.' {
+                is_v4 = true;
+                break;
+            }
+            let d = if b >= b'0' && b <= b'9' {
+                (b - b'0') as u32
+            } else if b >= b'a' && b <= b'f' {
+                (b - b'a' + 10) as u32
+            } else if b >= b'A' && b <= b'F' {
+                (b - b'A' + 10) as u32
+            } else {
+                return None;
+            };
+            if digits >= 4 || val > 0x0fff {
+                return None;
+            }
+            val = val * 16 + d;
+            digits += 1;
+            i += 1;
+        }
+        if is_v4 {
+            let v4 = parse_ipv4_strict(bytes.split_at(seg_start).1)?;
+            let vb = v4.to_bits();
+            let hi = (vb >> 16) as u16;
+            let lo = (vb % 0x10000) as u16;
+            if seen_dc {
+                if right_len > 6 {
+                    return None;
+                }
+                right[right_len] = hi;
+                right[right_len + 1] = lo;
+                right_len += 2;
+            } else {
+                if left_len > 6 {
+                    return None;
+                }
+                left[left_len] = hi;
+                left[left_len + 1] = lo;
+                left_len += 2;
+            }
+            break;
+        }
+        if digits == 0 {
+            return None;
+        }
+        if seen_dc {
+            if right_len >= 8 {
+                return None;
+            }
+            right[right_len] = val as u16;
+            right_len += 1;
+        } else {
+            if left_len >= 8 {
+                return None;
+            }
+            left[left_len] = val as u16;
+            left_len += 1;
+        }
+        if i == bytes.len() {
+            break;
+        }
+        if i + 1 >= bytes.len() {
+            return None;
+        }
+        if bytes[i + 1] == b':' {
+            if seen_dc {
+                return None;
+            }
+            seen_dc = true;
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+
+    if seen_dc {
+        if left_len + right_len >= 8 {
+            return None;
+        }
+        let gap = 8 - (left_len + right_len);
+        let mut p: usize = 0;
+        while p < left_len {
+            segs[p] = left[p];
+            p += 1;
+        }
+        let mut q: usize = 0;
+        while q < right_len {
+            segs[left_len + gap + q] = right[q];
+            q += 1;
+        }
+    } else {
+        if left_len != 8 {
+            return None;
+        }
+        segs = left;
+    }
+
+    Some(Ipv6Addr::new(
+        segs[0], segs[1], segs[2], segs[3], segs[4], segs[5], segs[6], segs[7],
+    ))
+}
+
+/// Strict RFC IPv4/IPv6 parser. Total (no `FromStr::from_str` partiality).
+pub(crate) fn parse_ip_strict(bytes: &[u8]) -> Option<IpAddr> {
+    if let Some(v4) = parse_ipv4_strict(bytes) {
+        Some(IpAddr::V4(v4))
+    } else {
+        parse_ipv6_strict(bytes).map(IpAddr::V6)
+    }
+}
+
+/// Returns `true` iff a domain hostname is allowed for outbound webhooks:
+/// trims trailing `.`, requires at least one `.`, rejects empty labels (`..`, leading `.`),
+/// rejects `"localhost"` and `"*.localhost"` (ASCII case-insensitive).
+pub fn is_allowed_domain(host: &[u8]) -> bool {
+    let trimmed = strip_trailing_dots(host);
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut has_dot = false;
+    let mut prev_dot = true;
+    let mut i = 0;
+    while i < trimmed.len() {
+        let b = trimmed[i];
+        if b == b'.' {
+            if prev_dot {
+                return false;
+            }
+            has_dot = true;
+            prev_dot = true;
+        } else {
+            prev_dot = false;
+        }
+        i += 1;
+    }
+    if !has_dot || prev_dot {
+        return false;
+    }
+    if eq_ignore_ascii_case(trimmed, b"localhost") {
+        return false;
+    }
+    if ends_with_ignore_ascii_case(trimmed, b".localhost") {
+        return false;
+    }
+    true
+}

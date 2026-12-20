@@ -1,0 +1,98 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Gcra ⦃this_target : ThisTarget⦄ where
+
+from Rattle.security.specs.Gcra use
+    allow_at_of, apply_n, burst_offset, is_allowed, limit_key, mask_v6_64,
+    new_tat_of, next_tat, retry_after_of, wait_ns_of
+from Rattle.std.specs.System.Net use of_octets, of_segments
+from RattleGenerated.Prelude use
+    Bool, [], false, inl, inr, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from std.Path use refl
+
+-- === IPv6 /64 masking & IPv4-mapped canonicalization ===
+
+pub mask-v6-zeros-low64 : (v6 : ℕ) → mask_v6_64 v6 % 2 ^ 64 ≡ 0
+mask-v6-zeros-low64 _ = grind_qf
+
+pub mask-v6-idempotent : (v6 : ℕ) → mask_v6_64 (mask_v6_64 v6) ≡ mask_v6_64 v6
+mask-v6-idempotent _ = grind_qf
+
+pub limit-key-v6-same-prefix :
+    (a b : ℕ) → a / 2 ^ 64 ≡ b / 2 ^ 64 → mask_v6_64 a ≡ mask_v6_64 b
+limit-key-v6-same-prefix a b h = grind_qf h
+
+pub limit-key-mapped-eq-v4 :
+    (v4 : ℕ) → v4 < 2 ^ 32 → limit_key (inr (0xffff * 2 ^ 32 + v4)) ≡ limit_key (inl v4)
+limit-key-mapped-eq-v4 v4 hlt = grind hlt
+
+pub limit-key-idempotent : (ip : ℕ ⊎ ℕ) → limit_key (limit_key ip) ≡ limit_key ip
+limit-key-idempotent (inl _) = refl
+limit-key-idempotent (inr _) = grind_qf
+
+pub limit-key-v6-example-match :
+    limit_key (inr (of_segments [ 0x2001, 0x0db8, 0xabcd, 0x0012, 0, 0, 0, 1 ]))
+    ≡ limit_key (inr (of_segments [ 0x2001, 0x0db8, 0xabcd, 0x0012, 0xffff, 0xffff, 0xffff, 0xffff ]))
+limit-key-v6-example-match = refl
+
+pub limit-key-mapped-example :
+    limit_key (inr (0xffff * 2 ^ 32 + of_octets [ 203, 0, 113, 7 ]))
+    ≡ inl (of_octets [ 203, 0, 113, 7 ])
+limit-key-mapped-example = refl
+
+-- === GCRA overflow-freedom, burst, period & penalty invariants ===
+
+pub gcra-no-overflow-u128 :
+    (tat now emission burst : ℕ)
+    → 1 ≤ emission → emission ≤ 1000000000
+    → 1 ≤ burst → burst < 2 ^ 32
+    → now < 2 ^ 120
+    → tat ≤ now + burst_offset emission burst
+    → new_tat_of tat now emission < 2 ^ 128
+gcra-no-overflow-u128 tat now emission burst he1 he2 hb1 hb2 hnow htat =
+    grind (he1, he2, hb1, hb2, hnow, htat)
+
+pub gcra-allowed-state-bounded :
+    (tat now emission burst : ℕ)
+    → is_allowed tat now emission burst ≡ true
+    → new_tat_of tat now emission ≤ now + burst_offset emission burst
+gcra-allowed-state-bounded tat now emission burst h = grind_qf h
+
+pub gcra-denied-preserves-tat :
+    (tat now emission burst : ℕ)
+    → is_allowed tat now emission burst ≡ false
+    → next_tat tat now emission burst ≡ tat
+gcra-denied-preserves-tat tat now emission burst h = grind_qf h
+
+pub gcra-denied-wait-pos :
+    (tat now emission burst : ℕ)
+    → is_allowed tat now emission burst ≡ false
+    → 1 ≤ wait_ns_of tat now emission burst
+gcra-denied-wait-pos tat now emission burst h = grind_qf h
+
+pub gcra-retry-after-at-least-one : (wait_ns : ℕ) → 1 ≤ retry_after_of wait_ns
+gcra-retry-after-at-least-one _ = omega
+
+pub gcra-period-recovery :
+    (tat now emission burst : ℕ)
+    → 1 ≤ emission
+    → 1 ≤ burst
+    → is_allowed tat now emission burst ≡ false
+    → tat ≤ now + burst_offset emission burst
+    → is_allowed tat (now + wait_ns_of tat now emission burst) emission burst ≡ true
+gcra-period-recovery tat now emission burst he hb hd htat =
+    grind (he, hb, hd, htat)
+
+-- Concrete burst trace witness (`burst = 2, emission = 1s, now = 0, tat = 0`):
+-- request 1 & 2 allowed, request 3 denied with `retry_after = 1`.
+pub gcra-burst2-req1-allow : is_allowed 0 0 1000000000 2 ≡ true
+gcra-burst2-req1-allow = refl
+
+pub gcra-burst2-req2-allow : is_allowed (apply_n 1 0 0 1000000000 2) 0 1000000000 2 ≡ true
+gcra-burst2-req2-allow = refl
+
+pub gcra-burst2-req3-deny : is_allowed (apply_n 2 0 0 1000000000 2) 0 1000000000 2 ≡ false
+gcra-burst2-req3-deny = refl
+
+pub gcra-burst2-req3-retry1 :
+    retry_after_of (wait_ns_of (apply_n 2 0 0 1000000000 2) 0 1000000000 2) ≡ 1
+gcra-burst2-req3-retry1 = refl

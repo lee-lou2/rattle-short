@@ -1,0 +1,8 @@
+rattle-short
+Copyright (c) 2026 SeungGuk Jang — licensed under the MIT License (see LICENSE).
+
+This project is built with and links against Rattle, AnTT, the Rattle standard
+library/runtime, and x86-model:
+  Copyright 2026 Anthropic PBC
+  Licensed under the Apache License, Version 2.0
+  (see upstream LICENSE and NOTICE in the Rattle distribution).

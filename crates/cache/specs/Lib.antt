@@ -1,0 +1,84 @@
+-- Formal specifications for `crates/cache` (pure AnTT, zero axioms).
+
+from Prim.Native.Nat use suc, zero
+from Rattle.cache.types use
+    key-ENTRY_OVERHEAD_BYTES, key-LOCAL_REFRESH_NS, key-LOCAL_SLOTS, key-MAX_FREQ, key-NUM_SHARDS,
+    shard-CacheSlot
+from Rattle.codec.specs use rk_pack_u32
+from Rattle.codec.types use Legacy, V1, short_key-RandomKey
+from Rattle.core.specs.Numbers.Int use unsigned
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, leb, length, ltb, min, true, ℕ, ℤ, ⊤,
+    ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≥◌, ◌⊎◌
+from native.List use get_or
+
+-- Signed 64-bit integer to unsigned 64-bit natural number (two's complement).
+abbrev pub unsigned_64 : ℤ → ℕ
+unsigned_64 = unsigned 64
+
+-- Re-exported RandomKey packing spec from `crates/codec`.
+abbrev pub rk_pack : short_key-RandomKey → ℕ
+rk_pack rk = rk_pack_u32 (elim rk [ V1 bs ↦ bs | Legacy bs ↦ bs ])
+
+-- Secret-seeded Fibonacci shard index: upper 7 bits of (id * seed) mod 2^64.
+abbrev pub shard_of : ℕ → ℕ → ℕ
+shard_of seed id = (id * seed % 2 ^ 64) / 2 ^ 57
+
+-- Independent secret-seeded L0 direct-mapped slot index: upper 10 bits.
+abbrev pub local_slot_of : ℕ → ℕ → ℕ
+local_slot_of local_seed id = (id * local_seed % 2 ^ 64) / 2 ^ 54
+
+-- Per-shard capacity distribution summing exactly to `max_capacity_bytes`.
+abbrev pub shard_max_bytes : ℕ → ℕ → ℕ
+shard_max_bytes max_cap idx =
+    let base = max_cap / key-NUM_SHARDS in
+    let rem = max_cap % key-NUM_SHARDS in
+    cond (ltb idx rem) (base + 1) base
+
+abbrev pub sum_shard_caps_from : ℕ → ℕ → ℕ → ℕ
+sum_shard_caps_from _ _ zero = 0
+sum_shard_caps_from max_cap idx (suc count) =
+    shard_max_bytes max_cap idx + sum_shard_caps_from max_cap (suc idx) count
+
+abbrev pub matches_key : ℕ → ℕ → Bool
+matches_key stored provided = eqb stored provided
+
+-- Monotonic expiry predicate: expired iff `expires_at_ns <= now_ns`.
+abbrev pub is_expired : ℕ → ℕ → Bool
+is_expired now_ns expires_at_ns = leb expires_at_ns now_ns
+
+abbrev pub local_expires : ℕ → ℕ → ℕ
+local_expires l1_exp now_ns = min l1_exp (min (now_ns + key-LOCAL_REFRESH_NS) (2 ^ 64 - 1))
+
+-- HTTP/1.1 header terminator invariant at `head_len` (`\r\n\r\n` = [13, 10, 13, 10]).
+abbrev pub has_crlf_crlf : List ℕ → ℕ → Bool
+has_crlf_crlf bytes head_len =
+    cond (leb 4 head_len && leb head_len (length bytes))
+      (eqb (get_or bytes (head_len - 4) 0) 13
+        && eqb (get_or bytes (head_len - 3) 0) 10
+        && eqb (get_or bytes (head_len - 2) 0) 13
+        && eqb (get_or bytes (head_len - 1) 0) 10)
+      false
+
+-- Dense shard slot accounting and LFU-CLOCK termination measure.
+abbrev pub sum_weights : List shard-CacheSlot → ℕ
+sum_weights [] = 0
+sum_weights (slot ∷ rest) = slot.weight + sum_weights rest
+
+abbrev pub sum_freq : List shard-CacheSlot → ℕ
+sum_freq [] = 0
+sum_freq (slot ∷ rest) = slot.freq + sum_freq rest
+
+abbrev pub clock_measure : List shard-CacheSlot → ℕ
+clock_measure slots = sum_freq slots + length slots
+
+abbrev pub hand_in_bounds : ℕ → List shard-CacheSlot → Type 0
+hand_in_bounds hand slots =
+    elim (length slots) [
+      | zero ↦ hand ≡ 0
+      | suc _ ↦ hand < length slots
+    ]
+
+abbrev pub pow10 : ℕ → ℕ
+pow10 zero = 1
+pow10 (suc k) = 10 * pow10 k

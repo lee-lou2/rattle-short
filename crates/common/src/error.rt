@@ -1,0 +1,122 @@
+//! Zero-allocation application errors with verified HTTP status and safe 5xx messaging.
+//!
+//! 4xx variants emit explicit client-facing text.
+//! 5xx variants (`Database`, `ServiceUnavailable`, `Internal`) never leak DB or runtime details.
+
+use crate::constants::{
+    HTTP_BAD_REQUEST, HTTP_FORBIDDEN, HTTP_INTERNAL_SERVER_ERROR, HTTP_METHOD_NOT_ALLOWED,
+    HTTP_NOT_FOUND, HTTP_PAYLOAD_TOO_LARGE, HTTP_REQUEST_TIMEOUT, HTTP_SERVICE_UNAVAILABLE,
+    HTTP_TOO_MANY_REQUESTS, HTTP_UNPROCESSABLE_ENTITY, HTTP_UNSUPPORTED_MEDIA_TYPE,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppError {
+    BadRequest(&'static str),
+    InvalidJsonFields,
+    InvalidJson,
+    ExpectedJson,
+    PayloadTooLarge,
+    Forbidden,
+    NotFound,
+    MethodNotAllowed,
+    RequestTimeout,
+    TooManyRequests,
+    ServiceUnavailable,
+    Database,
+    Internal(&'static str),
+}
+
+pub type AppResult<T> = Result<T, AppError>;
+
+impl AppError {
+    #[inline]
+    pub fn bad_request(message: &'static str) -> AppError
+        ensures { result ≡ types.error-AppError.BadRequest message }
+    {
+        AppError::BadRequest(message)
+    }
+
+    #[inline]
+    pub fn not_found() -> AppError
+        ensures { result ≡ types.error-AppError.NotFound }
+    {
+        AppError::NotFound
+    }
+
+    /// HTTP status code, formally guaranteed to lie in `400..600`.
+    #[inline]
+    pub fn status_code(self) -> u16
+        ensures range { (400 ≤ result) × (result < 600) }
+        ensures matches_spec { result ≡ specs.error_status self }
+    {
+        match self {
+            AppError::BadRequest(_) => HTTP_BAD_REQUEST,
+            AppError::Forbidden => HTTP_FORBIDDEN,
+            AppError::NotFound => HTTP_NOT_FOUND,
+            AppError::MethodNotAllowed => HTTP_METHOD_NOT_ALLOWED,
+            AppError::RequestTimeout => HTTP_REQUEST_TIMEOUT,
+            AppError::PayloadTooLarge => HTTP_PAYLOAD_TOO_LARGE,
+            AppError::ExpectedJson => HTTP_UNSUPPORTED_MEDIA_TYPE,
+            AppError::InvalidJsonFields => HTTP_UNPROCESSABLE_ENTITY,
+            AppError::InvalidJson => HTTP_BAD_REQUEST,
+            AppError::TooManyRequests => HTTP_TOO_MANY_REQUESTS,
+            AppError::ServiceUnavailable => HTTP_SERVICE_UNAVAILABLE,
+            AppError::Database => HTTP_INTERNAL_SERVER_ERROR,
+            AppError::Internal(_) => HTTP_INTERNAL_SERVER_ERROR,
+        }
+    }
+
+    /// HTTP/1.1 reason phrase matching `status_code`.
+    #[inline]
+    pub fn reason_phrase(self) -> &'static str {
+        match self {
+            AppError::BadRequest(_) | AppError::InvalidJson => "Bad Request",
+            AppError::Forbidden => "Forbidden",
+            AppError::NotFound => "Not Found",
+            AppError::MethodNotAllowed => "Method Not Allowed",
+            AppError::RequestTimeout => "Request Timeout",
+            AppError::PayloadTooLarge => "Payload Too Large",
+            AppError::ExpectedJson => "Unsupported Media Type",
+            AppError::InvalidJsonFields => "Unprocessable Entity",
+            AppError::TooManyRequests => "Too Many Requests",
+            AppError::ServiceUnavailable => "Service Unavailable",
+            AppError::Database | AppError::Internal(_) => "Internal Server Error",
+        }
+    }
+
+    /// Safe JSON `{"error": "..."}` message string (5xx never emits internal details).
+    #[inline]
+    pub fn client_message(self) -> &'static str
+        ensures safe_db { self ≡ types.error-AppError.Database → result.now ≡ specs.internal_error_bytes }
+        ensures safe_internal {
+            (m : _) → self ≡ types.error-AppError.Internal m → result.now ≡ specs.internal_error_bytes
+        }
+    {
+        match self {
+            AppError::BadRequest(msg) => msg,
+            AppError::InvalidJsonFields => "Invalid JSON fields",
+            AppError::InvalidJson => "Invalid JSON request",
+            AppError::ExpectedJson => "Expected application/json",
+            AppError::PayloadTooLarge => "Request body too large",
+            AppError::Forbidden => "Cross-origin request rejected",
+            AppError::NotFound => "URL not found",
+            AppError::MethodNotAllowed => "Method not allowed",
+            AppError::RequestTimeout => "Request timeout",
+            AppError::TooManyRequests => "Too many requests",
+            AppError::ServiceUnavailable => "Service unavailable",
+            AppError::Database => "Internal server error",
+            AppError::Internal(_) => "Internal server error",
+        }
+    }
+
+    /// True iff this error represents a server-side failure (`status >= 500`).
+    #[inline]
+    pub fn is_server_error(self) -> bool
+        ensures { result ≡ leb 500 (specs.error_status self) }
+    {
+        match self {
+            AppError::ServiceUnavailable | AppError::Database | AppError::Internal(_) => true,
+            _ => false,
+        }
+    }
+}

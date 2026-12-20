@@ -1,0 +1,174 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from Rattle.pg_wire.crate.given use
+    auth-all_scram_nonce_bytes-given,
+    auth-bytes_start_with-given,
+    auth-offers_scram_sha256-given,
+    auth-parse_scram_server_final-given,
+    auth-parse_scram_server_first-given,
+    auth-zero_32-given,
+    conn-impl-PgConn-exec_static_simple_query-given,
+    conn-impl-PgConn-fill_read_buf-given,
+    conn-impl-PgConn-next_frame-given,
+    conn-impl-PgConn-read_optional_row-given,
+    conn-impl-PgConn-startup_and_auth-given,
+    protocol-append_result_formats-given,
+    protocol-contains_nul-given,
+    protocol-encode_parse-given,
+    protocol-find_cstring_end-given,
+    protocol-parse_data_row_spans-given,
+    protocol-parse_decimal_u32-given,
+    protocol-parse_error_response-given
+from Rattle.pg_wire.specs use
+    AllSpansInBounds, MAX_SCRAM_ITERS, ValidScramIters, all_scram_nonce_bytes, has_nul,
+    is_scram_nonce_byte, parse_u32_acc
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use get_elem?, get_or
+
+-- ---- protocol.rt invariants ----
+
+abbrev pub protocol-contains_nul {𝓁} : protocol-contains_nul-given {𝓁, _}
+protocol-contains_nul = record {
+  loop-i = λ now. (now.i ≤ length now.bytes.now) × (has_nul (take now.i now.bytes.now) ≡ false);
+  loop-i-measure = λ now. length now.bytes - now.i;
+}
+
+abbrev pub protocol-find_cstring_end {𝓁} : protocol-find_cstring_end-given {𝓁, _}
+protocol-find_cstring_end = record {
+  loop-i = λ now. (now.start ≤ now.i) × (now.i ≤ length now.buf.now);
+  loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub protocol-encode_parse {𝓁} : protocol-encode_parse-given {𝓁, _}
+protocol-encode_parse = record {
+  loop-i = λ now. now.i ≤ length now.param_oids.now;
+  loop-i-measure = λ now. length now.param_oids - now.i;
+}
+
+abbrev pub protocol-append_result_formats {𝓁} : protocol-append_result_formats-given {𝓁, _}
+protocol-append_result_formats = record {
+  loop-i = λ now. now.i ≤ length now.result_fmts.now;
+  loop-i-measure = λ now. length now.result_fmts - now.i;
+}
+
+abbrev pub protocol-parse_error_response {𝓁} : protocol-parse_error_response-given {𝓁, _}
+protocol-parse_error_response = record {
+  loop-pos = λ now. (now.pos ≤ length now.payload.now) × (now.info.message_len ≤ 256);
+  loop-pos-measure = λ now. length now.payload - now.pos;
+  loop-j = λ now. (now.j ≤ now.copy_len) × (now.copy_len ≤ 256) × (now.pos + now.copy_len ≤ length now.payload.now);
+  loop-j-measure = λ now. now.copy_len - now.j;
+}
+
+abbrev pub protocol-parse_data_row_spans {𝓁} : protocol-parse_data_row_spans-given {𝓁, _}
+protocol-parse_data_row_spans = record {
+  loop-i = λ now.
+    (now.i ≤ now.col_count)
+    × (now.col_count ≤ length now.out.old)
+    × (length now.out.old ≡ length now.args.out.old)
+    × (now.pos ≤ length now.payload.now)
+    × AllSpansInBounds (length now.payload.now) (take now.i now.out.old);
+  loop-i-measure = λ now. now.col_count - now.i;
+}
+
+abbrev pub protocol-parse_decimal_u32 {𝓁} : protocol-parse_decimal_u32-given {𝓁, _}
+protocol-parse_decimal_u32 = record {
+  loop-i = λ now.
+    (now.i ≤ length now.bytes.now)
+    × (now.acc ≤ 4294967295)
+    × (parse_u32_acc now.acc (drop now.i now.bytes.now) ≡ parse_u32_acc 0 now.bytes.now);
+  loop-i-measure = λ now. length now.bytes - now.i;
+}
+
+-- ---- auth.rt invariants ----
+
+abbrev pub auth-offers_scram_sha256 {𝓁} : auth-offers_scram_sha256-given {𝓁, _}
+auth-offers_scram_sha256 = record {
+  loop-pos = λ now. now.pos ≤ length now.mechanisms.now;
+  loop-pos-measure = λ now. length now.mechanisms - now.pos;
+}
+
+abbrev pub auth-all_scram_nonce_bytes {𝓁} : auth-all_scram_nonce_bytes-given {𝓁, _}
+auth-all_scram_nonce_bytes = record {
+  loop-i = λ now. (now.i ≤ length now.bytes.now) × (all_scram_nonce_bytes (take now.i now.bytes.now) ≡ true);
+  loop-i-measure = λ now. length now.bytes - now.i;
+}
+
+abbrev pub auth-bytes_start_with {𝓁} : auth-bytes_start_with-given {𝓁, _}
+auth-bytes_start_with = record {
+  loop-i = λ now. (now.i ≤ length now.prefix.now) × (length now.prefix.now ≤ length now.haystack.now);
+  loop-i-measure = λ now. length now.prefix - now.i;
+}
+
+abbrev pub auth-parse_scram_server_first {𝓁} : auth-parse_scram_server_first-given {𝓁, _}
+auth-parse_scram_server_first = record {
+  attr = λ now.
+    (now.pos < length now.msg.now)
+    × (now.nonce_start ≤ now.nonce_end)
+    × (now.nonce_end ≤ length now.msg.now)
+    × (cond now.has_r (ltb (length now.client_nonce.now) (now.nonce_end - now.nonce_start)) true ≡ true)
+    × (cond now.has_s (ltb now.salt_start now.salt_end) true ≡ true)
+    × (now.salt_end ≤ length now.msg.now)
+    × (cond now.has_i (leb 1 now.iterations && leb now.iterations MAX_SCRAM_ITERS) true ≡ true);
+  attr-measure = λ now. length now.msg - now.pos;
+  comma = λ now. (now.pos ≤ now.comma) × (now.comma ≤ length now.msg.now);
+  comma-measure = λ now. length now.msg - now.comma;
+}
+
+abbrev pub auth-parse_scram_server_final {𝓁} : auth-parse_scram_server_final-given {𝓁, _}
+auth-parse_scram_server_final = record {
+  attr = λ now.
+    (now.pos < length now.msg.now)
+    × (cond now.has_v (ltb now.sig_start now.sig_end) true ≡ true)
+    × (now.sig_end ≤ length now.msg.now);
+  attr-measure = λ now. length now.msg - now.pos;
+  comma = λ now. (now.pos ≤ now.comma) × (now.comma ≤ length now.msg.now);
+  comma-measure = λ now. length now.msg - now.comma;
+}
+
+abbrev pub auth-zero_32 {𝓁} : auth-zero_32-given {𝓁, _}
+auth-zero_32 = record {
+  loop-i = λ now. (now.i ≤ 32) × (length now.buf.old ≡ 32);
+  loop-i-measure = λ now. 32 - now.i;
+}
+
+-- ---- conn.rt invariants ----
+
+abbrev pub conn-impl-PgConn-next_frame {𝓁} : conn-impl-PgConn-next_frame-given {𝓁, _}
+conn-impl-PgConn-next_frame = record {
+  loop-avail = λ now.
+    (now.self.old.read_pos ≤ now.self.old.read_len)
+    × (now.self.old.read_len ≤ length now.self.old.read_buf);
+}
+
+abbrev pub conn-impl-PgConn-fill_read_buf {𝓁} : conn-impl-PgConn-fill_read_buf-given {𝓁, _}
+conn-impl-PgConn-fill_read_buf = record {
+  loop-self = λ now.
+    (now.self.old.read_pos ≤ now.self.old.read_len)
+    × (now.self.old.read_len < length now.self.old.read_buf);
+}
+
+abbrev pub conn-impl-PgConn-startup_and_auth {𝓁} : conn-impl-PgConn-startup_and_auth-given {𝓁, _}
+conn-impl-PgConn-startup_and_auth = record {
+  loop-steps = λ now.
+    (now.self.old.read_pos ≤ now.self.old.read_len)
+    × (now.self.old.read_len ≤ length now.self.old.read_buf);
+}
+
+abbrev pub conn-impl-PgConn-read_optional_row {𝓁} : conn-impl-PgConn-read_optional_row-given {𝓁, _}
+conn-impl-PgConn-read_optional_row = record {
+  loop-tag = λ now.
+    (now.self.old.read_pos ≤ now.self.old.read_len)
+    × (now.self.old.read_len ≤ length now.self.old.read_buf);
+}
+
+abbrev pub conn-impl-PgConn-exec_static_simple_query {𝓁} : conn-impl-PgConn-exec_static_simple_query-given {𝓁, _}
+conn-impl-PgConn-exec_static_simple_query = record {
+  loop-tag = λ now.
+    (now.self.old.read_pos ≤ now.self.old.read_len)
+    × (now.self.old.read_len ≤ length now.self.old.read_buf);
+}

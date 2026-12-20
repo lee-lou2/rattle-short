@@ -1,0 +1,224 @@
+//! Pure-Rattle RFC 1321 MD5 and PostgreSQL MD5 password authentication helper.
+//!
+//! Used strictly for legacy PostgreSQL wire `AuthenticationMD5Password` compatibility.
+
+use crate::hex::hex_encode_16;
+
+ghost { from std.List use List, [], ◌++◌, ◌∷◌ };
+
+/// `.rodata` RFC 1321 initial state (little-endian words).
+pub static MD5_IV: [u32; 4] = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476];
+
+/// `.rodata` per-round left-rotation amounts.
+pub static MD5_S: [u32; 64] = [
+    7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+    5,  9, 14, 20, 5,  9, 14, 20, 5,  9, 14, 20, 5,  9, 14, 20,
+    4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+    6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+];
+
+/// `.rodata` RFC 1321 sine constants (`floor(2^32 * abs(sin(i + 1)))`).
+pub static MD5_K: [u32; 64] = [
+    0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee,
+    0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+    0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be,
+    0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+    0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa,
+    0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+    0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed,
+    0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+    0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c,
+    0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+    0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05,
+    0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+    0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039,
+    0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+    0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1,
+    0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
+];
+
+fn compress(state: &mut [u32; 4], block: &[u8; 64])
+    ensures { state.new ≡ specs.md5_compress state.old block.now }
+{
+    let mut m = [0u32; 16];
+    let mut i: usize = 0;
+    'load: while i < 16 {
+        let off = i * 4;
+        m[i] = u32::from_le_bytes([block[off], block[off + 1], block[off + 2], block[off + 3]]);
+        i += 1;
+    }
+
+    let mut a = state[0];
+    let mut b = state[1];
+    let mut c = state[2];
+    let mut d = state[3];
+
+    let mut r: usize = 0;
+    'rounds: while r < 64 {
+        let (f, g) = if r < 16 {
+            ((b & c) | ((!b) & d), r)
+        } else if r < 32 {
+            ((d & b) | ((!d) & c), (5 * r + 1) & 15)
+        } else if r < 48 {
+            (b ^ c ^ d, (3 * r + 5) & 15)
+        } else {
+            (c ^ (b | (!d)), (7 * r) & 15)
+        };
+        let tmp = a.wrapping_add(f).wrapping_add(MD5_K[r]).wrapping_add(m[g]);
+        a = d;
+        d = c;
+        c = b;
+        b = b.wrapping_add(tmp.rotate_left(MD5_S[r]));
+        r += 1;
+    }
+
+    state[0] = state[0].wrapping_add(a);
+    state[1] = state[1].wrapping_add(b);
+    state[2] = state[2].wrapping_add(c);
+    state[3] = state[3].wrapping_add(d);
+}
+
+#[derive(Clone, Copy)]
+pub struct Md5 {
+    state: [u32; 4],
+    block: [u8; 64],
+    block_len: usize,
+    total_bytes: u64,
+    ghost buffered: { block_len < 64 },
+}
+
+impl Md5 {
+    #[inline]
+    pub fn new() -> Md5
+        ensures { specs.Md5Holds result.state result.block result.block_len result.total_bytes [] }
+    {
+        Md5 {
+            state: MD5_IV,
+            block: [0u8; 64],
+            block_len: 0,
+            total_bytes: 0,
+        }
+    }
+
+    pub fn update(&mut self, data: &[u8])
+        ensures {
+            (s : List ℕ)
+            → specs.Md5Holds self.old.state self.old.block self.old.block_len self.old.total_bytes s
+            → specs.Md5Holds self.new.state self.new.block self.new.block_len self.new.total_bytes (s ++ data.now)
+        }
+    {
+        let len = data.len();
+        self.total_bytes = self.total_bytes.wrapping_add(len as u64);
+        let mut idx: usize = 0;
+
+        'feed: while idx < len {
+            let space = 64 - self.block_len;
+            let avail = len - idx;
+            let take_n = if avail < space { avail } else { space };
+
+            let mut j: usize = 0;
+            'copy: while j < take_n {
+                self.block[self.block_len + j] = data[idx + j];
+                j += 1;
+            }
+            self.block_len += take_n;
+            idx += take_n;
+
+            if self.block_len == 64 {
+                compress(&mut self.state, &self.block);
+                self.block_len = 0;
+            }
+        }
+    }
+
+    pub fn finalize(mut self) -> [u8; 16]
+        ensures {
+            (s : List ℕ)
+            → specs.Md5Holds self.state self.block self.block_len self.total_bytes s
+            → result ≡ specs.md5_digest s
+        }
+    {
+        let bit_len = self.total_bytes.wrapping_mul(8);
+
+        self.block[self.block_len] = 0x80;
+        self.block_len += 1;
+
+        if self.block_len > 56 {
+            'pad_hi: while self.block_len < 64 {
+                self.block[self.block_len] = 0;
+                self.block_len += 1;
+            }
+            compress(&mut self.state, &self.block);
+            self.block_len = 0;
+        }
+
+        'pad_lo: while self.block_len < 56 {
+            self.block[self.block_len] = 0;
+            self.block_len += 1;
+        }
+
+        let len_bytes = bit_len.to_le_bytes();
+        let mut i: usize = 0;
+        'write_len: while i < 8 {
+            self.block[56 + i] = len_bytes[i];
+            i += 1;
+        }
+        compress(&mut self.state, &self.block);
+
+        let mut out = [0u8; 16];
+        let mut w: usize = 0;
+        'write_out: while w < 4 {
+            let b = self.state[w].to_le_bytes();
+            let off = w * 4;
+            out[off] = b[0];
+            out[off + 1] = b[1];
+            out[off + 2] = b[2];
+            out[off + 3] = b[3];
+            w += 1;
+        }
+        out
+    }
+}
+
+pub fn md5(data: &[u8]) -> [u8; 16]
+    ensures { result ≡ specs.md5_digest data.now }
+{
+    let mut h = Md5::new();
+    h.update(data);
+    h.finalize()
+}
+
+pub fn md5_hex(data: &[u8]) -> [u8; 32]
+    ensures { result ≡ specs.hex_encode_spec (specs.md5_digest data.now) }
+{
+    let digest = md5(data);
+    hex_encode_16(&digest)
+}
+
+/// Computes PostgreSQL `AuthenticationMD5Password` response (35 bytes):
+/// `"md5" + hex_lower(md5(hex_lower(md5(password || user)) || salt))`.
+/// Note: `password` MUST precede `user` per the PostgreSQL wire protocol.
+pub fn pg_md5_password(user: &[u8], password: &[u8], salt: &[u8; 4]) -> [u8; 35]
+    ensures { result ≡ specs.pg_md5_password_spec user.now password.now salt.now }
+{
+    let mut inner = Md5::new();
+    inner.update(password);
+    inner.update(user);
+    let inner_hex = hex_encode_16(&inner.finalize());
+
+    let mut outer = Md5::new();
+    outer.update(&inner_hex);
+    outer.update(salt);
+    let outer_hex = hex_encode_16(&outer.finalize());
+
+    let mut out = [0u8; 35];
+    out[0] = b'm';
+    out[1] = b'd';
+    out[2] = b'5';
+    let mut i: usize = 0;
+    while i < 32 {
+        out[3 + i] = outer_hex[i];
+        i += 1;
+    }
+    out
+}

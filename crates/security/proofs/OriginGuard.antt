@@ -1,0 +1,78 @@
+from RattleGenerated.Prelude use ThisTarget
+mod OriginGuard ⦃this_target : ThisTarget⦄ where
+
+from Rattle.security.specs.OriginGuard use
+    is_same_or_none_site, is_trusted_peer, none_bytes, origin_decision, same_origin_bytes
+from Rattle.std.specs.System.Net use of_octets, of_segments
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], false, inl, inr, true, ℕ, ◌*◌, ◌+◌, ◌^◌, ◌∷◌, ◌≡◌
+from std.Path use refl
+
+-- === Trusted peer checks (loopback, RFC1918, ULA, IPv4-mapped) ===
+
+pub trusts-v4-loopback : is_trusted_peer (inl (of_octets [ 127, 0, 0, 1 ])) ≡ true
+trusts-v4-loopback = refl
+
+pub trusts-v4-private-10 : is_trusted_peer (inl (of_octets [ 10, 0, 0, 1 ])) ≡ true
+trusts-v4-private-10 = refl
+
+pub trusts-v4-private-172 : is_trusted_peer (inl (of_octets [ 172, 22, 0, 3 ])) ≡ true
+trusts-v4-private-172 = refl
+
+pub trusts-v4-private-192 : is_trusted_peer (inl (of_octets [ 192, 168, 1, 1 ])) ≡ true
+trusts-v4-private-192 = refl
+
+pub trusts-v6-loopback : is_trusted_peer (inr 1) ≡ true
+trusts-v6-loopback = refl
+
+pub trusts-v6-ula : is_trusted_peer (inr (of_segments [ 0xfc00, 0, 0, 0, 0, 0, 0, 1 ])) ≡ true
+trusts-v6-ula = refl
+
+pub trusts-v6-mapped-private :
+    is_trusted_peer (inr (0xffff * 2 ^ 32 + of_octets [ 172, 22, 0, 3 ])) ≡ true
+trusts-v6-mapped-private = refl
+
+pub rejects-public-peer : is_trusted_peer (inl (of_octets [ 198, 51, 100, 1 ])) ≡ false
+rejects-public-peer = refl
+
+-- === W3C Fetch Metadata decision-table theorems ===
+
+pub safe-methods-always-allowed :
+    (oo : Bool) (s : Option (List ℕ)) (so op oa hm : Bool)
+    → origin_decision true oo s so op oa hm ≡ true
+safe-methods-always-allowed _ _ _ _ _ _ = refl
+
+pub bad-or-dup-origin-rejected :
+    (s : Option (List ℕ)) (so op oa hm : Bool)
+    → origin_decision false false s so op oa hm ≡ false
+bad-or-dup-origin-rejected _ _ _ _ _ = refl
+
+pub bad-or-dup-site-rejected :
+    (s : Option (List ℕ)) (op oa hm : Bool)
+    → origin_decision false true s false op oa hm ≡ false
+bad-or-dup-site-rejected _ _ _ _ = refl
+
+pub same-origin-site-allowed :
+    (op oa hm : Bool) → origin_decision false true (Some same_origin_bytes) true op oa hm ≡ true
+same-origin-site-allowed _ _ _ = refl
+
+pub none-site-allowed :
+    (op oa hm : Bool) → origin_decision false true (Some none_bytes) true op oa hm ≡ true
+none-site-allowed _ _ _ = refl
+
+pub api-client-no-headers-allowed :
+    (oa hm : Bool) → origin_decision false true None true false oa hm ≡ true
+api-client-no-headers-allowed _ _ = refl
+
+pub cross-site-unlisted-rejected :
+    (s : List ℕ) → is_same_or_none_site s ≡ false
+    → origin_decision false true (Some s) true true false true ≡ false
+cross-site-unlisted-rejected s h = grind_qf h
+
+pub fallback-host-mismatch-rejected :
+    origin_decision false true None true true false false ≡ false
+fallback-host-mismatch-rejected = refl
+
+pub fallback-cors-allowlist-allowed :
+    origin_decision false true None true true true false ≡ true
+fallback-cors-allowlist-allowed = refl

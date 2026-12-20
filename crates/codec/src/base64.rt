@@ -1,0 +1,206 @@
+//! Zero-allocation strict RFC 4648 standard Base64 encoder and decoder.
+
+/// `.rodata` standard Base64 encoding alphabet (`A-Za-z0-9+/`, pad `'='`).
+pub static B64_ENC: [u8; 64] =
+    *b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// `.rodata` 256-byte Base64 decode LUT (`0..=63` valid, `0x80` invalid; `'='` checked explicitly).
+pub static B64_DEC: [u8; 256] = [
+    0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+    0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+    0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x3e, 0x80, 0x80, 0x80, 0x3f,
+    0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+    0x80, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
+    0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x80, 0x80, 0x80, 0x80, 0x80,
+    0x80, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28,
+    0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f, 0x30, 0x31, 0x32, 0x33, 0x80, 0x80, 0x80, 0x80, 0x80,
+    0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+    0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+    0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+    0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+    0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+    0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+    0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+    0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+];
+
+/// Checked RFC 4648 encoded length: `((input_len + 2) / 3) * 4`.
+#[inline]
+pub fn base64_encoded_len(input_len: usize) -> Option<usize>
+    ensures {
+        elim result [
+          | Some n ↦ (n ≡ specs.b64_encoded_len input_len)
+          | None ↦ 2 ^ usize_bits ≤ specs.b64_encoded_len input_len
+        ]
+    }
+{
+    let blocks = input_len.checked_add(2)? / 3;
+    blocks.checked_mul(4)
+}
+
+/// Encodes 18 bytes into 24 unpadded Base64 bytes (zero `'='`, zero `','` — SCRAM client nonce).
+pub fn base64_encode_18(input: &[u8; 18]) -> [u8; 24]
+    ensures { result ≡ specs.b64_encode_spec input.now }
+{
+    let mut out = [0u8; 24];
+    let mut i: usize = 0;
+    let mut o: usize = 0;
+    while i < 18 {
+        let a = input[i];
+        let b = input[i + 1];
+        let c = input[i + 2];
+        out[o] = B64_ENC[(a >> 2) as usize];
+        out[o + 1] = B64_ENC[(((a & 0x03) << 4) | (b >> 4)) as usize];
+        out[o + 2] = B64_ENC[(((b & 0x0f) << 2) | (c >> 6)) as usize];
+        out[o + 3] = B64_ENC[(c & 0x3f) as usize];
+        i += 3;
+        o += 4;
+    }
+    out
+}
+
+/// Encodes a 32-byte digest into exactly 44 Base64 bytes (always ends in `'='`).
+pub fn base64_encode_32(digest: &[u8; 32]) -> [u8; 44]
+    ensures { result ≡ specs.b64_encode_spec digest.now }
+{
+    let mut out = [0u8; 44];
+    let mut i: usize = 0;
+    let mut o: usize = 0;
+    while i < 30 {
+        let a = digest[i];
+        let b = digest[i + 1];
+        let c = digest[i + 2];
+        out[o] = B64_ENC[(a >> 2) as usize];
+        out[o + 1] = B64_ENC[(((a & 0x03) << 4) | (b >> 4)) as usize];
+        out[o + 2] = B64_ENC[(((b & 0x0f) << 2) | (c >> 6)) as usize];
+        out[o + 3] = B64_ENC[(c & 0x3f) as usize];
+        i += 3;
+        o += 4;
+    }
+    let a = digest[30];
+    let b = digest[31];
+    out[40] = B64_ENC[(a >> 2) as usize];
+    out[41] = B64_ENC[(((a & 0x03) << 4) | (b >> 4)) as usize];
+    out[42] = B64_ENC[((b & 0x0f) << 2) as usize];
+    out[43] = b'=';
+    out
+}
+
+/// Encodes `input` into caller-provided `out`, returning the exact byte count written.
+pub fn base64_encode(input: &[u8], out: &mut [u8]) -> usize
+    requires { specs.b64_encoded_len (length input.now) ≤ length out.old }
+    ensures len { result ≡ specs.b64_encoded_len (length input.now) }
+    ensures bytes { take result out.new ≡ specs.b64_encode_spec input.now }
+{
+    let n = input.len();
+    let full = n / 3 * 3;
+    let mut i: usize = 0;
+    let mut o: usize = 0;
+
+    while i < full {
+        let a = input[i];
+        let b = input[i + 1];
+        let c = input[i + 2];
+        out[o] = B64_ENC[(a >> 2) as usize];
+        out[o + 1] = B64_ENC[(((a & 0x03) << 4) | (b >> 4)) as usize];
+        out[o + 2] = B64_ENC[(((b & 0x0f) << 2) | (c >> 6)) as usize];
+        out[o + 3] = B64_ENC[(c & 0x3f) as usize];
+        i += 3;
+        o += 4;
+    }
+
+    let rem = n - full;
+    if rem == 1 {
+        let a = input[i];
+        out[o] = B64_ENC[(a >> 2) as usize];
+        out[o + 1] = B64_ENC[((a & 0x03) << 4) as usize];
+        out[o + 2] = b'=';
+        out[o + 3] = b'=';
+        o += 4;
+    } else if rem == 2 {
+        let a = input[i];
+        let b = input[i + 1];
+        out[o] = B64_ENC[(a >> 2) as usize];
+        out[o + 1] = B64_ENC[(((a & 0x03) << 4) | (b >> 4)) as usize];
+        out[o + 2] = B64_ENC[((b & 0x0f) << 2) as usize];
+        out[o + 3] = b'=';
+        o += 4;
+    }
+    o
+}
+
+/// Strict RFC 4648 decoder into caller-provided `out`.
+/// Rejects `len % 4 != 0`, invalid characters, misplaced `'='`, non-zero trailing pad bits,
+/// and insufficient `out` buffer capacity.
+pub fn base64_decode(input: &[u8], out: &mut [u8]) -> Option<usize>
+    ensures {
+        elim (specs.b64_decode_spec input.now) [
+          | Some decoded ↦
+              cond (leb (length decoded) (length out.old))
+                (elim result [
+                  | Some n ↦ (n ≡ length decoded) × (take n out.new ≡ decoded)
+                  | None ↦ ⊥
+                ])
+                (result ≡ None)
+          | None ↦ result ≡ None
+        ]
+    }
+{
+    let n = input.len();
+    if n == 0 {
+        return Some(0);
+    }
+    if n % 4 != 0 {
+        return None;
+    }
+
+    let pad = if input[n - 1] == b'=' {
+        if input[n - 2] == b'=' { 2 } else { 1 }
+    } else {
+        0
+    };
+    let expected_len = (n / 4) * 3 - pad;
+    if out.len() < expected_len {
+        return None;
+    }
+
+    let full_end = if pad > 0 { n - 4 } else { n };
+    let mut i: usize = 0;
+    let mut o: usize = 0;
+    while i < full_end {
+        let v0 = B64_DEC[input[i] as usize];
+        let v1 = B64_DEC[input[i + 1] as usize];
+        let v2 = B64_DEC[input[i + 2] as usize];
+        let v3 = B64_DEC[input[i + 3] as usize];
+        if ((v0 | v1 | v2 | v3) & 0x80) != 0 {
+            return None;
+        }
+        out[o] = (v0 << 2) | (v1 >> 4);
+        out[o + 1] = ((v1 & 0x0f) << 4) | (v2 >> 2);
+        out[o + 2] = ((v2 & 0x03) << 6) | v3;
+        i += 4;
+        o += 3;
+    }
+
+    if pad == 2 {
+        let v0 = B64_DEC[input[i] as usize];
+        let v1 = B64_DEC[input[i + 1] as usize];
+        if ((v0 | v1) & 0x80) != 0 || (v1 & 0x0f) != 0 {
+            return None;
+        }
+        out[o] = (v0 << 2) | (v1 >> 4);
+        o += 1;
+    } else if pad == 1 {
+        let v0 = B64_DEC[input[i] as usize];
+        let v1 = B64_DEC[input[i + 1] as usize];
+        let v2 = B64_DEC[input[i + 2] as usize];
+        if ((v0 | v1 | v2) & 0x80) != 0 || (v2 & 0x03) != 0 {
+            return None;
+        }
+        out[o] = (v0 << 2) | (v1 >> 4);
+        out[o + 1] = ((v1 & 0x0f) << 4) | (v2 >> 2);
+        o += 2;
+    }
+
+    Some(o)
+}

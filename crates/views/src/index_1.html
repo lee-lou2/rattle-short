@@ -1,0 +1,135 @@
+.btn-primary:active:not(:disabled){transform:translateY(0)}
+.btn-primary:disabled{opacity:.65;cursor:progress}
+.spinner{width:18px;height:18px;animation:spin .8s linear infinite}
+.status-msg{margin-top:14px;padding:10px 14px;border-radius:12px;font-size:.84rem;font-weight:500;background:var(--err-bg);border:1px solid rgba(239,68,68,.28);color:#fecaca}
+footer{margin-top:26px;text-align:center;font-size:.75rem;font-weight:500;color:rgba(255,255,255,.28);animation:slideUp .55s ease-out .16s both}
+.modal-overlay{
+  position:fixed;inset:0;z-index:100;padding:20px;
+  display:flex;align-items:center;justify-content:center;
+  background:rgba(5,6,12,.74);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);
+}
+.modal-card{
+  width:100%;max-width:400px;padding:28px;border-radius:24px;
+  background:linear-gradient(180deg,rgba(28,30,44,.98) 0%,rgba(18,19,28,.98) 100%);
+  border:1px solid rgba(255,255,255,.12);
+  box-shadow:0 0 0 1px rgba(255,255,255,.05) inset,0 25px 80px -20px rgba(0,0,0,.85);
+  animation:slideUp .25s ease-out both;
+}
+.modal-icon{
+  width:56px;height:56px;margin:0 auto 18px;border-radius:50%;
+  display:flex;align-items:center;justify-content:center;
+}
+.modal-icon.ok{background:var(--ok-bg);color:var(--ok)}
+.modal-icon.reused{background:var(--warn-bg);color:var(--warn)}
+.modal-icon svg{width:28px;height:28px}
+.modal-head{text-align:center;margin-bottom:20px}
+.badge{display:inline-block;margin-bottom:10px;padding:3px 12px;border-radius:999px;font-size:.75rem;font-weight:600}
+.badge.new{color:var(--ok);background:var(--ok-bg)}
+.badge.old{color:var(--warn);background:var(--warn-bg)}
+.modal-head h2{margin:0 0 4px;font-size:1.25rem;font-weight:700;color:#fff}
+.modal-head p{margin:0;font-size:.84rem;color:var(--muted)}
+.copy-label{display:block;margin-bottom:8px;font-size:.7rem;font-weight:600;letter-spacing:.1em;text-transform:uppercase;color:var(--subtle)}
+.copy-group{
+  display:flex;overflow:hidden;border-radius:12px;
+  background:rgba(0,0,0,.35);border:1px solid rgba(255,255,255,.12);
+}
+.copy-group input{flex:1;min-width:0;border:0;background:transparent;border-radius:0;padding:13px 14px;font-size:.875rem;font-weight:500}
+.copy-group input:focus{box-shadow:none;background:transparent}
+.copy-btn{
+  padding:0 18px;border:0;border-left:1px solid rgba(255,255,255,.1);
+  background:rgba(255,255,255,.06);color:rgba(255,255,255,.88);
+  font:inherit;font-size:.8125rem;font-weight:600;cursor:pointer;transition:background-color .15s ease,color .15s ease;
+}
+.copy-btn:hover{background:rgba(255,255,255,.14);color:#fff}
+.modal-actions{display:flex;gap:10px;margin-top:18px}
+.btn-sec{
+  flex:1;display:inline-flex;align-items:center;justify-content:center;
+  padding:12px 14px;border-radius:12px;text-decoration:none;cursor:pointer;
+  font:inherit;font-size:.85rem;font-weight:600;color:#fff;
+  background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.12);
+  transition:background-color .15s ease,border-color .15s ease;
+}
+.btn-sec:hover{background:rgba(255,255,255,.15);border-color:rgba(255,255,255,.2)}
+.btn-sec.accent{background:rgba(99,102,241,.22);border-color:rgba(129,140,248,.38);color:#e0e7ff}
+.btn-sec.accent:hover{background:rgba(99,102,241,.34)}
+:focus-visible{outline:2px solid var(--accent-light);outline-offset:2px}
+@media (prefers-reduced-motion:reduce){
+  .orb,.glass-card,header,footer,.advanced,.modal-card,.spinner{animation:none!important}
+  .btn-primary:hover:not(:disabled){transform:none}
+}
+@media (max-width:480px){.glass-card{padding:22px 18px}}
+</style>
+</head>
+<body>
+<div class="orb orb-1" aria-hidden="true"></div>
+<div class="orb orb-2" aria-hidden="true"></div>
+<div class="orb orb-3" aria-hidden="true"></div>
+
+<main>
+  <header>
+    <div class="brand-badge" aria-hidden="true">
+      <svg fill="none" stroke="currentColor" viewBox="0 0 24 24">
+        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" d="M13.828 10.172a4 4 0 00-5.656 0l-4 4a4 4 0 105.656 5.656l1.102-1.101m-.758-4.899a4 4 0 005.656 0l4-4a4 4 0 00-5.656-5.656l-1.1 1.1"/>
+      </svg>
+    </div>
+    <h1>Link Generator</h1>
+    <p>Create intelligent deep links for your applications</p>
+  </header>
+
+  <section class="glass-card" aria-label="Create short link">
+    <form id="f" autocomplete="off" autocapitalize="off" spellcheck="false">
+      <div class="field">
+        <label class="field-label" for="defaultFallbackUrl">Destination URL <span class="req" aria-hidden="true">*</span></label>
+        <input id="defaultFallbackUrl" name="defaultFallbackUrl" type="url" required placeholder="https://example.com">
+      </div>
+
+      <div class="toggle-wrap">
+        <div class="divider" aria-hidden="true"></div>
+        <button id="toggleAdv" class="toggle-btn" type="button" aria-expanded="false" aria-controls="adv">Advanced Settings</button>
+      </div>
+
+      <div id="adv" class="advanced" hidden>
+        <div class="section-card">
+          <div class="section-label">
+            <svg fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 18h.01M8 21h8a2 2 0 002-2V5a2 2 0 00-2-2H8a2 2 0 00-2 2v14a2 2 0 002 2z"/></svg>
+            <span>iOS Configuration</span>
+          </div>
+          <div class="stack">
+            <label class="sr-only" for="iosDeepLink">iOS deep link</label>
+            <input id="iosDeepLink" name="iosDeepLink" type="text" inputmode="url" placeholder="Custom Scheme (myapp://path)">
+            <label class="sr-only" for="iosFallbackUrl">iOS App Store fallback URL</label>
+            <input id="iosFallbackUrl" name="iosFallbackUrl" type="url" placeholder="App Store URL">
+          </div>
+        </div>
+
+        <div class="section-card">
+          <div class="section-label">
+            <svg fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9.75 17L9 20l-1 1h8l-1-1-.75-3M3 13h18M5 17h14a2 2 0 002-2V5a2 2 0 00-2-2H5a2 2 0 00-2 2v10a2 2 0 002 2z"/></svg>
+            <span>Android Configuration</span>
+          </div>
+          <div class="stack">
+            <label class="sr-only" for="androidDeepLink">Android deep link</label>
+            <input id="androidDeepLink" name="androidDeepLink" type="text" inputmode="url" placeholder="Custom Scheme (myapp://path)">
+            <label class="sr-only" for="androidFallbackUrl">Android Play Store fallback URL</label>
+            <input id="androidFallbackUrl" name="androidFallbackUrl" type="url" placeholder="Play Store URL">
+          </div>
+        </div>
+
+        <div class="section-card">
+          <div class="section-label">
+            <svg fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-6-6h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z"/></svg>
+            <span>Social Preview</span>
+          </div>
+          <div class="stack">
+            <label class="sr-only" for="ogTitle">Open Graph title</label>
+            <input id="ogTitle" name="ogTitle" type="text" maxlength="200" placeholder="Title">
+            <label class="sr-only" for="ogDescription">Open Graph description</label>
+            <textarea id="ogDescription" name="ogDescription" rows="2" maxlength="500" spellcheck="true" placeholder="Description"></textarea>
+            <label class="sr-only" for="ogImageUrl">Open Graph image URL</label>
+            <input id="ogImageUrl" name="ogImageUrl" type="url" placeholder="Image URL (https://...)">
+          </div>
+          <div id="og" class="og-preview" aria-hidden="true" hidden>
+            <div class="og-meta"><small id="ogHost"></small><strong id="ogT"></strong><span id="ogD"></span></div>
+          </div>
+        </div>
+

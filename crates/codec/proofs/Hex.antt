@@ -1,0 +1,145 @@
+-- Formal AnTT theorems for lowercase hex encoding (`crates/codec/src/hex.rt`).
+-- Zero holes, zero axioms, zero `proved = False`.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Hex {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌, bit_and
+from Rattle.codec.crate.contracts {𝓁} use hex-HEX_LOWER-value
+from Rattle.codec.crate.needs {𝓁} use
+    hex-hex_encode_16-loop-i-preserved-goal,
+    hex-hex_encode_16-returns-goal,
+    hex-hex_encode_32-loop-i-preserved-goal,
+    hex-hex_encode_32-returns-goal,
+    hex-hex_encode-loop-i-preserved-goal,
+    hex-hex_encode-returns-clause-bytes-goal
+from Rattle.codec.specs.Hex use hex_encode_spec, hex_nibble
+from Rattle.core.specs.Lemmas.Unsafe.Elements use take_next, written_next
+from native.Bits use bit_and-two-pow-sub-one
+from native.Bool use eq_of_all_below
+from native.List use
+    get_elem?, get_elem?-eq-get_or, get_or, length, lengths, set, take, take-length, take-set_of_le
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Option use some as Some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub hex_lower_eq_spec : (v : ℕ) → v < 16 → get_or hex-HEX_LOWER-value v 0 ≡ hex_nibble v
+unfolding hex_nibble
+hex_lower_eq_spec = eq_of_all_below 16 _ hex_nibble refl
+
+pub hex_encode_spec_append :
+    (xs ys : List ℕ) → hex_encode_spec (xs ++ ys) ≡ hex_encode_spec xs ++ hex_encode_spec ys
+unfolding hex_encode_spec
+hex_encode_spec_append [] ys = refl
+hex_encode_spec_append (b ∷ xs) ys =
+    ap (λ r. hex_nibble (b / 16 % 16) ∷ hex_nibble (b % 16) ∷ r) (hex_encode_spec_append xs ys)
+
+hex_step :
+    (out src : List ℕ) (i b hi lo : ℕ)
+    → i < length src
+    → i * 2 + 1 < length out
+    → get_elem? src i ≡ Some b
+    → b < 256
+    → get_elem? hex-HEX_LOWER-value (b / 2 ^ 4) ≡ Some hi
+    → get_elem? hex-HEX_LOWER-value (bit_and b 15) ≡ Some lo
+    → take (i * 2) out ≡ hex_encode_spec (take i src)
+    → take ((i + 1) * 2) (set (set out (i * 2) hi) (i * 2 + 1) lo)
+      ≡ hex_encode_spec (take (i + 1) src)
+hex_step out src i b hi lo hi_src hi_out hb hb_lt hhi hlo inv =
+    let out1 = set out (i * 2) hi in
+    let out2 = set out1 (i * 2 + 1) lo in
+    let idx_eq : (i + 1) * 2 ≡ (i * 2 + 1) + 1 = omega in
+    let q_eq : b / 16 % 16 ≡ b / 16 = omega hb_lt in
+    let b16_lt : b / 2 ^ 4 < 16 = omega hb_lt in
+    let hi_eq : hi ≡ hex_nibble (b / 16 % 16) =
+      let g : get_elem? hex-HEX_LOWER-value (b / 2 ^ 4) ≡ Some (get_or hex-HEX_LOWER-value (b / 2 ^ 4) 0) =
+        get_elem?-eq-get_or hex-HEX_LOWER-value 0 {n = b / 2 ^ 4} (omega b16_lt) in
+      let v : get_or hex-HEX_LOWER-value (b / 2 ^ 4) 0 ≡ hex_nibble (b / 16 % 16) =
+        hex_lower_eq_spec (b / 16) (omega hb_lt) ∙ ap hex_nibble (sym q_eq) in
+      grind_qf (hhi, g, v) in
+    let lo_eq : lo ≡ hex_nibble (b % 16) =
+      let band : bit_and b 15 ≡ b % 16 = bit_and-two-pow-sub-one 4 b in
+      let bm_lt : bit_and b 15 < 16 = omega band in
+      let g : get_elem? hex-HEX_LOWER-value (bit_and b 15) ≡ Some (get_or hex-HEX_LOWER-value (bit_and b 15) 0) =
+        get_elem?-eq-get_or hex-HEX_LOWER-value 0 {n = bit_and b 15} (omega bm_lt) in
+      let v : get_or hex-HEX_LOWER-value (bit_and b 15) 0 ≡ hex_nibble (b % 16) =
+        ap (λ idx. get_or hex-HEX_LOWER-value idx 0) band ∙ hex_lower_eq_spec (b % 16) omega in
+      grind_qf (hlo, g, v) in
+    let step_out : take ((i + 1) * 2) out2 ≡ take (i * 2) out ++ [ hi, lo ] =
+      ap (λ n. take n out2) idx_eq
+      ∙ written_next out1 (i * 2 + 1) lo (omega (hi_out, lengths))
+      ∙ ap (λ xs. xs ++ [ lo ]) (written_next out (i * 2) hi (omega hi_out))
+      ∙ append_assoc (take (i * 2) out) [ hi ] [ lo ] in
+    let step_src : hex_encode_spec (take (i + 1) src) ≡ hex_encode_spec (take i src) ++ [ hi, lo ] =
+      ap hex_encode_spec (take_next src i hb)
+      ∙ hex_encode_spec_append (take i src) [ b ]
+      ∙ ap (λ xs. hex_encode_spec (take i src) ++ xs)
+          (grind_qf (hi_eq, lo_eq)) in
+    step_out ∙ ap (λ xs. xs ++ [ hi, lo ]) inv ∙ sym step_src
+
+pub hex-hex_encode_16-loop-i-preserved : hex-hex_encode_16-loop-i-preserved-goal
+hex-hex_encode_16-loop-i-preserved k =
+    let out2 = set (set k.loop-i.out (k.loop-i.i * 2) k.element-value.value) ((k.loop-i.i * 2) + 1) k.element-value-2.value in
+    (omega (k.i.is, k.loop-i-test.is),
+     ap (λ j. take (j * 2) out2) k.i.is
+     ∙ hex_step k.loop-i.out k.args.digest.now k.loop-i.i k.element-digest.value
+         k.element-value.value k.element-value-2.value
+         (omega (k.ranges.digest-length, k.loop-i-test.is))
+         (omega (k.ranges-loop-i.out-length, k.loop-i-test.is))
+         k.element-digest.is k.ranges-b.b k.element-value.is k.element-value-2.is
+         k.loop-i.invariant.1
+     ∙ sym (ap (λ j. hex_encode_spec (take j k.args.digest.now)) k.i.is))
+
+pub hex-hex_encode_16-returns : hex-hex_encode_16-returns-goal
+hex-hex_encode_16-returns k =
+    let i_eq : k.loop-i.i ≡ 16 = omega (k.loop-i.invariant.0, k.loop-i-test.is) in
+    let o_len : k.loop-i.i * 2 ≡ length k.loop-i.out = omega (i_eq, k.ranges-loop-i.out-length) in
+    let d_len : k.loop-i.i ≡ length k.args.digest.now = omega (i_eq, k.ranges.digest-length) in
+    sym (ap (λ n. take n k.loop-i.out) o_len ∙ take-length k.loop-i.out)
+    ∙ k.loop-i.invariant.1
+    ∙ ap hex_encode_spec (ap (λ n. take n k.args.digest.now) d_len ∙ take-length k.args.digest.now)
+
+pub hex-hex_encode_32-loop-i-preserved : hex-hex_encode_32-loop-i-preserved-goal
+hex-hex_encode_32-loop-i-preserved k =
+    let out2 = set (set k.loop-i.out (k.loop-i.i * 2) k.element-value.value) ((k.loop-i.i * 2) + 1) k.element-value-2.value in
+    (omega (k.i.is, k.loop-i-test.is),
+     ap (λ j. take (j * 2) out2) k.i.is
+     ∙ hex_step k.loop-i.out k.args.digest.now k.loop-i.i k.element-digest.value
+         k.element-value.value k.element-value-2.value
+         (omega (k.ranges.digest-length, k.loop-i-test.is))
+         (omega (k.ranges-loop-i.out-length, k.loop-i-test.is))
+         k.element-digest.is k.ranges-b.b k.element-value.is k.element-value-2.is
+         k.loop-i.invariant.1
+     ∙ sym (ap (λ j. hex_encode_spec (take j k.args.digest.now)) k.i.is))
+
+pub hex-hex_encode_32-returns : hex-hex_encode_32-returns-goal
+hex-hex_encode_32-returns k =
+    let i_eq : k.loop-i.i ≡ 32 = omega (k.loop-i.invariant.0, k.loop-i-test.is) in
+    let o_len : k.loop-i.i * 2 ≡ length k.loop-i.out = omega (i_eq, k.ranges-loop-i.out-length) in
+    let d_len : k.loop-i.i ≡ length k.args.digest.now = omega (i_eq, k.ranges.digest-length) in
+    sym (ap (λ n. take n k.loop-i.out) o_len ∙ take-length k.loop-i.out)
+    ∙ k.loop-i.invariant.1
+    ∙ ap hex_encode_spec (ap (λ n. take n k.args.digest.now) d_len ∙ take-length k.args.digest.now)
+
+pub hex-hex_encode-loop-i-preserved : hex-hex_encode-loop-i-preserved-goal
+hex-hex_encode-loop-i-preserved k =
+    let out2 = set (set k.loop-i.out (k.loop-i.i * 2) k.element-value.value) ((k.loop-i.i * 2) + 1) k.element-value-2.value in
+    (omega (k.i.is, k.loop-i-test.is),
+     k.loop-i.invariant.1,
+     ap (λ j. take (j * 2) out2) k.i.is
+     ∙ hex_step k.loop-i.out k.args.input.now k.loop-i.i k.element-input.value
+         k.element-value.value k.element-value-2.value
+         (omega (k.loop-i.invariant.1, k.loop-i-test.is))
+         (omega (k.loop-i.out-keeps_length, k.requires, k.loop-i.invariant.1, k.loop-i-test.is))
+         k.element-input.is k.ranges-b.b k.element-value.is k.element-value-2.is
+         k.loop-i.invariant.2
+     ∙ sym (ap (λ j. hex_encode_spec (take j k.args.input.now)) k.i.is))
+
+pub hex-hex_encode-returns-clause-bytes : hex-hex_encode-returns-clause-bytes-goal
+hex-hex_encode-returns-clause-bytes k =
+    let i_eq : k.loop-i.i ≡ k.len-n.result = omega (k.loop-i.invariant.0, k.loop-i-test.is) in
+    let n_eq : k.len-n.result ≡ length k.args.input.now = k.loop-i.invariant.1 in
+    ap (λ xs. take (k.len-n.result * 2) xs) k.end-out
+    ∙ ap (λ j. take (j * 2) k.loop-i.out) (sym i_eq)
+    ∙ k.loop-i.invariant.2
+    ∙ ap hex_encode_spec (ap (λ j. take j k.args.input.now) (i_eq ∙ n_eq) ∙ take-length k.args.input.now)

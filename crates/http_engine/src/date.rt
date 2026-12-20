@@ -1,0 +1,143 @@
+// Copyright 2026 url-shortener-rattle
+// SPDX-License-Identifier: Apache-2.0
+
+//! Total, zero-allocation RFC 7231 HTTP-date header formatter.
+//!
+//! Refreshed once per second per worker thread so emitting a spec-compliant
+//! `Date:` header costs zero formatting work on the request hot path and keeps
+//! wire-byte comparisons apples-to-apples against Hyper.
+
+/// Length of `"Date: Sun, 20 Dec 2026 01:37:00 GMT\r\n"`.
+pub const HTTP_DATE_HDR_LEN: usize = 37;
+/// Length of `"Date: Sun, 20 Dec 2026 01:37:00 GMT\r\n\r\n"`.
+pub const HTTP_DATE_CRLF_LEN: usize = 39;
+
+/// 3-byte weekday names indexed by `(unix_days + 4) % 7` (0 = Sun .. 6 = Sat).
+static DAY_NAMES: [u8; 21] = [
+    b'S', b'u', b'n', b'M', b'o', b'n', b'T', b'u', b'e', b'W', b'e', b'd',
+    b'T', b'h', b'u', b'F', b'r', b'i', b'S', b'a', b't',
+];
+
+/// 3-byte month names indexed by `month - 1` (0 = Jan .. 11 = Dec).
+static MON_NAMES: [u8; 36] = [
+    b'J', b'a', b'n', b'F', b'e', b'b', b'M', b'a', b'r', b'A', b'p', b'r',
+    b'M', b'a', b'y', b'J', b'u', b'n', b'J', b'u', b'l', b'A', b'u', b'g',
+    b'S', b'e', b'p', b'O', b'c', b't', b'N', b'o', b'v', b'D', b'e', b'c',
+];
+
+/// `253_402_300_799` = `9999-12-31 23:59:59 UTC`.
+const MAX_UNIX_SEC: u64 = 253_402_300_799;
+
+/// Writes `"Date: Wdy, DD Mon YYYY HH:MM:SS GMT\r\n"` into `out`.
+///
+/// Uses Howard Hinnant's branch-light civil-from-days algorithm in pure `u64`
+/// arithmetic (no overflow, no panics, no allocations).
+#[total]
+pub fn format_http_date(raw_unix_sec: u64, out: &mut [u8; 37])
+    ensures { length out.new ≡ 37 }
+{
+    let secs = if raw_unix_sec <= MAX_UNIX_SEC { raw_unix_sec } else { MAX_UNIX_SEC };
+    let days = secs / 86_400;
+    let sod = secs % 86_400;
+    let hour = (sod / 3600) as u8;
+    let min = ((sod / 60) % 60) as u8;
+    let sec = (sod % 60) as u8;
+
+    let wday = ((days + 4) % 7) as usize;
+    let woff = wday * 3;
+
+    // Since days <= 2_932_896, z <= 3_652_364; every intermediate fits easily in u64.
+    let z = days + 719_468;
+    let era = z / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y0 = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u8;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y0 + 1 } else { y0 };
+    let year_clamped = if year <= 9999 { year } else { 9999 };
+    let moff = ((month - 1) as usize) * 3;
+
+    // "Date: "
+    out[0] = b'D';
+    out[1] = b'a';
+    out[2] = b't';
+    out[3] = b'e';
+    out[4] = b':';
+    out[5] = b' ';
+
+    // "Wdy, "
+    out[6] = DAY_NAMES[woff];
+    out[7] = DAY_NAMES[woff + 1];
+    out[8] = DAY_NAMES[woff + 2];
+    out[9] = b',';
+    out[10] = b' ';
+
+    // "DD "
+    out[11] = b'0' + (day / 10);
+    out[12] = b'0' + (day % 10);
+    out[13] = b' ';
+
+    // "Mon "
+    out[14] = MON_NAMES[moff];
+    out[15] = MON_NAMES[moff + 1];
+    out[16] = MON_NAMES[moff + 2];
+    out[17] = b' ';
+
+    // "YYYY "
+    out[18] = b'0' + ((year_clamped / 1000) % 10) as u8;
+    out[19] = b'0' + ((year_clamped / 100) % 10) as u8;
+    out[20] = b'0' + ((year_clamped / 10) % 10) as u8;
+    out[21] = b'0' + (year_clamped % 10) as u8;
+    out[22] = b' ';
+
+    // "HH:MM:SS GMT\r\n"
+    out[23] = b'0' + (hour / 10);
+    out[24] = b'0' + (hour % 10);
+    out[25] = b':';
+    out[26] = b'0' + (min / 10);
+    out[27] = b'0' + (min % 10);
+    out[28] = b':';
+    out[29] = b'0' + (sec / 10);
+    out[30] = b'0' + (sec % 10);
+    out[31] = b' ';
+    out[32] = b'G';
+    out[33] = b'M';
+    out[34] = b'T';
+    out[35] = b'\r';
+    out[36] = b'\n';
+}
+
+/// Returns a zero-initialized buffer formatted to the Unix epoch header.
+#[total]
+pub fn epoch_http_date() -> [u8; 37] {
+    let mut out = [0u8; 37];
+    format_http_date(0, &mut out);
+    out
+}
+
+/// Writes `"Date: Wdy, DD Mon YYYY HH:MM:SS GMT\r\n\r\n"` (39 bytes) into `out`
+/// for direct single-`send_message` splicing onto `hit.head_prefix_no_crlf()`.
+#[total]
+pub fn format_http_date_crlf(raw_unix_sec: u64, out: &mut [u8; 39])
+    ensures { length out.new ≡ 39 }
+{
+    let mut hdr = [0u8; 37];
+    format_http_date(raw_unix_sec, &mut hdr);
+    let mut i = 0;
+    while i < 37 {
+        out[i] = hdr[i];
+        i += 1;
+    }
+    out[37] = b'\r';
+    out[38] = b'\n';
+}
+
+#[total]
+pub fn epoch_http_date_crlf() -> [u8; 39] {
+    let mut out = [0u8; 39];
+    format_http_date_crlf(0, &mut out);
+    out
+}

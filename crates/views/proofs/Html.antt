@@ -1,0 +1,212 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Html ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Text.Str use test_in, test_out
+from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not
+from Rattle.core.specs.Text.Str use following, is_utf8, lowest_after, passes
+from Rattle.core.specs.Text.Utf8 use IsUtf8
+from Rattle.views.specs.Html use
+    escape_byte, escape_bytes, no_unescaped_specials, valid_amp_entities
+from RattleGenerated.Prelude use
+    Bool, List, [], cond, eqb, false, length, take, true, ◌&&◌, ◌++◌, ◌∷◌, ◌≡◌
+from native.List use lengths
+from std.List use append-nil, append_assoc
+from std.Logic use inl, inr, ◌≢◌
+from std.Path use ap, refl, sym, ◌∙◌
+
+-- Helper: `no_unescaped_specials` distributes over `++`.
+pub no-specials-append :
+    (xs ys : List ℕ)
+    → no_unescaped_specials xs ≡ true
+    → no_unescaped_specials ys ≡ true
+    → no_unescaped_specials (xs ++ ys) ≡ true
+no-specials-append [] _ _ hy = hy
+no-specials-append (x ∷ xs) ys hx hy = grind_qf (no-specials-append xs ys)
+
+-- Helper: `escape_bytes` distributes over `++`.
+pub escape-bytes-append :
+    (xs ys : List ℕ)
+    → escape_bytes (xs ++ ys) ≡ escape_bytes xs ++ escape_bytes ys
+escape-bytes-append [] _ = refl
+escape-bytes-append (x ∷ xs) ys =
+    ap (λ rest. escape_byte x ++ rest) (escape-bytes-append xs ys)
+    ∙ sym (append_assoc (escape_byte x) (escape_bytes xs) (escape_bytes ys))
+
+-- Single-byte append form avoids a trailing `++ []` during loop preservation.
+pub escape-bytes-append-one :
+    (xs : List ℕ) (b : ℕ) → escape_bytes (xs ++ [ b ]) ≡ escape_bytes xs ++ escape_byte b
+escape-bytes-append-one xs b =
+    escape-bytes-append xs [ b ] ∙ ap (λ t. escape_bytes xs ++ t) (append-nil (escape_byte b))
+
+-- Associate 4/5/6 sequential single-byte pushes into a single entity suffix.
+pub push-entity-4 :
+    (xs : List ℕ) (a b c d : ℕ)
+    → (((xs ++ [ a ]) ++ [ b ]) ++ [ c ]) ++ [ d ] ≡ xs ++ [ a, b, c, d ]
+push-entity-4 xs a b c d =
+    append_assoc ((xs ++ [ a ]) ++ [ b ]) [ c ] [ d ]
+    ∙ append_assoc (xs ++ [ a ]) [ b ] [ c, d ]
+    ∙ append_assoc xs [ a ] [ b, c, d ]
+
+pub push-entity-5 :
+    (xs : List ℕ) (a b c d e : ℕ)
+    → ((((xs ++ [ a ]) ++ [ b ]) ++ [ c ]) ++ [ d ]) ++ [ e ] ≡ xs ++ [ a, b, c, d, e ]
+push-entity-5 xs a b c d e =
+    append_assoc (((xs ++ [ a ]) ++ [ b ]) ++ [ c ]) [ d ] [ e ]
+    ∙ append_assoc ((xs ++ [ a ]) ++ [ b ]) [ c ] [ d, e ]
+    ∙ append_assoc (xs ++ [ a ]) [ b ] [ c, d, e ]
+    ∙ append_assoc xs [ a ] [ b, c, d, e ]
+
+pub push-entity-6 :
+    (xs : List ℕ) (a b c d e f : ℕ)
+    → (((((xs ++ [ a ]) ++ [ b ]) ++ [ c ]) ++ [ d ]) ++ [ e ]) ++ [ f ]
+      ≡ xs ++ [ a, b, c, d, e, f ]
+push-entity-6 xs a b c d e f =
+    append_assoc ((((xs ++ [ a ]) ++ [ b ]) ++ [ c ]) ++ [ d ]) [ e ] [ f ]
+    ∙ append_assoc (((xs ++ [ a ]) ++ [ b ]) ++ [ c ]) [ d ] [ e, f ]
+    ∙ append_assoc ((xs ++ [ a ]) ++ [ b ]) [ c ] [ d, e, f ]
+    ∙ append_assoc (xs ++ [ a ]) [ b ] [ c, d, e, f ]
+    ∙ append_assoc xs [ a ] [ b, c, d, e, f ]
+
+-- Helper: `take (length xs) xs ≡ xs`.
+pub take-all : (xs : List ℕ) → take (length xs) xs ≡ xs
+take-all [] = refl
+take-all (x ∷ xs) = ap (λ rest. x ∷ rest) (take-all xs)
+
+-- Every single escaped byte emits zero `<`, `>`, `"`, `'`.
+pub escape-byte-no-specials : (b : ℕ) → no_unescaped_specials (escape_byte b) ≡ true
+escape-byte-no-specials b = grind_qf
+
+-- Main AnTT HTML XSS-safety theorem:
+-- For ALL byte sequences `bs`, `escape_bytes bs` contains ZERO unescaped `<`, `>`, `"`, `'`.
+pub escape-bytes-no-specials : (bs : List ℕ) → no_unescaped_specials (escape_bytes bs) ≡ true
+escape-bytes-no-specials [] = refl
+escape-bytes-no-specials (b ∷ rest) =
+    no-specials-append (escape_byte b) (escape_bytes rest)
+      (escape-byte-no-specials b)
+      (escape-bytes-no-specials rest)
+
+-- Helper: `valid_amp_entities` distributes over `escape_byte b ++ rest`.
+pub escape-byte-valid-amps :
+    (b : ℕ) (rest : List ℕ)
+    → valid_amp_entities rest ≡ true
+    → valid_amp_entities (escape_byte b ++ rest) ≡ true
+escape-byte-valid-amps b rest hrest = grind_qf
+
+-- Every '&' in `escape_bytes bs` starts one of `&amp;`, `&lt;`, `&gt;`, `&quot;`, `&#x27;`.
+pub escape-bytes-valid-amps : (bs : List ℕ) → valid_amp_entities (escape_bytes bs) ≡ true
+escape-bytes-valid-amps [] = refl
+escape-bytes-valid-amps (b ∷ rest) =
+    escape-byte-valid-amps b (escape_bytes rest) (escape-bytes-valid-amps rest)
+
+-- Exact 6x output length bound (prevents unbounded expansion / overflow).
+pub escape-byte-len-le-6 : (b : ℕ) → length (escape_byte b) ≤ 6
+escape-byte-len-le-6 b = grind_qf
+
+pub escape-bytes-len-bound : (bs : List ℕ) → length (escape_bytes bs) ≤ 6 * length bs
+escape-bytes-len-bound [] = omega
+escape-bytes-len-bound (b ∷ rest) =
+    grind (lengths, escape-byte-len-le-6 b, escape-bytes-len-bound rest)
+
+-- === UTF-8 preservation (`IsUtf8 bs → IsUtf8 (escape_bytes bs)`) ===
+
+afresh : (bytes : List ℕ) (prev : ℕ) → passes bytes 0 prev ≡ is_utf8 bytes
+afresh [] _ = refl
+afresh (_ ∷ _) _ = refl
+
+low-ge-128 : (prev : ℕ) → 128 ≤ lowest_after prev
+low-ge-128 prev = grind_qf
+
+passes-suc-lt-128 :
+    (b : ℕ) (rest : List ℕ) (c prev : ℕ) → b < 128 → passes (b ∷ rest) (suc c) prev ≡ false
+passes-suc-lt-128 _ _ _ prev hlt = grind_qf (low-ge-128 prev, hlt)
+
+passes-special-38 :
+    (ys xs : List ℕ) (count prev : ℕ)
+    → is_utf8 ys ≡ is_utf8 xs
+    → passes (escape_byte 38 ++ ys) count prev ≡ passes (38 ∷ xs) count prev
+passes-special-38 ys xs zero _ h0 = afresh ys 59 ∙ h0 ∙ sym (afresh xs 38)
+passes-special-38 ys xs (suc c) prev _ =
+    passes-suc-lt-128 38 (97 ∷ 109 ∷ 112 ∷ 59 ∷ ys) c prev omega
+    ∙ sym (passes-suc-lt-128 38 xs c prev omega)
+
+passes-special-60 :
+    (ys xs : List ℕ) (count prev : ℕ)
+    → is_utf8 ys ≡ is_utf8 xs
+    → passes (escape_byte 60 ++ ys) count prev ≡ passes (60 ∷ xs) count prev
+passes-special-60 ys xs zero _ h0 = afresh ys 59 ∙ h0 ∙ sym (afresh xs 60)
+passes-special-60 ys xs (suc c) prev _ =
+    passes-suc-lt-128 38 (108 ∷ 116 ∷ 59 ∷ ys) c prev omega
+    ∙ sym (passes-suc-lt-128 60 xs c prev omega)
+
+passes-special-62 :
+    (ys xs : List ℕ) (count prev : ℕ)
+    → is_utf8 ys ≡ is_utf8 xs
+    → passes (escape_byte 62 ++ ys) count prev ≡ passes (62 ∷ xs) count prev
+passes-special-62 ys xs zero _ h0 = afresh ys 59 ∙ h0 ∙ sym (afresh xs 62)
+passes-special-62 ys xs (suc c) prev _ =
+    passes-suc-lt-128 38 (103 ∷ 116 ∷ 59 ∷ ys) c prev omega
+    ∙ sym (passes-suc-lt-128 62 xs c prev omega)
+
+passes-special-34 :
+    (ys xs : List ℕ) (count prev : ℕ)
+    → is_utf8 ys ≡ is_utf8 xs
+    → passes (escape_byte 34 ++ ys) count prev ≡ passes (34 ∷ xs) count prev
+passes-special-34 ys xs zero _ h0 = afresh ys 59 ∙ h0 ∙ sym (afresh xs 34)
+passes-special-34 ys xs (suc c) prev _ =
+    passes-suc-lt-128 38 (113 ∷ 117 ∷ 111 ∷ 116 ∷ 59 ∷ ys) c prev omega
+    ∙ sym (passes-suc-lt-128 34 xs c prev omega)
+
+passes-special-39 :
+    (ys xs : List ℕ) (count prev : ℕ)
+    → is_utf8 ys ≡ is_utf8 xs
+    → passes (escape_byte 39 ++ ys) count prev ≡ passes (39 ∷ xs) count prev
+passes-special-39 ys xs zero _ h0 = afresh ys 59 ∙ h0 ∙ sym (afresh xs 39)
+passes-special-39 ys xs (suc c) prev _ =
+    passes-suc-lt-128 38 (35 ∷ 120 ∷ 50 ∷ 55 ∷ 59 ∷ ys) c prev omega
+    ∙ sym (passes-suc-lt-128 39 xs c prev omega)
+
+escape-bytes-passes :
+    (bs : List ℕ) (count prev : ℕ)
+    → passes (escape_bytes bs) count prev ≡ passes bs count prev
+escape-bytes-passes [] _ _ = refl
+escape-bytes-passes (b ∷ rest) count prev =
+    elim (same_or_not b 38) [
+      | inl e ↦
+          grind only (e, passes-special-38 (escape_bytes rest) rest count prev (escape-bytes-passes rest 0 0))
+      | inr n38 ↦ elim (same_or_not b 60) [
+        | inl e ↦
+            grind only (e, passes-special-60 (escape_bytes rest) rest count prev (escape-bytes-passes rest 0 0))
+        | inr n60 ↦ elim (same_or_not b 62) [
+          | inl e ↦
+              grind only (e, passes-special-62 (escape_bytes rest) rest count prev (escape-bytes-passes rest 0 0))
+          | inr n62 ↦ elim (same_or_not b 34) [
+            | inl e ↦
+                grind only (e, passes-special-34 (escape_bytes rest) rest count prev (escape-bytes-passes rest 0 0))
+            | inr n34 ↦ elim (same_or_not b 39) [
+              | inl e ↦
+                  grind only (e, passes-special-39 (escape_bytes rest) rest count prev (escape-bytes-passes rest 0 0))
+              | inr n39 ↦
+                  let eb : escape_byte b ≡ [ b ] = grind only (n38, n60, n62, n34, n39) in
+                  grind only (eb, escape-bytes-passes rest (cond (eqb count 0) (following b) (count - 1)) b)
+            ]
+          ]
+        ]
+      ]
+    ]
+
+pub escape-bytes-is-utf8 : (bs : List ℕ) → IsUtf8 bs → IsUtf8 (escape_bytes bs)
+escape-bytes-is-utf8 bs h = test_out (escape_bytes bs) (escape-bytes-passes bs 0 0 ∙ test_in h)
+
+-- Concrete attack payload witness matching `tests/api.rs` #6: `"><em>unsafe</em>`
+pub escapes-xss-payload :
+    escape_bytes [ 34, 62, 60, 101, 109, 62, 117, 60, 47, 101, 109, 62 ]
+    ≡ [ 38, 113, 117, 111, 116, 59, 38, 103, 116, 59, 38, 108, 116, 59,
+        101, 109, 38, 103, 116, 59, 117, 38, 108, 116, 59, 47, 101, 109, 38, 103, 116, 59 ]
+escapes-xss-payload = refl
+
+pub escapes-single-quote : escape_byte 39 ≡ [ 38, 35, 120, 50, 55, 59 ]
+escapes-single-quote = refl
+
+pub escapes-ampersand : escape_byte 38 ≡ [ 38, 97, 109, 112, 59 ]
+escapes-ampersand = refl

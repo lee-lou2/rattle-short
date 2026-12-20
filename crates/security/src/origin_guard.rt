@@ -1,0 +1,323 @@
+//! W3C Fetch Metadata (`Sec-Fetch-Site`) + `Origin` / `Host` / `X-Forwarded-Proto` guard.
+//!
+//! Zero-allocation flat-argument interface aligned with `http_engine`'s single-pass parser.
+//! Exact parity with `url-shortener/src/guard.rs`.
+
+use std::net::IpAddr;
+
+use crate::ssrf::parse_ipv6_strict;
+use crate::url_validate::{ParsedHost, parse_web_url_parts};
+
+/// Returns `true` iff `peer` is loopback or private/ULA (eligible to supply `CF-Connecting-IP`
+/// and `X-Forwarded-Proto`). Canonicalizes IPv4-mapped IPv6 (`::ffff:127.0.0.1`, `::ffff:172.22.0.3`).
+#[inline]
+pub fn is_trusted_peer(peer: IpAddr) -> bool
+    ensures { result ≡ specs.origin_guard.is_trusted_peer peer }
+{
+    match peer.to_canonical() {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private(),
+        IpAddr::V6(v6) => v6.is_loopback() || v6.is_unique_local(),
+    }
+}
+
+/// Validates `http::HeaderValue::to_str()` byte rules: HTAB (`0x09`) or printable ASCII (`0x20..=0x7E`).
+#[inline]
+pub fn is_valid_header_value(bytes: &[u8]) -> bool
+    ensures { result ≡ specs.origin_guard.is_valid_header_bytes bytes.now }
+{
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b != 0x09 && (b < 0x20 || b > 0x7e) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn eq_ci(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if !a[i].eq_ignore_ascii_case(&b[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn find_byte(bytes: &[u8], target: u8) -> Option<usize>
+    ensures { elim result [ Some idx ↦ idx < length bytes.now | None ↦ ⊤ ] }
+{
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == target {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_port(bytes: &[u8]) -> Option<u16> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut val: u32 = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        val = val.checked_mul(10)?.checked_add((b - b'0') as u32)?;
+        if val > 65535 {
+            return None;
+        }
+        i += 1;
+    }
+    Some(val as u16)
+}
+
+/// Parses an HTTP `Host` authority (rejects userinfo `@`, supports IPv6 `[::1]:3000`).
+fn parse_authority(host: &[u8], default_port: u16) -> Option<(&[u8], u16)> {
+    if host.is_empty() {
+        return None;
+    }
+    if find_byte(host, b'@').is_some() {
+        return None;
+    }
+    if host[0] == b'[' {
+        let close = find_byte(host, b']')?;
+        if close == 0 {
+            return None;
+        }
+        let inner = host.split_at(close).0.split_at(1).1;
+        if parse_ipv6_strict(inner).is_none() {
+            return None;
+        }
+        let rest = host.split_at(close + 1).1;
+        let port = if rest.is_empty() {
+            default_port
+        } else if rest[0] == b':' {
+            let p = rest.split_at(1).1;
+            if p.is_empty() {
+                return None;
+            }
+            parse_port(p)?
+        } else {
+            return None;
+        };
+        // Host comparison includes brackets for IPv6 (`url.host_str()` parity).
+        let bracketed = host.split_at(close + 1).0;
+        return Some((bracketed, port));
+    }
+    match find_byte(host, b':') {
+        Some(colon) => {
+            let h = host.split_at(colon).0;
+            let p = host.split_at(colon + 1).1;
+            if h.is_empty() || p.is_empty() {
+                return None;
+            }
+            Some((h, parse_port(p)?))
+        }
+        None => Some((host, default_port)),
+    }
+}
+
+/// Returns `true` iff `origin` matches `host` (ASCII case-insensitive host + effective port)
+/// and, when `trusted_proxy` is true, matches single `X-Forwarded-Proto` (rejecting duplicates
+/// and protocol downgrades such as `http://` origin against `X-Forwarded-Proto: https`).
+fn origin_matches_host(
+    origin: &[u8],
+    host: Option<&[u8]>,
+    dup_host: bool,
+    xfp: Option<&[u8]>,
+    dup_xfp: bool,
+    trusted_proxy: bool,
+) -> bool {
+    if dup_host {
+        return false;
+    }
+    let Some(host_bytes) = host else {
+        return false;
+    };
+    if !is_valid_header_value(host_bytes) {
+        return false;
+    }
+    let Ok(origin_str) = core::str::from_utf8(origin) else {
+        return false;
+    };
+    let Some(parsed) = parse_web_url_parts(origin_str) else {
+        return false;
+    };
+    let default_port: u16 = if parsed.is_https { 443 } else { 80 };
+    if trusted_proxy {
+        if dup_xfp {
+            return false;
+        }
+        if let Some(proto) = xfp {
+            if !is_valid_header_value(proto) {
+                return false;
+            }
+            let expected: &[u8] = if parsed.is_https { b"https" } else { b"http" };
+            if !eq_ci(proto, expected) {
+                return false;
+            }
+        }
+    }
+    let Some((auth_host, auth_port)) = parse_authority(host_bytes, default_port) else {
+        return false;
+    };
+    if parsed.port != auth_port {
+        return false;
+    }
+    match &parsed.host {
+        ParsedHost::Domain(dom) => eq_ci(dom.as_bytes(), auth_host),
+        ParsedHost::V4(_) | ParsedHost::V6(_) => {
+            // Strip `:port` from `host_header` when non-default port was appended.
+            let hh = parsed.host_header.as_bytes();
+            let origin_host_only = if parsed.port != default_port {
+                let mut i = hh.len();
+                let mut colon_pos = hh.len();
+                while i > 0 {
+                    i -= 1;
+                    if hh[i] == b':' {
+                        colon_pos = i;
+                        break;
+                    }
+                }
+                hh.split_at(colon_pos).0
+            } else {
+                hh
+            };
+            eq_ci(origin_host_only, auth_host)
+        }
+    }
+}
+
+/// Stateless cross-origin request policy derived from `CORS_ORIGINS`.
+#[derive(Clone, Debug, Drop)]
+pub struct OriginGuard {
+    allow_any: bool,
+    allowed_origins: Vec<Vec<u8>>,
+}
+
+impl OriginGuard {
+    /// Constructs from `Config.cors_origins` (`&[String]`, per `INTERFACE_CONTRACT.md` §3.3).
+    pub fn new(cors_origins: &[String]) -> OriginGuard {
+        let mut allow_any = false;
+        let mut allowed_origins: Vec<Vec<u8>> = Vec::new();
+        let mut i = 0;
+        while i < cors_origins.len() {
+            let entry = cors_origins[i].as_bytes();
+            if entry == b"*" {
+                allow_any = true;
+            } else {
+                let mut copy: Vec<u8> = Vec::with_capacity(entry.len());
+                copy.extend_from_slice(entry);
+                allowed_origins.push(copy);
+            }
+            i += 1;
+        }
+        OriginGuard {
+            allow_any,
+            allowed_origins,
+        }
+    }
+
+    /// Constructs from raw byte slices (zero-copy helper for byte-slice callers).
+    pub fn from_origins(cors_origins: &[Vec<u8>]) -> OriginGuard {
+        let mut allow_any = false;
+        let mut allowed_origins: Vec<Vec<u8>> = Vec::new();
+        let mut i = 0;
+        while i < cors_origins.len() {
+            let entry = cors_origins[i].as_slice();
+            if entry == b"*" {
+                allow_any = true;
+            } else {
+                allowed_origins.push(cors_origins[i].clone());
+            }
+            i += 1;
+        }
+        OriginGuard {
+            allow_any,
+            allowed_origins,
+        }
+    }
+
+    pub fn allow_any(&self) -> bool {
+        self.allow_any
+    }
+
+    pub fn is_allowed_origin(&self, origin: &[u8]) -> bool {
+        if self.allow_any {
+            return true;
+        }
+        let mut i = 0;
+        while i < self.allowed_origins.len() {
+            if self.allowed_origins[i].as_slice() == origin {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// Zero-allocation W3C Fetch Metadata check with exact parity to `guard.rs::OriginGuard::check`.
+    ///
+    /// - `is_safe_method`: `true` for `GET`, `HEAD`, `OPTIONS`.
+    /// - `dup_origin` / `dup_site`: reject immediately with `false` (`403`).
+    /// - `xfp` / `dup_xfp`: evaluated ONLY when `trusted_proxy` is `true` AND fallback runs
+    ///   (`Sec-Fetch-Site` absent, `Origin` present and not allow-listed).
+    /// - Must run BEFORE `RateLimiter::check_key` so rejected `403`s never consume write quota.
+    pub fn check(
+        &self,
+        is_safe_method: bool,
+        origin: Option<&[u8]>,
+        dup_origin: bool,
+        site: Option<&[u8]>,
+        dup_site: bool,
+        host: Option<&[u8]>,
+        dup_host: bool,
+        xfp: Option<&[u8]>,
+        dup_xfp: bool,
+        trusted_proxy: bool,
+    ) -> bool {
+        if is_safe_method {
+            return true;
+        }
+        if dup_origin || dup_site {
+            return false;
+        }
+        if let Some(o) = origin {
+            if !is_valid_header_value(o) {
+                return false;
+            }
+        }
+        if let Some(s) = site {
+            if !is_valid_header_value(s) {
+                return false;
+            }
+            if s == b"same-origin" || s == b"none" {
+                return true;
+            }
+            return match origin {
+                Some(o) => self.is_allowed_origin(o),
+                None => false,
+            };
+        }
+        // No `Sec-Fetch-Site`: non-browser clients omit `Origin` and pass through.
+        let Some(o) = origin else {
+            return true;
+        };
+        if self.is_allowed_origin(o) {
+            return true;
+        }
+        origin_matches_host(o, host, dup_host, xfp, dup_xfp, trusted_proxy)
+    }
+}

@@ -1,0 +1,95 @@
+//! Boot-time invalid-index guard & idempotent fresh-DB schema bootstrap.
+//!
+//! Verified final schema across all 10 PostgreSQL migrations in `url-shortener/migrations/`:
+//! - Table `urls` with `random_key VARCHAR(4) NOT NULL` and 16 columns.
+//! - Primary key `urls_pkey` on `(id)`.
+//! - Partial unique index `idx_urls_hashed_value_active_unique` on
+//!   `(hashed_value) WHERE deleted_at IS NULL AND is_active = true`.
+//! - `idx_urls_id_deleted` was dropped in migration `20241228000001` and is NOT recreated.
+//!
+//! Production compatibility:
+//! - NEVER reads, writes, or alters `_sqlx_migrations`.
+//! - Returns immediately with ZERO DDL locks when `urls` and `idx_urls_hashed_value_active_unique` exist.
+//! - Checks legacy `random_key VARCHAR(2)` when `idx_urls_hashed_value_active_unique` is absent.
+
+use crate::conn::{PgConn, PgError};
+use crate::pool::PgPool;
+use crate::protocol::{decode_row_bool, decode_row_opt_u32, decode_row_two_bools};
+
+static SQL_CHECK_INVALID_INDEX: &str = "SELECT EXISTS (SELECT 1 FROM pg_index WHERE indexrelid = to_regclass('idx_urls_hashed_value_active_unique') AND NOT indisvalid)";
+
+static SQL_CHECK_SCHEMA_EXISTS: &str = "SELECT to_regclass('urls') IS NOT NULL, to_regclass('idx_urls_hashed_value_active_unique') IS NOT NULL";
+
+static SQL_CHECK_RANDOM_KEY_LEN: &str = "SELECT character_maximum_length FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'urls' AND column_name = 'random_key'";
+
+static SQL_ALTER_RANDOM_KEY_4: &str = "ALTER TABLE urls ALTER COLUMN random_key TYPE VARCHAR(4)";
+
+static SQL_CREATE_URLS_TABLE: &str = "CREATE TABLE IF NOT EXISTS urls (id BIGSERIAL PRIMARY KEY, random_key VARCHAR(4) NOT NULL, ios_deep_link TEXT, ios_fallback_url TEXT, android_deep_link TEXT, android_fallback_url TEXT, default_fallback_url TEXT NOT NULL, hashed_value TEXT NOT NULL, webhook_url TEXT, og_title VARCHAR(255), og_description TEXT, og_image_url TEXT, is_active BOOLEAN NOT NULL DEFAULT TRUE, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), deleted_at TIMESTAMPTZ)";
+
+static SQL_CREATE_ACTIVE_HASH_INDEX: &str = "CREATE UNIQUE INDEX IF NOT EXISTS idx_urls_hashed_value_active_unique ON urls (hashed_value) WHERE deleted_at IS NULL AND is_active = true";
+
+static SQL_CREATE_ACTIVE_HASH_INDEX_CONCURRENTLY: &str = "CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS idx_urls_hashed_value_active_unique ON urls (hashed_value) WHERE deleted_at IS NULL AND is_active = true";
+
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn run_migrations_on_conn(conn: &mut PgConn) -> Result<(), PgError> {
+    // 1. Guard against an interrupted CONCURRENTLY index build leaving an invalid index.
+    let invalid_row = match conn.exec_static_simple_query(SQL_CHECK_INVALID_INDEX.as_bytes())? {
+        Some(r) => r,
+        None => return Err(PgError::Migration("invalid-index guard query returned no row")),
+    };
+    let is_invalid = match decode_row_bool(invalid_row.as_slice()) {
+        Some(b) => b,
+        None => return Err(PgError::Migration("failed to decode invalid-index guard result")),
+    };
+    if is_invalid {
+        return Err(PgError::Migration(
+            "Interrupted active-hash index migration: drop the invalid index before retrying",
+        ));
+    }
+
+    // 2. Fast zero-DDL-lock exit when production schema is already present.
+    let exists_row = match conn.exec_static_simple_query(SQL_CHECK_SCHEMA_EXISTS.as_bytes())? {
+        Some(r) => r,
+        None => return Err(PgError::Migration("schema existence check returned no row")),
+    };
+    let (has_table, has_active_idx) = match decode_row_two_bools(exists_row.as_slice()) {
+        Some(pair) => pair,
+        None => return Err(PgError::Migration("failed to decode schema existence check")),
+    };
+    if has_table && has_active_idx {
+        return Ok(());
+    }
+
+    // 3. Fresh DB bootstrap matching exact final post-migration state (never touches _sqlx_migrations).
+    if !has_table {
+        conn.exec_static_simple_query(SQL_CREATE_URLS_TABLE.as_bytes())?;
+        conn.exec_static_simple_query(SQL_CREATE_ACTIVE_HASH_INDEX.as_bytes())?;
+        return Ok(());
+    }
+
+    // 4. Existing table missing idx_urls_hashed_value_active_unique: check legacy VARCHAR(2).
+    let rk_row = conn.exec_static_simple_query(SQL_CHECK_RANDOM_KEY_LEN.as_bytes())?;
+    if let Some(row) = rk_row {
+        if let Some(Some(max_len)) = decode_row_opt_u32(row.as_slice()) {
+            if max_len < 4 {
+                conn.exec_static_simple_query(SQL_ALTER_RANDOM_KEY_4.as_bytes())?;
+            }
+        }
+    }
+    conn.exec_static_simple_query(SQL_CREATE_ACTIVE_HASH_INDEX_CONCURRENTLY.as_bytes())?;
+    Ok(())
+}
+
+impl PgPool {
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn run_migrations(&self) -> Result<(), PgError> {
+        let mut conn = self.acquire()?;
+        let res = run_migrations_on_conn(&mut conn);
+        self.release(conn);
+        res
+    }
+}

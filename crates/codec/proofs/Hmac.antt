@@ -1,0 +1,389 @@
+-- Formal AnTT theorems for `xor_32`, constant-time equality, HMAC-SHA-256, and PBKDF2-HMAC-SHA-256.
+-- Zero holes, zero axioms, zero `proved = False`.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Hmac {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.codec.crate.needs {𝓁} use
+    hmac-ct_eq_32-loop-i-preserved-goal,
+    hmac-ct_eq_slice-loop-i-preserved-goal,
+    hmac-ct_eq_slice-returns-goal,
+    hmac-hmac_sha256-returns-goal,
+    hmac-hmac_sha256_2-returns-goal,
+    hmac-impl-HmacSha256-new-build_pads-init-goal,
+    hmac-impl-HmacSha256-new-build_pads-preserved-goal,
+    hmac-impl-HmacSha256-new-copy_digest-preserved-goal,
+    hmac-impl-HmacSha256-new-copy_key-preserved-goal,
+    hmac-impl-HmacSha256-new-returns-goal,
+    hmac-xor_32-loop-i-preserved-goal,
+    hmac-xor_32-returns-goal,
+    pbkdf2-pbkdf2_hmac_sha256-loop-iter-preserved-goal,
+    pbkdf2-pbkdf2_hmac_sha256-returns-goal
+from Rattle.codec.specs.Hmac use
+    hmac_normalize_key, hmac_sha256_spec, pbkdf2_hmac_sha256_spec, pbkdf2_iter, xor_bytes_spec,
+    xor_with_byte
+from Rattle.codec.specs.Sha256 use Sha256Holds
+from Rattle.core.specs.Lemmas.Unsafe.Elements use take_next, written_next
+from native.Bits use bit_or-eq-zero_iff, bit_xor-eq-zero_iff, bit_xor_cancel_right
+from native.Bool use eqb, ltb
+from native.Decide use dec_lt
+from native.List use
+    ext_get_or, get_elem?, get_or, get_or-append, get_or-append_right, get_or-replicate,
+    get_or-set-ne, get_or-take, length, length-take_of_le, lengths, replicate, set, take,
+    take-length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌↔◌
+from std.Option use some as Some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub xor_bytes_self_inverse :
+    (xs ys : List ℕ)
+    → length xs ≡ length ys
+    → xor_bytes_spec (xor_bytes_spec xs ys) ys ≡ xs
+unfolding xor_bytes_spec
+xor_bytes_self_inverse [] [] _ = refl
+xor_bytes_self_inverse (x ∷ xs) (y ∷ ys) len =
+    grind_qf (bit_xor_cancel_right x y, xor_bytes_self_inverse xs ys (omega len))
+xor_bytes_self_inverse _ _ len = absurd (omega len)
+
+pub xor_bytes_append :
+    (x1 x2 y1 y2 : List ℕ)
+    → length x1 ≡ length y1
+    → xor_bytes_spec (x1 ++ x2) (y1 ++ y2) ≡ xor_bytes_spec x1 y1 ++ xor_bytes_spec x2 y2
+unfolding xor_bytes_spec
+xor_bytes_append [] x2 [] y2 _ = refl
+xor_bytes_append (x ∷ x1) x2 (y ∷ y1) y2 len =
+    ap (λ r. bit_xor x y ∷ r) (xor_bytes_append x1 x2 y1 y2 (omega len))
+xor_bytes_append _ _ _ _ len = absurd (omega len)
+
+pub xor_with_byte_append :
+    (k : ℕ) (xs ys : List ℕ)
+    → xor_with_byte k (xs ++ ys) ≡ xor_with_byte k xs ++ xor_with_byte k ys
+unfolding xor_with_byte
+xor_with_byte_append k [] ys = refl
+xor_with_byte_append k (x ∷ xs) ys =
+    ap (λ r. bit_xor x k ∷ r) (xor_with_byte_append k xs ys)
+
+append_snoc_eq_iff :
+    (xs ys : List ℕ) (x y : ℕ)
+    → length xs ≡ length ys
+    → (xs ++ [ x ] ≡ ys ++ [ y ]) ↔ ((xs ≡ ys) × (x ≡ y))
+append_snoc_eq_iff [] [] x y _ =
+    (λ eq. (refl, grind_qf eq), λ p. ap (λ v. [ v ]) p.1)
+append_snoc_eq_iff (a ∷ xs) (b ∷ ys) x y len =
+    let ih = append_snoc_eq_iff xs ys x y (omega len) in
+    (λ eq.
+        let r = ih.0 (grind_qf eq) in
+        (grind_qf (eq, r.0), r.1),
+     λ p. grind_qf (p.0, p.1))
+append_snoc_eq_iff _ _ _ _ len = absurd (omega len)
+
+pub ct_step_zero_iff :
+    (d x y : ℕ)
+    → (eqb (bit_or d (bit_xor x y)) 0 ≡ true) ↔ ((eqb d 0 ≡ true) × (x ≡ y))
+ct_step_zero_iff d x y =
+    (λ h.
+        let z : bit_or d (bit_xor x y) ≡ 0 = grind_qf h in
+        let parts = (bit_or-eq-zero_iff d (bit_xor x y)).0 z in
+        let xy = (bit_xor-eq-zero_iff x y).0 parts.1 in
+        (grind_qf parts.0, xy),
+     λ p.
+        let d0 : d ≡ 0 = grind_qf p.0 in
+        let x0 : bit_xor x y ≡ 0 = (bit_xor-eq-zero_iff x y).1 p.1 in
+        let z : bit_or d (bit_xor x y) ≡ 0 = (bit_or-eq-zero_iff d (bit_xor x y)).1 (d0, x0) in
+        grind_qf z)
+
+ap₂_xor : {a1 a2 b1 b2 : List ℕ} → a1 ≡ a2 → b1 ≡ b2 → xor_bytes_spec a1 b1 ≡ xor_bytes_spec a2 b2
+ap₂_xor {a1} {a2} {b1} {b2} p q =
+    ap (λ x. xor_bytes_spec x b1) p ∙ ap (λ y. xor_bytes_spec a2 y) q
+
+k0_eq_padded :
+    (k0 src : List ℕ) (n : ℕ)
+    → length k0 ≡ 64
+    → length src ≡ n
+    → n ≤ 64
+    → take n k0 ≡ take n src
+    → ((j : ℕ) → n ≤ j → j < 64 → get_or k0 j 0 ≡ 0)
+    → k0 ≡ take 64 (src ++ replicate (64 - n) 0)
+k0_eq_padded k0 src n lk ls hn pref zeros =
+    let rhs_len : length (take 64 (src ++ replicate (64 - n) 0)) ≡ 64 = omega lengths in
+    ext_get_or 0 k0 (take 64 (src ++ replicate (64 - n) 0)) (lk ∙ sym rhs_len)
+      λ j hj.
+        let hj64 : j < 64 = omega (lk, hj) in
+        let t1 : get_or (take 64 (src ++ replicate (64 - n) 0)) j 0
+                 ≡ get_or (src ++ replicate (64 - n) 0) j 0 =
+          get_or-take 64 (src ++ replicate (64 - n) 0) j 0 hj64 in
+        elim (dec_lt j n) [
+          | yes hjn ↦
+              sym (get_or-take n k0 j 0 hjn)
+              ∙ ap (λ xs. get_or xs j 0) pref
+              ∙ get_or-take n src j 0 hjn
+              ∙ sym (get_or-append src (replicate (64 - n) 0) 0 j (omega (ls, hjn)))
+              ∙ sym t1
+          | no hnj ↦
+              let hge : n ≤ j = omega hnj in
+              zeros j hge hj64
+              ∙ sym (get_or-replicate 0 0 (64 - n) (omega (hge, hj64)))
+              ∙ sym (get_or-append_right src (replicate (64 - n) 0) 0 j (omega (ls, hge)))
+              ∙ sym t1
+        ]
+
+copy_prefix_preserved :
+    (dst src : List ℕ) (i n v : ℕ)
+    → i < n
+    → n ≤ length dst
+    → get_elem? src i ≡ Some v
+    → take i dst ≡ take i src
+    → ((j : ℕ) → i ≤ j → j < length dst → get_or dst j 0 ≡ 0)
+    → (take (i + 1) (set dst i v) ≡ take (i + 1) src)
+      × ((j : ℕ) → i + 1 ≤ j → j < length dst → get_or (set dst i v) j 0 ≡ 0)
+copy_prefix_preserved dst src i n v hi hn es pref zeros =
+    (written_next dst i v (omega (hi, hn))
+     ∙ ap (λ xs. xs ++ [ v ]) pref
+     ∙ sym (take_next src i es),
+     λ j hj hlen.
+       get_or-set-ne dst i j v 0 (omega hj) ∙ zeros j (omega hj) hlen)
+
+pub hmac-impl-HmacSha256-new-copy_digest-preserved : hmac-impl-HmacSha256-new-copy_digest-preserved-goal
+hmac-impl-HmacSha256-new-copy_digest-preserved k =
+    let r = copy_prefix_preserved k.copy_digest.k0 k.sha256-digest.result k.copy_digest.i 32 k.element-digest.value
+              k.copy_digest-test.is (omega k.ranges-copy_digest.k0-length) k.element-digest.is
+              k.copy_digest.invariant.2
+              (λ j hj hlen. k.copy_digest.invariant.3 j hj (omega (k.ranges-copy_digest.k0-length, hlen))) in
+    (omega (k.i.is, k.copy_digest-test.is),
+     k.copy_digest.invariant.1,
+     ap (λ m. take m (set k.copy_digest.k0 k.copy_digest.i k.element-digest.value)) k.i.is
+     ∙ r.0
+     ∙ sym (ap (λ m. take m k.sha256-digest.result) k.i.is),
+     λ j hj h64. r.1 j (omega (k.i.is, hj)) (omega (k.ranges-copy_digest.k0-length, h64)))
+
+pub hmac-impl-HmacSha256-new-copy_key-preserved : hmac-impl-HmacSha256-new-copy_key-preserved-goal
+hmac-impl-HmacSha256-new-copy_key-preserved k =
+    let r = copy_prefix_preserved k.copy_key.k0 k.args.key.now k.copy_key.i k.len-n.result k.element-key.value
+              k.copy_key-test.is (omega (k.ranges-copy_key.k0-length, k.copy_key.invariant.2)) k.element-key.is
+              k.copy_key.invariant.3
+              (λ j hj hlen. k.copy_key.invariant.4 j hj (omega (k.ranges-copy_key.k0-length, hlen))) in
+    (omega (k.i.is, k.copy_key-test.is),
+     k.copy_key.invariant.1,
+     k.copy_key.invariant.2,
+     ap (λ m. take m (set k.copy_key.k0 k.copy_key.i k.element-key.value)) k.i.is
+     ∙ r.0
+     ∙ sym (ap (λ m. take m k.args.key.now) k.i.is),
+     λ j hj h64. r.1 j (omega (k.i.is, hj)) (omega (k.ranges-copy_key.k0-length, h64)))
+
+pub hmac-impl-HmacSha256-new-build_pads-init : hmac-impl-HmacSha256-new-build_pads-init-goal
+unfolding hmac_normalize_key xor_with_byte
+hmac-impl-HmacSha256-new-build_pads-init k =
+    let norm_eq : k.if-len-gt64.k0 ≡ hmac_normalize_key k.args.key.now =
+      elim k.if-len-gt64.branch as (λ _. k.if-len-gt64.k0 ≡ hmac_normalize_key k.args.key.now) [
+        | inl w ↦
+            let i_eq : w.copy_digest.i ≡ 32 = omega (w.copy_digest.invariant.0, w.copy_digest-test.is) in
+            let lgt : ltb 64 (length k.args.key.now) ≡ true = grind only (w.if-len-gt64.is, k.len.ensures.value) in
+            let h32 : 32 ≤ 64 = omega in
+            let p = k0_eq_padded w.copy_digest.k0 w.sha256-digest.result 32
+                      w.ranges-copy_digest.k0-length w.sha256-digest.range-length h32
+                      (ap (λ m. take m w.copy_digest.k0) (sym i_eq) ∙ w.copy_digest.invariant.2 ∙ ap (λ m. take m w.sha256-digest.result) i_eq)
+                      (λ j hj h64. w.copy_digest.invariant.3 j (omega (i_eq, hj)) h64) in
+            w.k0-is ∙ p ∙ grind only (lgt, w.sha256-digest.ensures.value, w.sha256-digest.range-length)
+        | inr w ↦
+            let i_eq : w.copy_key.i ≡ w.len-n.result = omega (w.copy_key.invariant.0, w.copy_key-test.is) in
+            let lgt : ltb 64 (length k.args.key.now) ≡ false = grind only (w.if-len-gt64.is, k.len.ensures.value) in
+            let p = k0_eq_padded w.copy_key.k0 k.args.key.now w.len-n.result
+                      w.ranges-copy_key.k0-length (sym w.copy_key.invariant.1) w.copy_key.invariant.2
+                      (ap (λ m. take m w.copy_key.k0) (sym i_eq) ∙ w.copy_key.invariant.3 ∙ ap (λ m. take m k.args.key.now) i_eq)
+                      (λ j hj h64. w.copy_key.invariant.4 j (omega (i_eq, hj)) h64) in
+            w.k0-is ∙ p ∙ grind only (lgt, w.copy_key.invariant.1)
+      ] in
+    (omega, norm_eq, refl, refl)
+
+pub hmac-impl-HmacSha256-new-build_pads-preserved : hmac-impl-HmacSha256-new-build_pads-preserved-goal
+hmac-impl-HmacSha256-new-build_pads-preserved k =
+    let i = k.build_pads.i in
+    let vk = k.element-k0.value in
+    let tk : take (i + 1) k.if-len-gt64.k0 ≡ take i k.if-len-gt64.k0 ++ [ vk ] =
+      take_next k.if-len-gt64.k0 i k.element-k0.is in
+    let ipad' = set k.build_pads.ipad_block i (bit_xor vk 54) in
+    let opad' = set k.build_pads.opad_block i (bit_xor vk 92) in
+    let pi : take (i + 1) ipad' ≡ xor_with_byte 0x36 (take (i + 1) k.if-len-gt64.k0) =
+      written_next k.build_pads.ipad_block i (bit_xor vk 54) (omega (k.ranges-build_pads.ipad_block-length, k.build_pads-test.is))
+      ∙ ap (λ xs. xs ++ [ bit_xor vk 54 ]) k.build_pads.invariant.2
+      ∙ sym (xor_with_byte_append 0x36 (take i k.if-len-gt64.k0) [ vk ])
+      ∙ sym (ap (xor_with_byte 0x36) tk) in
+    let po : take (i + 1) opad' ≡ xor_with_byte 0x5c (take (i + 1) k.if-len-gt64.k0) =
+      written_next k.build_pads.opad_block i (bit_xor vk 92) (omega (k.ranges-build_pads.opad_block-length, k.build_pads-test.is))
+      ∙ ap (λ xs. xs ++ [ bit_xor vk 92 ]) k.build_pads.invariant.3
+      ∙ sym (xor_with_byte_append 0x5c (take i k.if-len-gt64.k0) [ vk ])
+      ∙ sym (ap (xor_with_byte 0x5c) tk) in
+    (omega (k.i.is, k.build_pads-test.is),
+     k.build_pads.invariant.1,
+     ap (λ m. take m ipad') k.i.is ∙ pi ∙ sym (ap (λ m. xor_with_byte 0x36 (take m k.if-len-gt64.k0)) k.i.is),
+     ap (λ m. take m opad') k.i.is ∙ po ∙ sym (ap (λ m. xor_with_byte 0x5c (take m k.if-len-gt64.k0)) k.i.is))
+
+pub hmac-impl-HmacSha256-new-returns : hmac-impl-HmacSha256-new-returns-goal
+hmac-impl-HmacSha256-new-returns k =
+    let i_eq : k.build_pads.i ≡ 64 = omega (k.build_pads.invariant.0, k.build_pads-test.is) in
+    let tk : take k.build_pads.i k.if-len-gt64.k0 ≡ hmac_normalize_key k.args.key.now =
+      ap (λ m. take m k.if-len-gt64.k0) (i_eq ∙ sym k.ranges-if-len-gt64.k0-length)
+      ∙ take-length k.if-len-gt64.k0
+      ∙ k.build_pads.invariant.1 in
+    let ipad_eq : k.build_pads.ipad_block ≡ xor_with_byte 0x36 (hmac_normalize_key k.args.key.now) =
+      sym (ap (λ m. take m k.build_pads.ipad_block) (i_eq ∙ sym k.ranges-build_pads.ipad_block-length) ∙ take-length k.build_pads.ipad_block)
+      ∙ k.build_pads.invariant.2
+      ∙ ap (xor_with_byte 0x36) tk in
+    let opad_eq : k.build_pads.opad_block ≡ xor_with_byte 0x5c (hmac_normalize_key k.args.key.now) =
+      sym (ap (λ m. take m k.build_pads.opad_block) (i_eq ∙ sym k.ranges-build_pads.opad_block-length) ∙ take-length k.build_pads.opad_block)
+      ∙ k.build_pads.invariant.3
+      ∙ ap (xor_with_byte 0x5c) tk in
+    let hin = k.update.ensures.value [] k.new-inner.ensures.value in
+    let hop = k.update-2.ensures.value [] k.new-opad.ensures.value in
+    let ipad_nil = xor_with_byte 0x36 (hmac_normalize_key k.args.key.now) in
+    (subst (λ xs. Sha256Holds k.borrow-update.new.state k.borrow-update.new.block k.borrow-update.new.block_len k.borrow-update.new.total_bytes xs)
+       (ipad_eq ∙ sym (append-nil ipad_nil)) hin,
+     subst (λ xs. Sha256Holds k.borrow-update-2.new.state k.borrow-update-2.new.block k.borrow-update-2.new.block_len k.borrow-update-2.new.total_bytes xs)
+       opad_eq hop)
+
+pub hmac-xor_32-loop-i-preserved : hmac-xor_32-loop-i-preserved-goal
+hmac-xor_32-loop-i-preserved k =
+    let i = k.loop-i.i in
+    let va = k.element-a.value in
+    let vb = k.element-b.value in
+    let out' = set k.loop-i.out i (bit_xor va vb) in
+    let step_out : take (i + 1) out' ≡ take i k.loop-i.out ++ [ bit_xor va vb ] =
+      written_next k.loop-i.out i (bit_xor va vb) (omega (k.ranges-loop-i.out-length, k.loop-i-test.is)) in
+    let step_a : take (i + 1) k.args.a.now ≡ take i k.args.a.now ++ [ va ] =
+      take_next k.args.a.now i k.element-a.is in
+    let step_b : take (i + 1) k.args.b.now ≡ take i k.args.b.now ++ [ vb ] =
+      take_next k.args.b.now i k.element-b.is in
+    let len_eq : length (take i k.args.a.now) ≡ length (take i k.args.b.now) =
+      length-take_of_le i k.args.a.now (omega (k.ranges.a-length, k.loop-i-test.is))
+      ∙ sym (length-take_of_le i k.args.b.now (omega (k.ranges.b-length, k.loop-i-test.is))) in
+    (omega (k.i.is, k.loop-i-test.is),
+     ap (λ j. take j out') k.i.is
+     ∙ step_out
+     ∙ ap (λ xs. xs ++ [ bit_xor va vb ]) k.loop-i.invariant.1
+     ∙ sym (xor_bytes_append (take i k.args.a.now) [ va ] (take i k.args.b.now) [ vb ] len_eq)
+     ∙ sym (ap₂_xor step_a step_b)
+     ∙ sym (ap (λ j. xor_bytes_spec (take j k.args.a.now) (take j k.args.b.now)) k.i.is))
+
+pub hmac-xor_32-returns : hmac-xor_32-returns-goal
+hmac-xor_32-returns k =
+    let i_eq : k.loop-i.i ≡ 32 = omega (k.loop-i.invariant.0, k.loop-i-test.is) in
+    let o_len : k.loop-i.i ≡ length k.loop-i.out = omega (i_eq, k.ranges-loop-i.out-length) in
+    let a_len : k.loop-i.i ≡ length k.args.a.now = omega (i_eq, k.ranges.a-length) in
+    let b_len : k.loop-i.i ≡ length k.args.b.now = omega (i_eq, k.ranges.b-length) in
+    sym (ap (λ n. take n k.loop-i.out) o_len ∙ take-length k.loop-i.out)
+    ∙ k.loop-i.invariant.1
+    ∙ ap₂_xor
+        (ap (λ n. take n k.args.a.now) a_len ∙ take-length k.args.a.now)
+        (ap (λ n. take n k.args.b.now) b_len ∙ take-length k.args.b.now)
+
+ct_preserved :
+    (a b : List ℕ) (i d va vb : ℕ)
+    → i < length a
+    → i < length b
+    → get_elem? a i ≡ Some va
+    → get_elem? b i ≡ Some vb
+    → (eqb d 0 ≡ true ↔ (take i a ≡ take i b))
+    → (eqb (bit_or d (bit_xor va vb)) 0 ≡ true ↔ (take (i + 1) a ≡ take (i + 1) b))
+ct_preserved a b i d va vb ha hb ea eb inv =
+    let sa : take (i + 1) a ≡ take i a ++ [ va ] = take_next a i ea in
+    let sb : take (i + 1) b ≡ take i b ++ [ vb ] = take_next b i eb in
+    let len_eq : length (take i a) ≡ length (take i b) =
+      length-take_of_le i a (omega ha) ∙ sym (length-take_of_le i b (omega hb)) in
+    let snoc = append_snoc_eq_iff (take i a) (take i b) va vb len_eq in
+    let step = ct_step_zero_iff d va vb in
+    (λ h.
+        let p = step.0 h in
+        sa ∙ snoc.1 (inv.0 p.0, p.1) ∙ sym sb,
+     λ eq.
+        let p = snoc.0 (sym sa ∙ eq ∙ sb) in
+        step.1 (inv.1 p.0, p.1))
+
+pub hmac-ct_eq_32-loop-i-preserved : hmac-ct_eq_32-loop-i-preserved-goal
+hmac-ct_eq_32-loop-i-preserved k =
+    let step = ct_preserved k.args.a.now k.args.b.now k.loop-i.i k.loop-i.diff
+                 k.element-a.value k.element-b.value
+                 (omega (k.ranges.a-length, k.loop-i-test.is))
+                 (omega (k.ranges.b-length, k.loop-i-test.is))
+                 k.element-a.is k.element-b.is k.loop-i.invariant.1 in
+    (omega (k.i.is, k.loop-i-test.is),
+     (λ h.
+        let d_eq : eqb (bit_or k.loop-i.diff (bit_xor k.element-a.value k.element-b.value)) 0 ≡ true =
+          sym (ap (λ d. eqb d 0) k.diff.is) ∙ h in
+        ap (λ j. take j k.args.a.now) k.i.is ∙ step.0 d_eq ∙ sym (ap (λ j. take j k.args.b.now) k.i.is),
+      λ eq.
+        let eq' = sym (ap (λ j. take j k.args.a.now) k.i.is) ∙ eq ∙ ap (λ j. take j k.args.b.now) k.i.is in
+        ap (λ d. eqb d 0) k.diff.is ∙ step.1 eq'))
+
+pub hmac-ct_eq_slice-loop-i-preserved : hmac-ct_eq_slice-loop-i-preserved-goal
+hmac-ct_eq_slice-loop-i-preserved k =
+    let step = ct_preserved k.args.a.now k.args.b.now k.loop-i.i k.loop-i.diff
+                 k.element-a.value k.element-b.value
+                 (omega (k.loop-i.invariant.1, k.loop-i-test.is))
+                 (omega (k.loop-i.invariant.2, k.loop-i-test.is))
+                 k.element-a.is k.element-b.is k.loop-i.invariant.3 in
+    (omega (k.i.is, k.loop-i-test.is),
+     k.loop-i.invariant.1,
+     k.loop-i.invariant.2,
+     (λ h.
+        let d_eq : eqb (bit_or k.loop-i.diff (bit_xor k.element-a.value k.element-b.value)) 0 ≡ true =
+          sym (ap (λ d. eqb d 0) k.diff.is) ∙ h in
+        ap (λ j. take j k.args.a.now) k.i.is ∙ step.0 d_eq ∙ sym (ap (λ j. take j k.args.b.now) k.i.is),
+      λ eq.
+        let eq' = sym (ap (λ j. take j k.args.a.now) k.i.is) ∙ eq ∙ ap (λ j. take j k.args.b.now) k.i.is in
+        ap (λ d. eqb d 0) k.diff.is ∙ step.1 eq'))
+
+pub hmac-ct_eq_slice-returns : hmac-ct_eq_slice-returns-goal
+hmac-ct_eq_slice-returns k =
+    let i_eq : k.loop-i.i ≡ k.len-len.result = omega (k.loop-i.invariant.0, k.loop-i-test.is) in
+    let ta : take k.loop-i.i k.args.a.now ≡ k.args.a.now =
+      ap (λ n. take n k.args.a.now) (i_eq ∙ k.loop-i.invariant.1) ∙ take-length k.args.a.now in
+    let tb : take k.loop-i.i k.args.b.now ≡ k.args.b.now =
+      ap (λ n. take n k.args.b.now) (i_eq ∙ k.loop-i.invariant.2) ∙ take-length k.args.b.now in
+    (λ h. sym ta ∙ k.loop-i.invariant.3.0 h ∙ tb,
+     λ eq. k.loop-i.invariant.3.1 (ta ∙ eq ∙ sym tb))
+
+pub hmac-hmac_sha256-returns : hmac-hmac_sha256-returns-goal
+hmac-hmac_sha256-returns k =
+    let h0 = k.new-mac.ensures.value in
+    let h1 = k.update.ensures.value k.args.key.now [] h0 in
+    k.finalize.ensures.value k.args.key.now ([] ++ k.args.msg.now) h1
+
+pub hmac-hmac_sha256_2-returns : hmac-hmac_sha256_2-returns-goal
+hmac-hmac_sha256_2-returns k =
+    let h0 = k.new-mac.ensures.value in
+    let h1 = k.update.ensures.value k.args.key.now [] h0 in
+    let h2 = k.update-2.ensures.value k.args.key.now ([] ++ k.args.msg1.now) h1 in
+    k.finalize.ensures.value k.args.key.now (([] ++ k.args.msg1.now) ++ k.args.msg2.now) h2
+
+pub pbkdf2-pbkdf2_hmac_sha256-loop-iter-preserved : pbkdf2-pbkdf2_hmac_sha256-loop-iter-preserved-goal
+unfolding pbkdf2_iter
+pbkdf2-pbkdf2_hmac_sha256-loop-iter-preserved k =
+    let h0 = k.loop-iter.invariant.2 in
+    let h1 = k.update-3.ensures.value k.args.password.now [] h0 in
+    let hu2 : k.finalize-u-2.result ≡ hmac_sha256_spec k.args.password.now k.loop-iter.u =
+      k.finalize-u-2.ensures.value k.args.password.now ([] ++ k.loop-iter.u) h1 in
+    let hdk2 : k.xor_32-dk.result ≡ xor_bytes_spec k.loop-iter.dk (hmac_sha256_spec k.args.password.now k.loop-iter.u) =
+      k.xor_32-dk.ensures.value ∙ ap (xor_bytes_spec k.loop-iter.dk) hu2 in
+    let rem_step : k.args.iterations - k.loop-iter.iter ≡ suc (k.args.iterations - k.iter.result) =
+      omega (k.iter.is, k.loop-iter-test.is) in
+    let step : pbkdf2_iter (k.args.iterations - k.iter.result) k.args.password.now k.finalize-u-2.result k.xor_32-dk.result
+               ≡ pbkdf2_iter (k.args.iterations - k.loop-iter.iter) k.args.password.now k.loop-iter.u k.loop-iter.dk =
+      ap (λ u. pbkdf2_iter (k.args.iterations - k.iter.result) k.args.password.now u k.xor_32-dk.result) hu2
+      ∙ ap (λ dk. pbkdf2_iter (k.args.iterations - k.iter.result) k.args.password.now (hmac_sha256_spec k.args.password.now k.loop-iter.u) dk) hdk2
+      ∙ sym (ap (λ r. pbkdf2_iter r k.args.password.now k.loop-iter.u k.loop-iter.dk) rem_step) in
+    (omega (k.iter.is, k.loop-iter.invariant.0),
+     omega (k.iter.is, k.loop-iter-test.is),
+     h0,
+     step ∙ k.loop-iter.invariant.3)
+
+pub pbkdf2-pbkdf2_hmac_sha256-returns : pbkdf2-pbkdf2_hmac_sha256-returns-goal
+pbkdf2-pbkdf2_hmac_sha256-returns k =
+    let rem_zero : k.args.iterations - k.loop-iter.iter ≡ 0 =
+      omega (k.loop-iter.invariant.1, k.loop-iter-test.is) in
+    let eq : k.loop-iter.dk ≡ pbkdf2_hmac_sha256_spec k.args.password.now k.args.salt.now k.args.iterations =
+      sym (ap (λ r. pbkdf2_iter r k.args.password.now k.loop-iter.u k.loop-iter.dk) rem_zero)
+      ∙ k.loop-iter.invariant.3 in
+    grind only (k.if-iterations-eq0.is, eq)
