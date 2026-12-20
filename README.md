@@ -185,7 +185,7 @@ Formal verification proves code satisfies its specification — it does **not** 
 
 ## Docs & Links
 
-[Verification Audit](docs/VERIFICATION_AUDIT.md) · [Benchmark Report](bench/REPORT.md) · [Kubernetes Rollout](deploy/k3s/ROLLOUT.md) · [Sibling Showcase (`rattle-gate`)](https://github.com/lee-lou2/rattle-gate) · [Reference Rust Repo](https://github.com/lee-lou2/url-shortener) · [Live Service (`u.lou2.kr`)](https://u.lou2.kr)
+[Verification Audit](docs/VERIFICATION_AUDIT.md) · [Benchmark Report](bench/REPORT.md) · [Kubernetes Rollout](deploy/k3s/ROLLOUT.md) · [Reference Rust Repo](https://github.com/lee-lou2/url-shortener) · [Live Service (`u.lou2.kr`)](https://u.lou2.kr)
 
 ## License & Acknowledgments
 

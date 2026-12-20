@@ -145,7 +145,7 @@ Kubernetes / Traefik v3.7 무중단 페일오버 구성은 [`deploy/k3s/ROLLOUT.
 
 ## 문서 및 링크
 
-[검증 감사 리포트](docs/VERIFICATION_AUDIT.md) · [벤치마크 리포트](bench/REPORT.md) · [Kubernetes 배포 가이드](deploy/k3s/ROLLOUT.md) · [형제 프로젝트 (`rattle-gate`)](https://github.com/lee-lou2/rattle-gate) · [원본 Rust 저장소](https://github.com/lee-lou2/url-shortener) · [라이브 서비스 (`u.lou2.kr`)](https://u.lou2.kr)
+[검증 감사 리포트](docs/VERIFICATION_AUDIT.md) · [벤치마크 리포트](bench/REPORT.md) · [Kubernetes 배포 가이드](deploy/k3s/ROLLOUT.md) · [원본 Rust 저장소](https://github.com/lee-lou2/url-shortener) · [라이브 서비스 (`u.lou2.kr`)](https://u.lou2.kr)
 
 ## 라이선스 및 출처
 
