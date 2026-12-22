@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Parity unit tests for `crates/views` (JSON, HTML escaping, CSP hashes, redirect rendering).
 
 use crate::csp::{PagePolicies, REDIRECT_HTML, check_view_invariants, extract_inline_script_hash, index_html};
@@ -20,7 +22,12 @@ fn views_satisfy_single_script_csp_invariants_and_hash()
     let policies = PagePolicies::new().unwrap();
     assert!(policies.index_csp.starts_with("default-src 'none'; script-src 'sha256-"));
     assert!(policies.index_csp.contains("frame-ancestors 'none'"));
+    assert!(policies.redirect_csp.contains("form-action 'none'"));
     assert!(policies.redirect_csp.contains("frame-ancestors 'none'"));
+    let idx_wire = core::str::from_utf8(policies.index_wire_response()).unwrap();
+    assert!(idx_wire.contains("Referrer-Policy: no-referrer"));
+    assert!(idx_wire.contains("X-Frame-Options: DENY"));
+    assert!(idx_wire.contains("Permissions-Policy: camera=(), microphone=(), geolocation=()"));
 
     let sample = "<script src=\"x\"></script><script>a()</script><script>some()\r\n</script>";
     assert_eq!(
@@ -58,11 +65,18 @@ fn html_escape_and_redirect_wire_parity()
     assert!(html_str.contains("summary"));
     assert!(!html_str.contains("summary_large_image"));
     assert!(html_str.contains("https://example.com/?a=1&amp;b=2"));
+    assert!(html_str.contains("<meta name=\"referrer\" content=\"no-referrer\">"));
 
     let (wire, head_len) = build_html_wire(html.as_slice(), policies.redirect_csp.as_bytes());
     assert!(head_len >= 2 && head_len <= wire.len());
+    let wire_str = core::str::from_utf8(wire.as_slice()).unwrap();
+    assert!(wire_str.contains("Referrer-Policy: no-referrer"));
+    assert!(wire_str.contains("X-Frame-Options: DENY"));
     let direct = build_direct_wire(b"https://example.com/");
     assert!(!direct.is_empty());
+    let direct_str = core::str::from_utf8(direct.as_slice()).unwrap();
+    assert!(direct_str.contains("Referrer-Policy: no-referrer"));
+    assert!(direct_str.contains("X-Frame-Options: DENY"));
     // CRLF rejected in Location defense-in-depth.
     assert!(build_direct_wire(b"https://example.com/\r\nX-Injected: 1").is_empty());
 }
@@ -95,6 +109,7 @@ fn strict_json_parser_and_serializer_parity()
         b"{\"n\":01}".as_slice(),
         b"{\"s\":\"\\uD800\"}".as_slice(),
         b"{\"s\":\"a\nb\"}".as_slice(),
+        b"{\"defaultFallbackUrl\":\"https://a.com\",\"defaultFallbackUrl\":\"https://b.com\"}".as_slice(),
         b"{} trailing".as_slice(),
     ];
     let mut i = 0;

@@ -1,3 +1,6 @@
+// Copyright 2026 url-shortener-rattle
+// SPDX-License-Identifier: MIT
+
 //! Single PostgreSQL wire protocol v3 TCP connection with buffered partial reads,
 //! auth state machine, per-connection cached prepared statements, and single-write pipelining.
 //!
@@ -8,19 +11,22 @@ use core::time::Duration;
 use std::fmt::{self, Debug, Formatter};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::os::fd::AsRawFd;
+use std::os::linux;
+use std::time::Instant;
 
-use common::DbConfig;
+use common::{DbConfig, PreparedMode};
 use crate::auth::{
     AuthChallenge, ScramState, encode_cleartext_auth, encode_md5_auth, offers_scram_sha256,
     parse_auth_challenge,
 };
 use crate::protocol::{
     BE_AUTH, BE_BACKEND_KEY, BE_BIND_OK, BE_CMD_COMPLETE, BE_DATA_ROW, BE_EMPTY_QUERY, BE_ERROR,
-    BE_NO_DATA, BE_NOTICE, BE_PARAM_STATUS, BE_PARSE_OK, BE_READY, BE_ROW_DESC, FrameSplit,
-    MAX_FRAME_LEN, PgErrorFields, TX_IDLE, encode_bind_exec_sync_empty,
+    BE_NO_DATA, BE_NOTICE, BE_NOTIFICATION, BE_PARAM_STATUS, BE_PARSE_OK, BE_READY, BE_ROW_DESC,
+    FrameSplit, MAX_FRAME_LEN, PgErrorFields, TX_IDLE, encode_bind_exec_sync_empty,
     encode_bind_exec_sync_i64, encode_bind_exec_sync_insert, encode_bind_exec_sync_text1,
-    encode_parse, encode_simple_query, encode_startup, encode_terminate, parse_backend_key,
-    parse_error_response, parse_ready_for_query, try_split_frame,
+    encode_parse, encode_simple_query, encode_startup_with_options, encode_terminate,
+    parse_backend_key, parse_error_response, parse_ready_for_query, try_split_frame,
 };
 
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -28,11 +34,79 @@ pub const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(3);
 pub const READY_TIMEOUT: Duration = Duration::from_secs(2);
 
 const READ_BUF_INIT_CAP: usize = 4096;
+const READ_BUF_SHRINK_THRESHOLD: usize = 65_536;
 const WRITE_BUF_INIT_CAP: usize = 1024;
 const READ_CHUNK_SIZE: usize = 4096;
 const MAX_AUTH_STEPS: usize = 8;
+const MAX_STARTUP_FRAMES: usize = 256;
+
+const SOL_SOCKET: u32 = 1;
+const SO_KEEPALIVE: u32 = 9;
+const SOL_TCP: u32 = 6;
+const TCP_KEEPIDLE: u32 = 4;
+const TCP_KEEPINTVL: u32 = 5;
+const TCP_KEEPCNT: u32 = 6;
+const KEEPALIVE_IDLE_SECS: u32 = 60;
+const KEEPALIVE_INTVL_SECS: u32 = 10;
+const KEEPALIVE_CNT: u32 = 3;
 
 static APP_NAME: &[u8] = b"url-shortener-rattle";
+static STMT_TIMEOUT_PREFIX: &[u8] = b"-c statement_timeout=";
+
+#[total]
+fn duration_to_ms_nonzero(d: Duration) -> u64 {
+    let ms = d.as_millis();
+    if ms == 0 {
+        1
+    } else if ms < 0x7fff_ffff {
+        ms as u64
+    } else {
+        0x7fff_ffff
+    }
+}
+
+#[partial]
+#[never_panics]
+fn push_decimal_u64(out: &mut Vec<u8>, mut n: u64) {
+    if n == 0 {
+        out.push(b'0');
+        return;
+    }
+    let mut digits = [0u8; 20];
+    let mut pos: usize = 20;
+    while n > 0 && pos > 0 {
+        pos -= 1;
+        digits[pos] = b'0' + ((n % 10) as u8);
+        n /= 10;
+    }
+    out.extend_from_bytes(&digits[pos..]);
+}
+
+#[partial]
+#[never_panics]
+fn format_statement_timeout_option(out: &mut Vec<u8>, ms: u64) {
+    out.extend_from_bytes(STMT_TIMEOUT_PREFIX);
+    push_decimal_u64(out, ms);
+}
+
+#[partial]
+#[never_panics]
+#[unconfined]
+fn enable_tcp_keepalive(stream: &TcpStream) {
+    let raw_fd = stream.as_raw_fd();
+    if raw_fd < 0 {
+        return;
+    }
+    let fd = raw_fd.cast_unsigned();
+    let one: [u8; 4] = [1, 0, 0, 0];
+    let idle = KEEPALIVE_IDLE_SECS.to_le_bytes();
+    let intvl = KEEPALIVE_INTVL_SECS.to_le_bytes();
+    let cnt = KEEPALIVE_CNT.to_le_bytes();
+    let _ = linux::setsockopt_keepalive(fd, SOL_SOCKET, SO_KEEPALIVE, Some(&one), 4);
+    let _ = linux::setsockopt_keepidle(fd, SOL_TCP, TCP_KEEPIDLE, Some(&idle), 4);
+    let _ = linux::setsockopt_keepintvl(fd, SOL_TCP, TCP_KEEPINTVL, Some(&intvl), 4);
+    let _ = linux::setsockopt_keepcnt(fd, SOL_TCP, TCP_KEEPCNT, Some(&cnt), 4);
+}
 
 impl Debug for PgErrorFields {
     #[partial]
@@ -78,7 +152,22 @@ impl PgError {
     pub fn is_retryable_connection_error(&self) -> bool {
         match *self {
             PgError::Io | PgError::Timeout | PgError::ConnectFailed => true,
-            PgError::Server(ref f) => f.is_fatal_connection(),
+            PgError::Server(ref f) => f.invalidates_connection(),
+            _ => false,
+        }
+    }
+
+    #[total]
+    pub fn is_transient_overload(&self) -> bool {
+        match *self {
+            PgError::Io | PgError::Timeout | PgError::ConnectFailed | PgError::PoolClosed => true,
+            PgError::Server(ref f) => {
+                f.is_fatal_connection()
+                    || f.is_read_only_transaction()
+                    || f.is_query_canceled()
+                    || f.is_too_many_connections()
+                    || f.is_serialization_or_deadlock()
+            }
             _ => false,
         }
     }
@@ -102,6 +191,15 @@ pub struct PgConfig {
     pub password: Vec<u8>,
     pub database: Vec<u8>,
     pub max_connections: u32,
+    pub connect_timeout_ms: u64,
+    pub io_timeout_ms: u64,
+    pub ready_timeout_ms: u64,
+    pub acquire_timeout_ms: u64,
+    pub statement_timeout_ms: u64,
+    pub conn_max_lifetime_secs: u64,
+    pub conn_idle_timeout_secs: u64,
+    pub prepared_mode: PreparedMode,
+    pub allow_cleartext: bool,
 }
 
 impl PgConfig {
@@ -114,6 +212,51 @@ impl PgConfig {
             password: db.password.as_bytes().to_vec(),
             database: db.database.as_bytes().to_vec(),
             max_connections: db.max_connections,
+            connect_timeout_ms: db.connect_timeout_ms,
+            io_timeout_ms: db.io_timeout_ms,
+            ready_timeout_ms: db.ready_timeout_ms,
+            acquire_timeout_ms: db.acquire_timeout_ms,
+            statement_timeout_ms: db.statement_timeout_ms,
+            conn_max_lifetime_secs: db.conn_max_lifetime_secs,
+            conn_idle_timeout_secs: db.conn_idle_timeout_secs,
+            prepared_mode: db.prepared_mode,
+            allow_cleartext: db.allow_cleartext,
+        }
+    }
+
+    #[total]
+    pub fn connect_timeout(&self) -> Duration {
+        if self.connect_timeout_ms == 0 {
+            DEFAULT_CONNECT_TIMEOUT
+        } else {
+            Duration::from_millis(self.connect_timeout_ms)
+        }
+    }
+
+    #[total]
+    pub fn io_timeout(&self) -> Duration {
+        if self.io_timeout_ms == 0 {
+            DEFAULT_IO_TIMEOUT
+        } else {
+            Duration::from_millis(self.io_timeout_ms)
+        }
+    }
+
+    #[total]
+    pub fn ready_timeout(&self) -> Duration {
+        if self.ready_timeout_ms == 0 {
+            READY_TIMEOUT
+        } else {
+            Duration::from_millis(self.ready_timeout_ms)
+        }
+    }
+
+    #[total]
+    pub fn acquire_timeout(&self) -> Duration {
+        if self.acquire_timeout_ms == 0 {
+            Duration::from_secs(3)
+        } else {
+            Duration::from_millis(self.acquire_timeout_ms)
         }
     }
 }
@@ -126,8 +269,16 @@ pub struct PgConn {
     read_len: usize,
     write_buf: Vec<u8>,
     prepared_mask: u8,
+    prepared_mode: PreparedMode,
+    default_io_timeout_ms: u64,
+    current_io_timeout_ms: u64,
+    io_deadline: Option<Instant>,
+    created_at: Instant,
+    last_used_at: Instant,
     backend_pid: i32,
     backend_secret: i32,
+    notifications_ignored: u64,
+    read_buf_shrinks: u64,
     healthy: bool,
     terminated: bool,
 
@@ -147,6 +298,21 @@ impl PgConn {
     #[never_panics]
     #[unconfined]
     pub fn connect(config: &PgConfig) -> Result<PgConn, PgError> {
+        let now = match Instant::try_now() {
+            Ok(t) => t,
+            Err(_) => return Err(PgError::Io),
+        };
+        let deadline = match now.checked_add(config.connect_timeout()) {
+            Some(d) => d,
+            None => return Err(PgError::Io),
+        };
+        PgConn::connect_with_deadline(config, deadline)
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn connect_with_deadline(config: &PgConfig, deadline: Instant) -> Result<PgConn, PgError> {
         if config.host.is_empty() || config.port == 0 {
             return Err(PgError::InvalidConfig("empty DB host or port 0"));
         }
@@ -154,27 +320,63 @@ impl PgConn {
             Ok(s) => s,
             Err(_) => return Err(PgError::InvalidConfig("non-UTF8 DB host")),
         };
+        let now0 = match Instant::try_now() {
+            Ok(t) => t,
+            Err(_) => return Err(PgError::Io),
+        };
+        if deadline.checked_duration_since(now0).is_none() {
+            return Err(PgError::Timeout);
+        }
         let mut addrs = match (host_str, config.port).to_socket_addrs() {
             Ok(it) => it,
             Err(_) => return Err(PgError::ConnectFailed),
         };
         let mut stream_opt: Option<TcpStream> = None;
+        let mut timed_out = false;
         while let Some(addr) = addrs.next() {
-            if let Ok(s) = TcpStream::connect_timeout(&addr, DEFAULT_CONNECT_TIMEOUT) {
+            let now = match Instant::try_now() {
+                Ok(t) => t,
+                Err(_) => return Err(PgError::Io),
+            };
+            let remaining = match deadline.checked_duration_since(now) {
+                Some(d) if !d.is_zero() => d,
+                _ => {
+                    timed_out = true;
+                    break;
+                }
+            };
+            if let Ok(s) = TcpStream::connect_timeout(&addr, remaining) {
                 stream_opt = Some(s);
                 break;
             }
         }
         let stream = match stream_opt {
             Some(s) => s,
-            None => return Err(PgError::ConnectFailed),
+            None => {
+                if timed_out {
+                    return Err(PgError::Timeout);
+                }
+                return Err(PgError::ConnectFailed);
+            }
         };
+        let now_after = match Instant::try_now() {
+            Ok(t) => t,
+            Err(_) => return Err(PgError::Io),
+        };
+        let startup_left = match deadline.checked_duration_since(now_after) {
+            Some(d) if !d.is_zero() => d,
+            _ => return Err(PgError::Timeout),
+        };
+        let default_io = config.io_timeout();
+        let startup_timeout = if startup_left < default_io { startup_left } else { default_io };
+        let startup_ms = duration_to_ms_nonzero(startup_timeout);
         if stream.set_nodelay(true).is_err()
-            || stream.set_read_timeout(Some(DEFAULT_IO_TIMEOUT)).is_err()
-            || stream.set_write_timeout(Some(DEFAULT_IO_TIMEOUT)).is_err()
+            || stream.set_read_timeout(Some(startup_timeout)).is_err()
+            || stream.set_write_timeout(Some(startup_timeout)).is_err()
         {
             return Err(PgError::Io);
         }
+        enable_tcp_keepalive(&stream);
 
         let mut conn = PgConn {
             stream,
@@ -183,13 +385,35 @@ impl PgConn {
             read_len: 0,
             write_buf: Vec::with_capacity(WRITE_BUF_INIT_CAP),
             prepared_mask: 0,
+            prepared_mode: config.prepared_mode,
+            default_io_timeout_ms: duration_to_ms_nonzero(default_io),
+            current_io_timeout_ms: startup_ms,
+            io_deadline: Some(deadline),
+            created_at: now_after,
+            last_used_at: now_after,
             backend_pid: 0,
             backend_secret: 0,
+            notifications_ignored: 0,
+            read_buf_shrinks: 0,
             healthy: true,
             terminated: false,
         };
         conn.startup_and_auth(config)?;
+        conn.io_deadline = None;
+        conn.set_io_timeout(default_io)?;
         Ok(conn)
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn raw_fd(&self) -> Option<u32> {
+        let fd = self.stream.as_raw_fd();
+        if fd < 0 {
+            None
+        } else {
+            Some(fd.cast_unsigned())
+        }
     }
 
     #[total]
@@ -203,8 +427,47 @@ impl PgConn {
     }
 
     #[total]
+    pub fn created_at(&self) -> Instant {
+        self.created_at
+    }
+
+    #[total]
+    pub fn last_used_at(&self) -> Instant {
+        self.last_used_at
+    }
+
+    #[total]
+    pub fn mark_used(&mut self, now: Instant) {
+        self.last_used_at = now;
+    }
+
+    #[total]
+    pub fn default_io_timeout(&self) -> Duration {
+        Duration::from_millis(self.default_io_timeout_ms)
+    }
+
+    #[total]
+    pub fn prepared_mode(&self) -> PreparedMode {
+        self.prepared_mode
+    }
+
+    #[total]
+    pub fn take_notifications_ignored(&mut self) -> u64 {
+        let n = self.notifications_ignored;
+        self.notifications_ignored = 0;
+        n
+    }
+
+    #[total]
+    pub fn take_read_buf_shrinks(&mut self) -> u64 {
+        let n = self.read_buf_shrinks;
+        self.read_buf_shrinks = 0;
+        n
+    }
+
+    #[total]
     pub fn has_prepared(&self, bit: u8) -> bool {
-        if bit >= 8 {
+        if self.prepared_mode == PreparedMode::Unnamed || bit >= 8 {
             return false;
         }
         (self.prepared_mask & (1u8 << bit)) != 0
@@ -212,9 +475,17 @@ impl PgConn {
 
     #[total]
     pub fn set_prepared(&mut self, bit: u8) {
-        if bit < 8 {
+        if self.prepared_mode == PreparedMode::Named && bit < 8 {
             self.prepared_mask |= 1u8 << bit;
         }
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn force_unnamed_prepared(&mut self) {
+        self.prepared_mode = PreparedMode::Unnamed;
+        self.prepared_mask = 0;
     }
 
     #[total]
@@ -224,15 +495,64 @@ impl PgConn {
         }
     }
 
+    #[total]
+    pub fn set_io_deadline(&mut self, deadline: Option<Instant>) {
+        self.io_deadline = deadline;
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn maybe_shrink_read_buf(&mut self) {
+        if self.read_pos == self.read_len && self.read_buf.len() > READ_BUF_SHRINK_THRESHOLD {
+            self.read_buf = Vec::zeroed(READ_BUF_INIT_CAP);
+            self.read_pos = 0;
+            self.read_len = 0;
+            self.read_buf_shrinks = self.read_buf_shrinks.saturating_add(1);
+        }
+    }
+
     #[partial]
     #[never_panics]
     #[unconfined]
     pub fn set_io_timeout(&mut self, timeout: Duration) -> Result<(), PgError> {
+        let ms = duration_to_ms_nonzero(timeout);
+        if self.current_io_timeout_ms == ms {
+            return Ok(());
+        }
         if self.stream.set_read_timeout(Some(timeout)).is_err()
             || self.stream.set_write_timeout(Some(timeout)).is_err()
         {
             self.healthy = false;
             return Err(PgError::Io);
+        }
+        self.current_io_timeout_ms = ms;
+        Ok(())
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn check_io_deadline(&mut self) -> Result<(), PgError> {
+        if let Some(dl) = self.io_deadline {
+            let now = match Instant::try_now() {
+                Ok(t) => t,
+                Err(_) => {
+                    self.healthy = false;
+                    return Err(PgError::Io);
+                }
+            };
+            let remaining = match dl.checked_duration_since(now) {
+                Some(d) if !d.is_zero() => d,
+                _ => {
+                    self.healthy = false;
+                    return Err(PgError::Timeout);
+                }
+            };
+            let rem_ms = duration_to_ms_nonzero(remaining);
+            if rem_ms < self.current_io_timeout_ms {
+                self.set_io_timeout(remaining)?;
+            }
         }
         Ok(())
     }
@@ -310,6 +630,7 @@ impl PgConn {
                 self.read_pos = 0;
                 self.read_len = 0;
             }
+            self.check_io_deadline()?;
             self.fill_read_buf()?;
         }
     }
@@ -398,11 +719,18 @@ impl PgConn {
     #[unconfined]
     fn startup_and_auth(&mut self, config: &PgConfig) -> Result<(), PgError> {
         self.write_buf.clear();
-        if !encode_startup(
+        let mut opts = Vec::new();
+        // Omit startup `options` in `Unnamed` (PgBouncer transaction-pool) mode since
+        // PgBouncer rejects `options` unless `ignore_startup_parameters = options` is set.
+        if config.statement_timeout_ms > 0 && config.prepared_mode == PreparedMode::Named {
+            format_statement_timeout_option(&mut opts, config.statement_timeout_ms);
+        }
+        if !encode_startup_with_options(
             &mut self.write_buf,
             config.user.as_slice(),
             config.database.as_slice(),
             APP_NAME,
+            opts.as_slice(),
         ) {
             self.healthy = false;
             return Err(PgError::InvalidConfig("startup parameter contains NUL or exceeds max size"));
@@ -412,9 +740,10 @@ impl PgConn {
         let mut phase = AuthPhase::Initial;
         let mut scram: Option<ScramState> = None;
         let mut steps: usize = 0;
+        let mut auth_steps: usize = 0;
 
         loop {
-            if steps >= MAX_AUTH_STEPS * 4 {
+            if steps >= MAX_STARTUP_FRAMES {
                 self.healthy = false;
                 return Err(PgError::AuthFailed("too many startup messages"));
             }
@@ -422,6 +751,10 @@ impl PgConn {
             let frame = self.next_frame()?;
             let tag = frame.tag;
             if tag == BE_NOTICE || tag == BE_PARAM_STATUS {
+                continue;
+            }
+            if tag == BE_NOTIFICATION {
+                self.notifications_ignored = self.notifications_ignored.saturating_add(1);
                 continue;
             }
             if tag == BE_BACKEND_KEY {
@@ -455,6 +788,11 @@ impl PgConn {
                 self.healthy = false;
                 return Err(PgError::Protocol("unexpected startup backend frame"));
             }
+            if auth_steps >= MAX_AUTH_STEPS {
+                self.healthy = false;
+                return Err(PgError::AuthFailed("too many auth steps"));
+            }
+            auth_steps += 1;
 
             let challenge = match parse_auth_challenge(self.frame_payload(frame)) {
                 Some(c) => c,
@@ -473,6 +811,10 @@ impl PgConn {
                     phase = AuthPhase::Authenticated;
                 }
                 AuthChallenge::Cleartext => {
+                    if !config.allow_cleartext {
+                        self.healthy = false;
+                        return Err(PgError::AuthFailed("cleartext auth disabled"));
+                    }
                     if phase != AuthPhase::Initial {
                         self.healthy = false;
                         return Err(PgError::AuthFailed("unexpected cleartext challenge"));
@@ -712,6 +1054,8 @@ impl PgConn {
                 || tag == BE_PARAM_STATUS
             {
                 // Expected control/metadata frames.
+            } else if tag == BE_NOTIFICATION {
+                self.notifications_ignored = self.notifications_ignored.saturating_add(1);
             } else if tag == BE_DATA_ROW {
                 if row_bytes.is_none() && server_err.is_none() && proto_err.is_none() {
                     row_bytes = Some(self.frame_payload(frame).to_vec());
@@ -723,11 +1067,12 @@ impl PgConn {
                 if info.is_invalid_statement() {
                     self.clear_prepared(stmt_bit);
                 }
-                if info.is_fatal_connection() {
+                if info.invalidates_connection() {
                     self.healthy = false;
                 }
                 server_err = Some(info);
             } else if tag == BE_READY {
+                self.maybe_shrink_read_buf();
                 match parse_ready_for_query(self.frame_payload(frame)) {
                     Some(TX_IDLE) => {}
                     _ => {
@@ -772,17 +1117,20 @@ impl PgConn {
                 || tag == BE_NOTICE || tag == BE_PARAM_STATUS
             {
                 // Expected frames.
+            } else if tag == BE_NOTIFICATION {
+                self.notifications_ignored = self.notifications_ignored.saturating_add(1);
             } else if tag == BE_DATA_ROW {
                 if first_row.is_none() && server_err.is_none() {
                     first_row = Some(self.frame_payload(frame).to_vec());
                 }
             } else if tag == BE_ERROR {
                 let info = parse_error_response(self.frame_payload(frame));
-                if info.is_fatal_connection() {
+                if info.invalidates_connection() {
                     self.healthy = false;
                 }
                 server_err = Some(info);
             } else if tag == BE_READY {
+                self.maybe_shrink_read_buf();
                 match parse_ready_for_query(self.frame_payload(frame)) {
                     Some(TX_IDLE) => {}
                     _ => {

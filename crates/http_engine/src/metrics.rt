@@ -1,0 +1,638 @@
+// Copyright 2026 url-shortener-rattle
+// SPDX-License-Identifier: MIT
+
+//! Zero-allocation, lock-free Prometheus v0.0.4 metrics registry.
+//!
+//! Hot-path guarantee:
+//! - Each epoll worker owns a plain non-atomic `LocalMetrics` struct (plain `u64` adds,
+//!   **ZERO** locks, **ZERO** atomics, **ZERO** `LOCK XADD` instructions per request!).
+//! - Once per `epoll_wait` batch (or on periodic tick), workers publish counters via
+//!   `AtomicU64::store(val, Ordering::Release)` into their own cache-line-aligned
+//!   (`#[repr(align(128))]`) `WorkerMetricsSlot` (zero false sharing across cores).
+//! - Low-cardinality labels only: NEVER labels by `short_key`, URL, or client IP.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use cache::CacheStats;
+use pg_wire::PgPoolStats;
+use security::RateLimiterStats;
+use security::webhook::WebhookStats;
+
+use crate::db_pool::DbQueueStats;
+use crate::response::push_u64_dec;
+
+/// Route buckets (fixed low cardinality = 8).
+pub const ROUTE_REDIRECT: usize = 0;
+pub const ROUTE_CREATE: usize = 1;
+pub const ROUTE_INDEX: usize = 2;
+pub const ROUTE_HEALTH: usize = 3;
+pub const ROUTE_READY: usize = 4;
+pub const ROUTE_METRICS: usize = 5;
+pub const ROUTE_PROOFS: usize = 6;
+pub const ROUTE_OTHER: usize = 7;
+pub const NUM_ROUTES: usize = 8;
+
+/// Status buckets (fixed low cardinality = 17).
+pub const ST_200: usize = 0;
+pub const ST_201: usize = 1;
+pub const ST_302: usize = 2;
+pub const ST_400: usize = 3;
+pub const ST_403: usize = 4;
+pub const ST_404: usize = 5;
+pub const ST_405: usize = 6;
+pub const ST_408: usize = 7;
+pub const ST_413: usize = 8;
+pub const ST_414: usize = 9;
+pub const ST_415: usize = 10;
+pub const ST_417: usize = 11;
+pub const ST_422: usize = 12;
+pub const ST_429: usize = 13;
+pub const ST_431: usize = 14;
+pub const ST_500: usize = 15;
+pub const ST_503: usize = 16;
+pub const ST_504: usize = 17;
+pub const NUM_STATUSES: usize = 18;
+
+/// Cache lookup outcome buckets.
+pub const CACHE_L0_HIT: usize = 0;
+pub const CACHE_L0_NEG: usize = 1;
+pub const CACHE_L1_HIT: usize = 2;
+pub const CACHE_L1_NEG: usize = 3;
+pub const CACHE_COLD_MISS: usize = 4;
+
+/// DB job kind/outcome flat indices (`kind * 5 + outcome`).
+pub const DB_KIND_REDIRECT: usize = 0;
+pub const DB_KIND_CREATE: usize = 1;
+pub const DB_KIND_READY: usize = 2;
+
+pub const DB_OUT_OK: usize = 0;
+pub const DB_OUT_NOT_FOUND: usize = 1;
+pub const DB_OUT_ERROR: usize = 2;
+pub const DB_OUT_TIMEOUT: usize = 3;
+pub const DB_OUT_QUEUE_DROPPED: usize = 4;
+
+/// Total scalar counters per worker (`req` = 8*18=144? Keep compact flat matrix!).
+/// Actually track 144 route×status? Too many atomics to flush every batch if idle —
+/// we track `dirty: bool` so idle batches perform 0 stores, and keep the hot array compact!
+pub const REQ_MATRIX_LEN: usize = NUM_ROUTES * NUM_STATUSES; // 144
+
+/// Maps HTTP status code to fixed bucket index (`0..18`).
+#[total]
+pub fn status_bucket(status: u16) -> usize
+    ensures { result < 18 }
+{
+    if status == 200 {
+        ST_200
+    } else if status == 201 {
+        ST_201
+    } else if status == 302 {
+        ST_302
+    } else if status == 400 {
+        ST_400
+    } else if status == 403 {
+        ST_403
+    } else if status == 404 {
+        ST_404
+    } else if status == 405 {
+        ST_405
+    } else if status == 408 {
+        ST_408
+    } else if status == 413 {
+        ST_413
+    } else if status == 414 {
+        ST_414
+    } else if status == 415 {
+        ST_415
+    } else if status == 417 {
+        ST_417
+    } else if status == 422 {
+        ST_422
+    } else if status == 429 {
+        ST_429
+    } else if status == 431 {
+        ST_431
+    } else if status == 503 {
+        ST_503
+    } else if status == 504 {
+        ST_504
+    } else {
+        ST_500
+    }
+}
+
+#[total]
+fn route_name(r: usize) -> &'static [u8] {
+    if r == ROUTE_REDIRECT {
+        b"redirect"
+    } else if r == ROUTE_CREATE {
+        b"create"
+    } else if r == ROUTE_INDEX {
+        b"index"
+    } else if r == ROUTE_HEALTH {
+        b"health"
+    } else if r == ROUTE_READY {
+        b"ready"
+    } else if r == ROUTE_METRICS {
+        b"metrics"
+    } else if r == ROUTE_PROOFS {
+        b"proofs"
+    } else {
+        b"other"
+    }
+}
+
+#[total]
+fn status_label(s: usize) -> &'static [u8] {
+    if s == ST_200 {
+        b"200"
+    } else if s == ST_201 {
+        b"201"
+    } else if s == ST_302 {
+        b"302"
+    } else if s == ST_400 {
+        b"400"
+    } else if s == ST_403 {
+        b"403"
+    } else if s == ST_404 {
+        b"404"
+    } else if s == ST_405 {
+        b"405"
+    } else if s == ST_408 {
+        b"408"
+    } else if s == ST_413 {
+        b"413"
+    } else if s == ST_414 {
+        b"414"
+    } else if s == ST_415 {
+        b"415"
+    } else if s == ST_417 {
+        b"417"
+    } else if s == ST_422 {
+        b"422"
+    } else if s == ST_429 {
+        b"429"
+    } else if s == ST_431 {
+        b"431"
+    } else if s == ST_503 {
+        b"503"
+    } else if s == ST_504 {
+        b"504"
+    } else {
+        b"500"
+    }
+}
+
+/// Thread-local plain `u64` accumulator owned exclusively by one epoll worker.
+/// Zero locks, zero atomics on every increment!
+#[derive(Drop)]
+pub struct LocalMetrics {
+    pub dirty: bool,
+    pub reqs: Vec<u64>,       // len == REQ_MATRIX_LEN (144)
+    pub l0_hit: u64,
+    pub l0_neg: u64,
+    pub l1_hit: u64,
+    pub l1_neg: u64,
+    pub cold_miss: u64,
+    pub db_jobs: [u64; 15],   // 3 kinds * 5 outcomes
+    pub active_conns: u64,
+    pub accept_drop_max: u64,
+    pub accept_drop_emfile: u64,
+    pub rate_limited: u64,
+    pub large_pool_exhausted: u64,
+}
+
+impl LocalMetrics {
+    #[total]
+    pub fn new() -> LocalMetrics {
+        let mut reqs: Vec<u64> = Vec::with_capacity(REQ_MATRIX_LEN);
+        let mut i = 0;
+        while i < REQ_MATRIX_LEN {
+            reqs.push(0);
+            i += 1;
+        }
+        LocalMetrics {
+            dirty: false,
+            reqs,
+            l0_hit: 0,
+            l0_neg: 0,
+            l1_hit: 0,
+            l1_neg: 0,
+            cold_miss: 0,
+            db_jobs: [0; 15],
+            active_conns: 0,
+            accept_drop_max: 0,
+            accept_drop_emfile: 0,
+            rate_limited: 0,
+            large_pool_exhausted: 0,
+        }
+    }
+
+    #[inline]
+    #[total]
+    pub fn inc_req(&mut self, route: usize, status: u16) {
+        if route < NUM_ROUTES {
+            let idx = route * NUM_STATUSES + status_bucket(status);
+            if idx < self.reqs.len() {
+                self.reqs[idx] = self.reqs[idx].saturating_add(1);
+                self.dirty = true;
+            }
+        }
+    }
+
+    #[inline]
+    #[total]
+    pub fn inc_req_bucket(&mut self, route: usize, st_idx: usize) {
+        if route < NUM_ROUTES && st_idx < NUM_STATUSES {
+            let idx = route * NUM_STATUSES + st_idx;
+            if idx < self.reqs.len() {
+                self.reqs[idx] = self.reqs[idx].saturating_add(1);
+                self.dirty = true;
+            }
+        }
+    }
+
+    #[inline]
+    #[total]
+    pub fn inc_cache(&mut self, tier: usize) {
+        if tier == CACHE_L0_HIT {
+            self.l0_hit = self.l0_hit.saturating_add(1);
+        } else if tier == CACHE_L0_NEG {
+            self.l0_neg = self.l0_neg.saturating_add(1);
+        } else if tier == CACHE_L1_HIT {
+            self.l1_hit = self.l1_hit.saturating_add(1);
+        } else if tier == CACHE_L1_NEG {
+            self.l1_neg = self.l1_neg.saturating_add(1);
+        } else {
+            self.cold_miss = self.cold_miss.saturating_add(1);
+        }
+        self.dirty = true;
+    }
+
+    #[inline]
+    #[total]
+    pub fn inc_db(&mut self, kind: usize, outcome: usize) {
+        if kind < 3 && outcome < 5 {
+            let idx = kind * 5 + outcome;
+            self.db_jobs[idx] = self.db_jobs[idx].saturating_add(1);
+            self.dirty = true;
+        }
+    }
+
+    #[inline]
+    #[total]
+    pub fn inc_accept_drop_max(&mut self) {
+        self.accept_drop_max = self.accept_drop_max.saturating_add(1);
+        self.dirty = true;
+    }
+
+    #[inline]
+    #[total]
+    pub fn inc_accept_drop_emfile(&mut self) {
+        self.accept_drop_emfile = self.accept_drop_emfile.saturating_add(1);
+        self.dirty = true;
+    }
+
+    #[inline]
+    #[total]
+    pub fn inc_rate_limited(&mut self) {
+        self.rate_limited = self.rate_limited.saturating_add(1);
+        self.dirty = true;
+    }
+
+    #[inline]
+    #[total]
+    pub fn inc_large_pool_exhausted(&mut self) {
+        self.large_pool_exhausted = self.large_pool_exhausted.saturating_add(1);
+        self.dirty = true;
+    }
+
+    #[inline]
+    #[total]
+    pub fn set_active_conns(&mut self, count: usize) {
+        let c = count as u64;
+        if c != self.active_conns {
+            self.active_conns = c;
+            self.dirty = true;
+        }
+    }
+}
+
+/// Cache-line-aligned per-worker atomic snapshot written ONLY by its owning worker
+/// once per `epoll_wait` batch (zero false sharing, zero cross-core contention).
+#[repr(align(128))]
+#[derive(Drop)]
+pub struct WorkerMetricsSlot {
+    reqs: Vec<AtomicU64>,
+    l0_hit: AtomicU64,
+    l0_neg: AtomicU64,
+    l1_hit: AtomicU64,
+    l1_neg: AtomicU64,
+    cold_miss: AtomicU64,
+    db_jobs: Vec<AtomicU64>,
+    active_conns: AtomicU64,
+    accept_drop_max: AtomicU64,
+    accept_drop_emfile: AtomicU64,
+    rate_limited: AtomicU64,
+    large_pool_exhausted: AtomicU64,
+}
+
+impl WorkerMetricsSlot {
+    fn new() -> WorkerMetricsSlot {
+        let mut reqs = Vec::with_capacity(REQ_MATRIX_LEN);
+        let mut i = 0;
+        while i < REQ_MATRIX_LEN {
+            reqs.push(AtomicU64::new(0));
+            i += 1;
+        }
+        let mut db_jobs = Vec::with_capacity(15);
+        let mut j = 0;
+        while j < 15 {
+            db_jobs.push(AtomicU64::new(0));
+            j += 1;
+        }
+        WorkerMetricsSlot {
+            reqs,
+            l0_hit: AtomicU64::new(0),
+            l0_neg: AtomicU64::new(0),
+            l1_hit: AtomicU64::new(0),
+            l1_neg: AtomicU64::new(0),
+            cold_miss: AtomicU64::new(0),
+            db_jobs,
+            active_conns: AtomicU64::new(0),
+            accept_drop_max: AtomicU64::new(0),
+            accept_drop_emfile: AtomicU64::new(0),
+            rate_limited: AtomicU64::new(0),
+            large_pool_exhausted: AtomicU64::new(0),
+        }
+    }
+
+    #[partial]
+    #[never_panics]
+    pub fn flush(&self, local: &mut LocalMetrics) {
+        if !local.dirty {
+            return;
+        }
+        let mut i = 0;
+        while i < REQ_MATRIX_LEN && i < self.reqs.len() && i < local.reqs.len() {
+            let v = local.reqs[i];
+            if v > 0 {
+                self.reqs[i].store(v, Ordering::Release);
+            }
+            i += 1;
+        }
+        self.l0_hit.store(local.l0_hit, Ordering::Release);
+        self.l0_neg.store(local.l0_neg, Ordering::Release);
+        self.l1_hit.store(local.l1_hit, Ordering::Release);
+        self.l1_neg.store(local.l1_neg, Ordering::Release);
+        self.cold_miss.store(local.cold_miss, Ordering::Release);
+        let mut j = 0;
+        while j < 15 && j < self.db_jobs.len() {
+            let v = local.db_jobs[j];
+            if v > 0 {
+                self.db_jobs[j].store(v, Ordering::Release);
+            }
+            j += 1;
+        }
+        self.active_conns.store(local.active_conns, Ordering::Release);
+        self.accept_drop_max.store(local.accept_drop_max, Ordering::Release);
+        self.accept_drop_emfile.store(local.accept_drop_emfile, Ordering::Release);
+        self.rate_limited.store(local.rate_limited, Ordering::Release);
+        self.large_pool_exhausted.store(local.large_pool_exhausted, Ordering::Release);
+        local.dirty = false;
+    }
+}
+
+/// Shared registry holding one padded slot per epoll worker.
+#[derive(Clone, Drop)]
+pub struct MetricsRegistry {
+    slots: Arc<Vec<WorkerMetricsSlot>>,
+}
+
+impl MetricsRegistry {
+    pub fn new(worker_count: usize) -> MetricsRegistry {
+        let mut slots = Vec::with_capacity(worker_count);
+        let mut i = 0;
+        while i < worker_count {
+            slots.push(WorkerMetricsSlot::new());
+            i += 1;
+        }
+        MetricsRegistry {
+            slots: Arc::new(slots),
+        }
+    }
+
+    #[partial]
+    #[never_panics]
+    pub fn flush_worker(&self, worker_id: usize, local: &mut LocalMetrics) {
+        if worker_id < self.slots.len() {
+            self.slots[worker_id].flush(local);
+        }
+    }
+
+    /// Formats Prometheus text exposition v0.0.4 into `out` (reuses caller scratch buffer).
+    #[partial]
+    #[never_panics]
+    pub fn render_prometheus(
+        &self,
+        out: &mut Vec<u8>,
+        cache: &CacheStats,
+        pg: &PgPoolStats,
+        dbq: &DbQueueStats,
+        rl: &RateLimiterStats,
+        wh: &WebhookStats,
+        uptime_secs: u64,
+        draining: bool,
+    ) {
+        out.truncate(0);
+        let slots = self.slots.as_slice();
+        let nw = slots.len();
+
+        let mut req_totals = [0u64; 144];
+        let mut l0_hit: u64 = 0;
+        let mut l0_neg: u64 = 0;
+        let mut l1_hit: u64 = 0;
+        let mut l1_neg: u64 = 0;
+        let mut cold_miss: u64 = 0;
+        let mut db_totals = [0u64; 15];
+        let mut active_conns: u64 = 0;
+        let mut drop_max: u64 = 0;
+        let mut drop_emfile: u64 = 0;
+        let mut rate_limited: u64 = 0;
+        let mut large_exhausted: u64 = 0;
+
+        let mut w = 0;
+        while w < nw {
+            let s = &slots[w];
+            let mut i = 0;
+            while i < REQ_MATRIX_LEN && i < s.reqs.len() {
+                req_totals[i] = req_totals[i].saturating_add(s.reqs[i].load(Ordering::Acquire));
+                i += 1;
+            }
+            l0_hit = l0_hit.saturating_add(s.l0_hit.load(Ordering::Acquire));
+            l0_neg = l0_neg.saturating_add(s.l0_neg.load(Ordering::Acquire));
+            l1_hit = l1_hit.saturating_add(s.l1_hit.load(Ordering::Acquire));
+            l1_neg = l1_neg.saturating_add(s.l1_neg.load(Ordering::Acquire));
+            cold_miss = cold_miss.saturating_add(s.cold_miss.load(Ordering::Acquire));
+            let mut j = 0;
+            while j < 15 && j < s.db_jobs.len() {
+                db_totals[j] = db_totals[j].saturating_add(s.db_jobs[j].load(Ordering::Acquire));
+                j += 1;
+            }
+            active_conns = active_conns.saturating_add(s.active_conns.load(Ordering::Acquire));
+            drop_max = drop_max.saturating_add(s.accept_drop_max.load(Ordering::Acquire));
+            drop_emfile = drop_emfile.saturating_add(s.accept_drop_emfile.load(Ordering::Acquire));
+            rate_limited = rate_limited.saturating_add(s.rate_limited.load(Ordering::Acquire));
+            large_exhausted = large_exhausted.saturating_add(s.large_pool_exhausted.load(Ordering::Acquire));
+            w += 1;
+        }
+
+        // HTTP requests by route & status (emit non-zero series only to keep scrape tiny).
+        out.extend_from_bytes(b"# HELP url_shortener_http_requests_total Total HTTP requests by route and status.\n");
+        out.extend_from_bytes(b"# TYPE url_shortener_http_requests_total counter\n");
+        let mut r = 0;
+        while r < NUM_ROUTES {
+            let mut st = 0;
+            while st < NUM_STATUSES {
+                let val = req_totals[r * NUM_STATUSES + st];
+                if val > 0 {
+                    out.extend_from_bytes(b"url_shortener_http_requests_total{route=\"");
+                    out.extend_from_bytes(route_name(r));
+                    out.extend_from_bytes(b"\",status=\"");
+                    out.extend_from_bytes(status_label(st));
+                    out.extend_from_bytes(b"\"} ");
+                    push_u64_dec(out, val);
+                    out.push(b'\n');
+                }
+                st += 1;
+            }
+            r += 1;
+        }
+
+        // Cache lookups by tier.
+        out.extend_from_bytes(b"# HELP url_shortener_cache_lookups_total Cache lookup outcomes by tier.\n");
+        out.extend_from_bytes(b"# TYPE url_shortener_cache_lookups_total counter\n");
+        push_labeled_metric(out, b"url_shortener_cache_lookups_total{tier=\"l0_hit\"} ", l0_hit);
+        push_labeled_metric(out, b"url_shortener_cache_lookups_total{tier=\"l0_neg\"} ", l0_neg);
+        push_labeled_metric(out, b"url_shortener_cache_lookups_total{tier=\"l1_hit\"} ", l1_hit);
+        push_labeled_metric(out, b"url_shortener_cache_lookups_total{tier=\"l1_neg\"} ", l1_neg);
+        push_labeled_metric(out, b"url_shortener_cache_lookups_total{tier=\"cold_miss\"} ", cold_miss);
+
+        // Cache capacity gauges.
+        out.extend_from_bytes(b"# TYPE url_shortener_cache_bytes gauge\n");
+        push_labeled_metric(out, b"url_shortener_cache_bytes ", cache.total_bytes);
+        out.extend_from_bytes(b"# TYPE url_shortener_cache_max_bytes gauge\n");
+        push_labeled_metric(out, b"url_shortener_cache_max_bytes ", cache.max_capacity_bytes);
+        out.extend_from_bytes(b"# TYPE url_shortener_cache_entries gauge\n");
+        push_labeled_metric(out, b"url_shortener_cache_entries ", cache.entry_count as u64);
+
+        // DB jobs.
+        out.extend_from_bytes(b"# TYPE url_shortener_db_jobs_total counter\n");
+        let mut ki = 0;
+        while ki < 3 {
+            let mut oi = 0;
+            while oi < 5 {
+                let val = db_totals[ki * 5 + oi];
+                if val > 0 {
+                    out.extend_from_bytes(b"url_shortener_db_jobs_total{kind=\"");
+                    out.extend_from_bytes(db_kind_name(ki));
+                    out.extend_from_bytes(b"\",outcome=\"");
+                    out.extend_from_bytes(db_outcome_name(oi));
+                    out.extend_from_bytes(b"\"} ");
+                    push_u64_dec(out, val);
+                    out.push(b'\n');
+                }
+                oi += 1;
+            }
+            ki += 1;
+        }
+
+        // DB queue stats.
+        out.extend_from_bytes(b"# TYPE url_shortener_db_queue_depth gauge\n");
+        push_labeled_metric(out, b"url_shortener_db_queue_depth ", dbq.depth as u64);
+        out.extend_from_bytes(b"# TYPE url_shortener_db_queue_high_water gauge\n");
+        push_labeled_metric(out, b"url_shortener_db_queue_high_water ", dbq.high_water as u64);
+        out.extend_from_bytes(b"# TYPE url_shortener_db_queue_rejected_total counter\n");
+        push_labeled_metric(out, b"url_shortener_db_queue_rejected_total ", dbq.rejected_full);
+        out.extend_from_bytes(b"# TYPE url_shortener_db_queue_expired_total counter\n");
+        push_labeled_metric(out, b"url_shortener_db_queue_expired_total ", dbq.expired_dropped);
+        out.extend_from_bytes(b"# TYPE url_shortener_db_queue_shutdown_discarded_total counter\n");
+        push_labeled_metric(out, b"url_shortener_db_queue_shutdown_discarded_total ", dbq.shutdown_discarded);
+
+        // PG pool stats.
+        out.extend_from_bytes(b"# TYPE url_shortener_pg_connections gauge\n");
+        push_labeled_metric(out, b"url_shortener_pg_connections{state=\"created\"} ", pg.created as u64);
+        push_labeled_metric(out, b"url_shortener_pg_connections{state=\"idle\"} ", pg.idle as u64);
+        push_labeled_metric(out, b"url_shortener_pg_connections{state=\"waiters\"} ", pg.waiters as u64);
+        push_labeled_metric(out, b"url_shortener_pg_connections{state=\"max\"} ", pg.max_connections as u64);
+        out.extend_from_bytes(b"# TYPE url_shortener_pg_errors_total counter\n");
+        push_labeled_metric(out, b"url_shortener_pg_errors_total{kind=\"timeout\"} ", pg.timeouts_total);
+        push_labeled_metric(out, b"url_shortener_pg_errors_total{kind=\"error\"} ", pg.errors_total);
+        push_labeled_metric(out, b"url_shortener_pg_errors_total{kind=\"retry\"} ", pg.retries_total);
+
+        // Connections & backpressure.
+        out.extend_from_bytes(b"# TYPE url_shortener_active_connections gauge\n");
+        push_labeled_metric(out, b"url_shortener_active_connections ", active_conns);
+        out.extend_from_bytes(b"# TYPE url_shortener_accept_dropped_total counter\n");
+        push_labeled_metric(out, b"url_shortener_accept_dropped_total{reason=\"max_conns\"} ", drop_max);
+        push_labeled_metric(out, b"url_shortener_accept_dropped_total{reason=\"emfile\"} ", drop_emfile);
+        out.extend_from_bytes(b"# TYPE url_shortener_large_pool_exhausted_total counter\n");
+        push_labeled_metric(out, b"url_shortener_large_pool_exhausted_total ", large_exhausted);
+
+        // Rate limiter.
+        out.extend_from_bytes(b"# TYPE url_shortener_rate_limited_total counter\n");
+        push_labeled_metric(out, b"url_shortener_rate_limited_total ", rate_limited);
+        out.extend_from_bytes(b"# TYPE url_shortener_rate_limiter_keys gauge\n");
+        push_labeled_metric(out, b"url_shortener_rate_limiter_keys ", rl.tracked_keys as u64);
+        out.extend_from_bytes(b"# TYPE url_shortener_rate_limiter_shed_total counter\n");
+        push_labeled_metric(out, b"url_shortener_rate_limiter_shed_total ", rl.shed_or_evicted);
+
+        // Webhooks.
+        out.extend_from_bytes(b"# TYPE url_shortener_webhooks_total counter\n");
+        push_labeled_metric(out, b"url_shortener_webhooks_total{outcome=\"sent\"} ", wh.sent);
+        push_labeled_metric(out, b"url_shortener_webhooks_total{outcome=\"failed\"} ", wh.failed);
+        push_labeled_metric(out, b"url_shortener_webhooks_total{outcome=\"dropped_full\"} ", wh.dropped_full);
+        push_labeled_metric(out, b"url_shortener_webhooks_total{outcome=\"blocked_ssrf\"} ", wh.blocked_ssrf);
+        push_labeled_metric(out, b"url_shortener_webhooks_total{outcome=\"tls_unsupported\"} ", wh.tls_unsupported);
+        push_labeled_metric(out, b"url_shortener_webhooks_total{outcome=\"proxied\"} ", wh.proxied);
+
+        // Process lifecycle.
+        out.extend_from_bytes(b"# TYPE url_shortener_uptime_seconds gauge\n");
+        push_labeled_metric(out, b"url_shortener_uptime_seconds ", uptime_secs);
+        out.extend_from_bytes(b"# TYPE url_shortener_draining gauge\n");
+        push_labeled_metric(out, b"url_shortener_draining ", if draining { 1 } else { 0 });
+    }
+}
+
+#[total]
+fn db_kind_name(k: usize) -> &'static [u8] {
+    if k == DB_KIND_REDIRECT {
+        b"redirect"
+    } else if k == DB_KIND_CREATE {
+        b"create"
+    } else {
+        b"ready"
+    }
+}
+
+#[total]
+fn db_outcome_name(o: usize) -> &'static [u8] {
+    if o == DB_OUT_OK {
+        b"ok"
+    } else if o == DB_OUT_NOT_FOUND {
+        b"not_found"
+    } else if o == DB_OUT_ERROR {
+        b"error"
+    } else if o == DB_OUT_TIMEOUT {
+        b"timeout"
+    } else {
+        b"queue_dropped"
+    }
+}
+
+#[total]
+fn push_labeled_metric(out: &mut Vec<u8>, prefix: &[u8], val: u64) {
+    out.extend_from_bytes(prefix);
+    push_u64_dec(out, val);
+    out.push(b'\n');
+}

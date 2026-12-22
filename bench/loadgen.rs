@@ -8,7 +8,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -158,14 +158,27 @@ fn parse_status_and_cl(hdr: &[u8]) -> Option<(u16, usize, bool)> {
     let status = s0 * 100 + s1 * 10 + s2;
     let mut cl: usize = 0;
     let mut has_date = false;
+    let mut is_chunked = false;
     for line in hdr.split(|&b| b == b'\n') {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         if line.len() >= 15 && line[..15].eq_ignore_ascii_case(b"content-length:") {
             let val = std::str::from_utf8(&line[15..]).ok()?.trim();
             cl = val.parse::<usize>().ok()?;
+        } else if line.len() >= 18 && line[..18].eq_ignore_ascii_case(b"transfer-encoding:") {
+            let val = std::str::from_utf8(&line[18..]).ok()?.to_ascii_lowercase();
+            if val.contains("chunked") {
+                is_chunked = true;
+            }
         } else if line.len() >= 5 && line[..5].eq_ignore_ascii_case(b"date:") {
             has_date = true;
         }
+    }
+    if is_chunked {
+        return None;
+    }
+    // RFC 9112 §6.3: 1xx, 204, and 304 responses carry no message body.
+    if (100..200).contains(&status) || status == 204 || status == 304 {
+        cl = 0;
     }
     Some((status, cl, has_date))
 }
@@ -277,7 +290,7 @@ fn format_request(cfg: &Config, mode: Mode, key_idx: usize, unique_id: u64, out:
     }
 }
 
-fn run_conn_group(cfg: Config, stop: Arc<AtomicBool>, group_id: usize, conns: usize, cdf: Arc<Vec<f64>>) -> WorkerStats {
+fn run_conn_group(cfg: Config, stop: Arc<AtomicBool>, barrier: Arc<Barrier>, group_id: usize, conns: usize, cdf: Arc<Vec<f64>>) -> WorkerStats {
     let mut stats = WorkerStats::new();
     let mut rng = 0x9e37_79b9_7f4a_7c15u64 ^ ((group_id as u64 + 1) * 0xbf58_476d_1ce4_e5b9);
     let mut seq = (group_id as u64) * 1_000_000;
@@ -294,9 +307,11 @@ fn run_conn_group(cfg: Config, stop: Arc<AtomicBool>, group_id: usize, conns: us
             let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
             streams.push(s);
         } else {
+            stats.requests += 1;
             stats.errors += 1;
         }
     }
+    barrier.wait();
     if streams.is_empty() {
         return stats;
     }
@@ -328,6 +343,7 @@ fn run_conn_group(cfg: Config, stop: Arc<AtomicBool>, group_id: usize, conns: us
 
         let t0 = Instant::now();
         if s.write_all(&req_buf).is_err() {
+            stats.requests += cfg.pipeline as u64;
             stats.errors += cfg.pipeline as u64;
             if let Ok(ns) = TcpStream::connect(&cfg.addr) {
                 let _ = ns.set_nodelay(true);
@@ -338,6 +354,7 @@ fn run_conn_group(cfg: Config, stop: Arc<AtomicBool>, group_id: usize, conns: us
             rx_buf.clear();
             continue;
         }
+        let req_before = stats.requests;
         let ok = read_n_responses(
             s,
             &mut rx_buf,
@@ -348,12 +365,15 @@ fn run_conn_group(cfg: Config, stop: Arc<AtomicBool>, group_id: usize, conns: us
         );
         let dt_us = t0.elapsed().as_micros() as u64;
         if ok.is_ok() {
-            // For pipelined batches, attribute batch latency per request conservatively (total / pipeline)
-            // while documenting pipelined=true explicitly in results.json.
+            // Record conservative full-batch RTT per pipelined response (upper bound vs dt_us / pipeline).
             let b = lat_to_bucket(dt_us);
             stats.hist[b] += cfg.pipeline as u64;
         } else {
-            stats.errors += cfg.pipeline as u64;
+            // Count only the remaining unread responses in the batch so requests == ok_requests + errors.
+            let done_in_batch = stats.requests.saturating_sub(req_before);
+            let remaining = (cfg.pipeline as u64).saturating_sub(done_in_batch);
+            stats.requests += remaining;
+            stats.errors += remaining;
             rx_buf.clear();
             if let Ok(ns) = TcpStream::connect(&cfg.addr) {
                 let _ = ns.set_nodelay(true);
@@ -469,7 +489,11 @@ fn main() {
     let base_conns = cfg.concurrency / worker_threads;
     let rem = cfg.concurrency % worker_threads;
 
-    let t_start = Instant::now();
+    let spawned = (0..worker_threads)
+        .filter(|&tid| base_conns + usize::from(tid < rem) > 0)
+        .count();
+    let barrier = Arc::new(Barrier::new(spawned + 1));
+
     for tid in 0..worker_threads {
         let conns = base_conns + usize::from(tid < rem);
         if conns == 0 {
@@ -477,10 +501,13 @@ fn main() {
         }
         let cfg_c = cfg.clone();
         let stop_c = stop.clone();
+        let barrier_c = barrier.clone();
         let cdf_c = cdf.clone();
-        handles.push(thread::spawn(move || run_conn_group(cfg_c, stop_c, tid, conns, cdf_c)));
+        handles.push(thread::spawn(move || run_conn_group(cfg_c, stop_c, barrier_c, tid, conns, cdf_c)));
     }
 
+    barrier.wait();
+    let t_start = Instant::now();
     thread::sleep(Duration::from_secs_f64(cfg.duration_s));
     stop.store(true, Ordering::Relaxed);
 

@@ -1,6 +1,12 @@
-load("@rattle//bazel:rules.bzl", "rattle_library")
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 
 rattle_library(
     name = "common",
     deps = ["@rattle//library/std"],
+)
+
+rattle_test(
+    name = "common_test",
+    size = "small",
+    crate = ":common",
 )

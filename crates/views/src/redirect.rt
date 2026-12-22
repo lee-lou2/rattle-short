@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Askama-exact `redirect.html` renderer and pre-baked HTTP/1.1 wire-response builders.
 //!
 //! Callers (`http_engine` / `cache`) MUST pass fields already re-validated through
@@ -65,7 +67,7 @@ pub fn render_redirect_html(view: &RedirectView<'_>) -> Vec<u8> {
 
     let mut out: Vec<u8> = Vec::with_capacity(REDIRECT_HTML.len().saturating_add(512));
     out.extend_from_slice(
-        b"<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<meta name=\"color-scheme\" content=\"dark\">\n<meta name=\"robots\" content=\"noindex\">\n<title>",
+        b"<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<meta name=\"color-scheme\" content=\"dark\">\n<meta name=\"robots\" content=\"noindex\">\n<meta name=\"referrer\" content=\"no-referrer\">\n<title>",
     );
     match view.og_title {
         Some(t) => write_html_escaped(&mut out, t),
@@ -145,11 +147,11 @@ pub fn build_direct_wire(location: &[u8]) -> Vec<u8> {
     if location.is_empty() || has_crlf_or_nul(location) {
         return Vec::new();
     }
-    let mut wire: Vec<u8> = Vec::with_capacity(location.len().saturating_add(144));
+    let mut wire: Vec<u8> = Vec::with_capacity(location.len().saturating_add(272));
     wire.extend_from_slice(b"HTTP/1.1 302 Found\r\nLocation: ");
     wire.extend_from_slice(location);
     wire.extend_from_slice(
-        b"\r\nCache-Control: private, no-cache\r\nX-Content-Type-Options: nosniff\r\nContent-Length: 0\r\n\r\n",
+        b"\r\nCache-Control: private, no-cache\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nX-Frame-Options: DENY\r\nPermissions-Policy: camera=(), microphone=(), geolocation=()\r\nContent-Length: 0\r\n\r\n",
     );
     wire
 }
@@ -169,14 +171,14 @@ pub fn build_html_wire(html: &[u8], redirect_csp: &[u8]) -> (Vec<u8>, usize) {
         redirect_csp
             .len()
             .saturating_add(html.len())
-            .saturating_add(224),
+            .saturating_add(352),
     );
     wire.extend_from_slice(
         b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Security-Policy: ",
     );
     wire.extend_from_slice(redirect_csp);
     wire.extend_from_slice(
-        b"\r\nCache-Control: private, no-cache\r\nX-Content-Type-Options: nosniff\r\nContent-Length: ",
+        b"\r\nCache-Control: private, no-cache\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nX-Frame-Options: DENY\r\nPermissions-Policy: camera=(), microphone=(), geolocation=()\r\nContent-Length: ",
     );
     push_usize_decimal(&mut wire, html.len());
     wire.extend_from_slice(b"\r\n\r\n");

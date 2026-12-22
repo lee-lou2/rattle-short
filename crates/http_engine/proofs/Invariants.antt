@@ -6,12 +6,14 @@ from RattleGenerated.Prelude use
     Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
     inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
     ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
-from Rattle.http_engine.specs use all_decimal_digits, is_header_value_safe, no_slash
+from Rattle.http_engine.specs use all_decimal_digits, all_request_id_bytes, is_header_value_safe, no_slash
 from native.List use get_elem?, get_or, length
 from Rattle.http_engine.crate.given use
     date-format_http_date_crlf-given,
     db_pool-run_db_worker-given,
+    metrics-impl-LocalMetrics-new-given,
     parser-has_conn_token-given,
+    parser-is_valid_request_id-given,
     parser-parse_content_length-given,
     parser-parse_method-given,
     parser-parse_request-given,
@@ -24,7 +26,8 @@ from Rattle.http_engine.crate.given use
     router-bytes_eq-given,
     router-is_single_segment-given,
     server-parse_cgroup_cpu_max-given,
-    worker-copy_date_to_crlf-given
+    worker-copy_date_to_crlf-given,
+    worker-ct_eq_bytes-given
 
 abbrev pub date-format_http_date_crlf {𝓁} : date-format_http_date_crlf-given {𝓁, _}
 date-format_http_date_crlf = record {
@@ -38,10 +41,22 @@ worker-copy_date_to_crlf = record {
   loop-i-measure = λ now. 37 - now.i;
 }
 
+abbrev pub worker-ct_eq_bytes {𝓁} : worker-ct_eq_bytes-given {𝓁, _}
+worker-ct_eq_bytes = record {
+  loop-i = λ now. (now.i ≤ length now.a.now) × (length now.a.now ≡ length now.b.now);
+  loop-i-measure = λ now. length now.a - now.i;
+}
+
 abbrev pub db_pool-run_db_worker {𝓁} : db_pool-run_db_worker-given {𝓁, _}
 db_pool-run_db_worker = record {
   loop-job_opt = λ _. ⊤;
   loop-q = λ now. now.q.debt.is_owed ≡ false;
+}
+
+abbrev pub metrics-impl-LocalMetrics-new {𝓁} : metrics-impl-LocalMetrics-new-given {𝓁, _}
+metrics-impl-LocalMetrics-new = record {
+  loop-i = λ now. now.i ≤ 144;
+  loop-i-measure = λ now. 144 - now.i;
 }
 
 abbrev pub server-parse_cgroup_cpu_max {𝓁} : server-parse_cgroup_cpu_max-given {𝓁, _}
@@ -96,6 +111,17 @@ response-push_json_string = record {
   loop-i-measure = λ now. length now.s - now.i;
 }
 
+abbrev pub parser-is_valid_request_id {𝓁} : parser-is_valid_request_id-given {𝓁, _}
+parser-is_valid_request_id = record {
+  loop-i = λ now.
+      (now.i ≤ now.n)
+      × (now.n ≡ length now.val.now)
+      × (1 ≤ now.n)
+      × (now.n ≤ 64)
+      × (all_request_id_bytes (take now.i now.val.now) ≡ true);
+  loop-i-measure = λ now. now.n - now.i;
+}
+
 abbrev pub parser-trim_ows_span {𝓁} : parser-trim_ows_span-given {𝓁, _}
 parser-trim_ows_span = record {
   loop-s = λ now. (now.start ≤ now.s) × (now.s ≤ now.e) × (now.e ≤ now.end) × (now.end ≤ length now.buf.now);
@@ -142,9 +168,12 @@ parser-scan_headers = record {
       × (now.origin.start + now.origin.len ≤ now.pos)
       × (now.site.start + now.site.len ≤ now.pos)
       × (now.xfp.start + now.xfp.len ≤ now.pos)
+      × (now.xff.start + now.xff.len ≤ now.pos)
       × (now.cf_ip.start + now.cf_ip.len ≤ now.pos)
       × (now.content_type.start + now.content_type.len ≤ now.pos)
-      × (now.user_agent.start + now.user_agent.len ≤ now.pos);
+      × (now.user_agent.start + now.user_agent.len ≤ now.pos)
+      × (now.req_id.start + now.req_id.len ≤ now.pos)
+      × (now.auth.start + now.auth.len ≤ now.pos);
   loop-pos-measure = λ now. now.limit - now.pos;
   loop-colon = λ now. (now.name_start ≤ now.colon) × (now.colon ≤ now.limit) × (now.limit ≤ 16384) × (now.limit ≤ length now.buf.now);
   loop-colon-measure = λ now. now.limit - now.colon;
@@ -166,9 +195,9 @@ parser-parse_request = record {
   loop-sp1-measure = λ now. now.limit - now.sp1;
   loop-sp2 = λ now.
       (now.target_start ≤ now.sp2)
-      × (now.sp2 ≤ now.limit)
-      × (now.limit ≤ 16384)
-      × (now.limit ≤ length now.buf.now)
+      × (now.sp2 ≤ now.max_uri_end)
+      × (now.max_uri_end ≤ 16384)
+      × (now.max_uri_end ≤ length now.buf.now)
       × ((now.path_end ≡ 0) ⊎ ((now.target_start ≤ now.path_end) × (now.path_end ≤ now.sp2)));
-  loop-sp2-measure = λ now. now.limit - now.sp2;
+  loop-sp2-measure = λ now. now.max_uri_end - now.sp2;
 }

@@ -1,0 +1,317 @@
+// Copyright 2026 url-shortener-rattle
+// SPDX-License-Identifier: MIT
+
+//! Unit tests for `crates/http_engine` pure protocol, framing, Slowloris timeout,
+//! routing, and Prometheus metrics modules.
+
+use cache::CacheStats;
+use pg_wire::PgPoolStats;
+use security::RateLimiterStats;
+use security::webhook::WebhookStats;
+
+use crate::addr::decode_peer_ip;
+use crate::conn::{ConnMeta, TimeoutKind, TimeoutPolicy};
+use crate::date::format_http_date;
+use crate::db_pool::DbQueueStats;
+use crate::metrics::{
+    CACHE_COLD_MISS, CACHE_L0_HIT, DB_KIND_REDIRECT, DB_OUT_OK, LocalMetrics, MetricsRegistry,
+    ROUTE_HEALTH, ROUTE_METRICS, ROUTE_REDIRECT, status_bucket,
+};
+use crate::parser::{
+    FastGetOutcome, MAX_URI_BYTES, Method, ParseOutcome, Span, is_valid_request_id, parse_request,
+    try_parse_fast_get,
+};
+use crate::response::{
+    RATTLE_PROOFS_JSON, RESP_PROOFS_JSON, RESP_PROOFS_JSON_HEAD_LEN, build_prebaked_html,
+    build_prebaked_redirect, is_header_value_safe, static_405_resp, static_error_resp,
+    write_cors_preflight, write_prometheus_response,
+};
+use crate::router::{AllowKind, RouteAction, route_request};
+use crate::server::parse_cgroup_cpu_max;
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.len() == 0 {
+        return true;
+    }
+    if needle.len() > haystack.len() {
+        return false;
+    }
+    let last = haystack.len() - needle.len();
+    let mut i = 0;
+    while i <= last {
+        let mut ok = true;
+        let mut j = 0;
+        while j < needle.len() {
+            if haystack[i + j] != needle[j] {
+                ok = false;
+                break;
+            }
+            j += 1;
+        }
+        if ok {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[test]
+#[partial]
+fn test_reserved_metrics_route_bypasses_fast_get()
+    panics_only_if { ⊤ }
+{
+    let req = b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    match try_parse_fast_get(req) {
+        FastGetOutcome::Miss => {}
+        _ => assert!(false),
+    }
+    match parse_request(req) {
+        ParseOutcome::Complete(p) => {
+            assert!(p.path.start <= req.len() && p.path.len <= req.len() - p.path.start);
+            let act = route_request(p.method, req, p.path, false);
+            assert!(act == RouteAction::Metrics { is_head: false });
+        }
+        _ => assert!(false),
+    }
+}
+
+#[test]
+#[partial]
+fn test_parser_414_uri_too_long()
+    panics_only_if { ⊤ }
+{
+    let mut req: Vec<u8> = Vec::with_capacity(MAX_URI_BYTES + 128);
+    req.extend_from_bytes(b"GET /");
+    let mut i = 0;
+    while i < MAX_URI_BYTES + 16 {
+        req.push(b'a');
+        i += 1;
+    }
+    req.extend_from_bytes(b" HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    match parse_request(req.as_slice()) {
+        ParseOutcome::Error(414) => {}
+        _ => assert!(false),
+    }
+}
+
+#[test]
+#[partial]
+fn test_parser_417_unknown_expect()
+    panics_only_if { ⊤ }
+{
+    let req = b"POST /v1/urls HTTP/1.1\r\nHost: localhost\r\nExpect: bogus\r\nContent-Length: 2\r\n\r\n{}";
+    match parse_request(req) {
+        ParseOutcome::Error(417) => {}
+        _ => assert!(false),
+    }
+    let ok_req = b"POST /v1/urls HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\n{}";
+    match parse_request(ok_req) {
+        ParseOutcome::Complete(p) => assert!(p.expect_100),
+        _ => assert!(false),
+    }
+}
+
+#[test]
+#[partial]
+fn test_parser_xff_and_request_id()
+    panics_only_if { ⊤ }
+{
+    assert!(is_valid_request_id(b"req-123_abc.456"));
+    assert!(!is_valid_request_id(b""));
+    assert!(!is_valid_request_id(b"bad id"));
+    assert!(!is_valid_request_id(b"bad\r\nid"));
+
+    let req = b"GET /health HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 203.0.113.7, 10.0.0.1\r\nX-Request-Id: trace_01\r\n\r\n";
+    match parse_request(req) {
+        ParseOutcome::Complete(p) => {
+            assert!(p.has_xff);
+            assert!(p.xff.start <= req.len() && p.xff.len <= req.len() - p.xff.start);
+            assert!(p.xff.slice(req) == b"203.0.113.7, 10.0.0.1");
+            assert!(p.has_req_id);
+            assert!(p.req_id.start <= req.len() && p.req_id.len <= req.len() - p.req_id.start);
+            assert!(p.req_id.slice(req) == b"trace_01");
+        }
+        _ => assert!(false),
+    }
+}
+
+#[test]
+#[partial]
+fn test_router_allow_kinds()
+    panics_only_if { ⊤ }
+{
+    let buf_health = b"/health";
+    let sp_health = Span { start: 0, len: 7 };
+    assert!(
+        route_request(Method::Post, buf_health, sp_health, false)
+            == RouteAction::MethodNotAllowed { allow: AllowKind::ReadOnly }
+    );
+    let buf_create = b"/v1/urls";
+    let sp_create = Span { start: 0, len: 8 };
+    assert!(
+        route_request(Method::Get, buf_create, sp_create, false)
+            == RouteAction::MethodNotAllowed { allow: AllowKind::PostOnly }
+    );
+}
+
+#[test]
+#[partial]
+fn test_response_proofs_no_collab_and_exact_headers()
+    panics_only_if { ⊤ }
+{
+    assert!(!contains_bytes(RATTLE_PROOFS_JSON.as_bytes(), b"collab"));
+    assert!(contains_bytes(RATTLE_PROOFS_JSON.as_bytes(), b"docs/VERIFICATION_AUDIT.md"));
+    assert!(RESP_PROOFS_JSON.len() - RESP_PROOFS_JSON_HEAD_LEN == RATTLE_PROOFS_JSON.len());
+
+    let r405 = static_405_resp(AllowKind::ReadOnly);
+    assert!(contains_bytes(r405.wire, b"Allow: GET, HEAD\r\n"));
+    assert!(contains_bytes(r405.wire, b"X-Content-Type-Options: nosniff\r\n"));
+
+    let r503 = static_error_resp(503);
+    assert!(contains_bytes(r503.wire, b"Retry-After: 1\r\n"));
+    let r504 = static_error_resp(504);
+    assert!(contains_bytes(r504.wire, b"HTTP/1.1 504 Gateway Timeout"));
+    let r414 = static_error_resp(414);
+    assert!(contains_bytes(r414.wire, b"HTTP/1.1 414 URI Too Long"));
+    let r417 = static_error_resp(417);
+    assert!(contains_bytes(r417.wire, b"HTTP/1.1 417 Expectation Failed"));
+
+    assert!(!is_header_value_safe(b"bad\r\nvalue"));
+    let mut preflight = Vec::new();
+    assert!(write_cors_preflight(&mut preflight, b"https://app.example.com", true, true, None));
+    assert!(contains_bytes(preflight.as_slice(), b"Access-Control-Max-Age: 86400\r\n"));
+
+    let redir = build_prebaked_redirect(b"https://example.com");
+    match redir {
+        Some((wire, _)) => {
+            assert!(contains_bytes(wire.as_slice(), b"Referrer-Policy: no-referrer\r\n"));
+            assert!(contains_bytes(wire.as_slice(), b"X-Frame-Options: DENY\r\n"));
+            assert!(contains_bytes(wire.as_slice(), b"Permissions-Policy:"));
+        }
+        None => assert!(false),
+    }
+
+    let html = build_prebaked_html(b"default-src 'none'", b"Cache-Control: no-cache\r\n", b"<h1>ok</h1>");
+    match html {
+        Some((wire, _)) => {
+            assert!(contains_bytes(wire.as_slice(), b"X-Frame-Options: DENY\r\n"));
+            assert!(contains_bytes(wire.as_slice(), b"X-Content-Type-Options: nosniff\r\n"));
+        }
+        None => assert!(false),
+    }
+}
+
+#[test]
+#[partial]
+fn test_conn_slowloris_phase_deadlines()
+    panics_only_if { ⊤ }
+{
+    let policy = TimeoutPolicy {
+        idle_secs: 60,
+        header_secs: 5,
+        body_secs: 15,
+        req_secs: 30,
+    };
+    let mut meta = ConnMeta::init_active(7, 1, None, 100, policy);
+    assert!(meta.timeout_kind(159, policy) == TimeoutKind::None);
+    assert!(meta.timeout_kind(160, policy) == TimeoutKind::SilentClose);
+
+    // First byte starts header timer at 100 -> deadline 105.
+    meta.begin_header_read_if_idle(100, policy);
+    // Subsequent trickle byte at 104 MUST NOT reset header deadline!
+    meta.begin_header_read_if_idle(104, policy);
+    assert!(meta.timeout_kind(104, policy) == TimeoutKind::None);
+    assert!(meta.timeout_kind(105, policy) == TimeoutKind::Send408);
+
+    // Pending DB timeout returns Send504.
+    meta.enter_idle(100, policy);
+    meta.enter_pending_db(100, policy);
+    assert!(meta.timeout_kind(129, policy) == TimeoutKind::None);
+    assert!(meta.timeout_kind(130, policy) == TimeoutKind::Send504);
+}
+
+#[test]
+#[partial]
+fn test_metrics_flush_and_prometheus_render()
+    panics_only_if { ⊤ }
+{
+    assert!(status_bucket(200) == 0);
+    assert!(status_bucket(302) == 2);
+    assert!(status_bucket(504) == 17);
+
+    let reg = MetricsRegistry::new(2);
+    let mut local = LocalMetrics::new();
+    local.inc_req(ROUTE_REDIRECT, 302);
+    local.inc_req(ROUTE_HEALTH, 200);
+    local.inc_req(ROUTE_METRICS, 200);
+    local.inc_cache(CACHE_L0_HIT);
+    local.inc_cache(CACHE_COLD_MISS);
+    local.inc_db(DB_KIND_REDIRECT, DB_OUT_OK);
+    local.inc_rate_limited();
+    local.set_active_conns(3);
+    reg.flush_worker(0, &mut local);
+    assert!(!local.dirty);
+
+    let cache = CacheStats { total_bytes: 4096, entry_count: 10, max_capacity_bytes: 33_554_432 };
+    let pg = PgPoolStats {
+        created: 2,
+        idle: 1,
+        waiters: 0,
+        max_connections: 16,
+        timeouts_total: 1,
+        errors_total: 2,
+        retries_total: 3,
+    };
+    let dbq = DbQueueStats {
+        depth: 4,
+        high_water: 12,
+        rejected_full: 5,
+        expired_dropped: 1,
+        shutdown_discarded: 0,
+    };
+    let rl = RateLimiterStats { tracked_keys: 7, shed_or_evicted: 2 };
+    let wh = WebhookStats {
+        sent: 10,
+        failed: 1,
+        dropped_full: 0,
+        blocked_ssrf: 2,
+        tls_unsupported: 3,
+        proxied: 4,
+    };
+    let mut body = Vec::new();
+    reg.render_prometheus(&mut body, &cache, &pg, &dbq, &rl, &wh, 42, true);
+    assert!(contains_bytes(body.as_slice(), b"url_shortener_http_requests_total{route=\"redirect\",status=\"302\"} 1\n"));
+    assert!(contains_bytes(body.as_slice(), b"url_shortener_cache_lookups_total{tier=\"l0_hit\"} 1\n"));
+    assert!(contains_bytes(body.as_slice(), b"url_shortener_db_queue_rejected_total 5\n"));
+    assert!(contains_bytes(body.as_slice(), b"url_shortener_pg_errors_total{kind=\"retry\"} 3\n"));
+    assert!(contains_bytes(body.as_slice(), b"url_shortener_webhooks_total{outcome=\"proxied\"} 4\n"));
+    assert!(contains_bytes(body.as_slice(), b"url_shortener_draining 1\n"));
+
+    let mut wire = Vec::new();
+    write_prometheus_response(&mut wire, body.as_slice(), true, false, None, true);
+    assert!(contains_bytes(wire.as_slice(), b"text/plain; version=0.0.4"));
+    assert!(contains_bytes(wire.as_slice(), b"Strict-Transport-Security:"));
+}
+
+#[test]
+#[partial]
+fn test_date_addr_and_cgroup()
+    panics_only_if { ⊤ }
+{
+    let mut hdr = [0u8; 37];
+    format_http_date(0, &mut hdr);
+    assert!(hdr.as_slice() == b"Date: Thu, 01 Jan 1970 00:00:00 GMT\r\n");
+
+    let mut sa = [0u8; 128];
+    sa[0] = 2; // AF_INET
+    sa[4] = 127;
+    sa[5] = 0;
+    sa[6] = 0;
+    sa[7] = 1;
+    let ip = decode_peer_ip(&sa, [16, 0, 0, 0]);
+    assert!(ip.is_some());
+
+    assert!(parse_cgroup_cpu_max(b"max 100000\n").is_none());
+    assert!(parse_cgroup_cpu_max(b"250000 100000\n") == Some(3));
+}

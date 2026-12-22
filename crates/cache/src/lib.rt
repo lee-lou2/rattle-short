@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Lock-minimal two-tier cache & pre-serialized HTTP/1.1 wire-response store.
 //!
 //! - **Tier 0 (`WorkerCache`)**: thread-local, 1024 direct-mapped Found-only slots,
@@ -33,7 +35,7 @@ pub use key::{
 };
 pub use local::{FastLookup, HitRef, WorkerCache, WorkerLoad};
 pub use shard::{
-    CacheLoadError, Flight, FlightBegin, FlightClaim, FlightOutcome, LinkCache, OwnedLookup,
-    PeekResult,
+    CacheLoadError, CacheStats, Flight, FlightBegin, FlightClaim, FlightOutcome, LinkCache,
+    OwnedLookup, PeekResult,
 };
 pub use wire::{CachedLink, ends_with_crlf_crlf, format_u64_decimal, has_no_header_ctrl};

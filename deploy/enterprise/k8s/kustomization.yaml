@@ -1,0 +1,27 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: url-shortener
+
+labels:
+  - pairs:
+      app.kubernetes.io/name: rattle-short
+      app.kubernetes.io/part-of: url-shortener
+      app.kubernetes.io/version: "0.2.0"
+
+resources:
+  - deployment.yaml
+  - service.yaml
+  - hpa.yaml
+  - pdb.yaml
+  - networkpolicy.yaml
+  - servicemonitor.yaml
+  - migration-job.yaml
+  # Uncomment after configuring your ClusterSecretStore (Vault / AWS SM / GCP SM):
+  # - external-secret.yaml
+
+configMapGenerator:
+  - name: rattle-short-sidecar-configs
+    files:
+      - pgbouncer.ini.tmpl=../pgbouncer/pgbouncer.ini.tmpl
+      - envoy.yaml=../egress/envoy.yaml

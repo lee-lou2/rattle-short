@@ -1,0 +1,61 @@
+; PgBouncer TLS Sidecar Configuration Template for `rattle-short`
+;
+; Purpose:
+;   Terminates PostgreSQL TLS (`verify-full`) to RDS / Cloud SQL / Aurora / CNPG so
+;   `rattle-short` stays at 0 FFI axioms while speaking plaintext PG v3 on 127.0.0.1:5432.
+;
+; IMPORTANT — Prepared Statement Compatibility:
+;   `crates/pg_wire` defaults to `DB_PREPARED_MODE=named` (per-connection cached prepared
+;   statements). Therefore this template defaults to `pool_mode = session`.
+;
+;   To switch to `pool_mode = transaction`:
+;     1. Require PgBouncer >= 1.21
+;     2. Uncomment `max_prepared_statements = 64` below
+;     3. Set `DB_PREPARED_MODE=unnamed` on `rattle-short` (and note `pg_wire` also auto-recovers on 42P05)
+;     4. Avoid `RUN_MIGRATIONS=true` through transaction pooling (run migrations directly via Job).
+
+[databases]
+${PG_DB} = host=${PG_HOST} port=${PG_PORT} dbname=${PG_DB} user=${PG_USER}
+
+[pgbouncer]
+; Bind strictly to loopback so no external pod/host can reach plaintext PG v3.
+listen_addr = 127.0.0.1
+listen_port = 5432
+
+; Local sidecar auth (userlist.txt is rendered with mode 0600 from Secret/Vault).
+auth_type = scram-sha-256
+auth_file = /tmp/userlist.txt
+client_tls_sslmode = disable
+
+; Mandatory upstream TLS verification to managed PostgreSQL.
+server_tls_sslmode = verify-full
+server_tls_ca_file = ${PG_CA_FILE}
+server_tls_protocols = secure
+
+; Session mode preserves named prepared statements with zero protocol caveats.
+pool_mode = session
+; max_prepared_statements = 64  ; Uncomment if switching to `pool_mode = transaction` (PgBouncer >= 1.21)
+
+; Match `rattle-short` `DB_MAX_CONNECTIONS` (max 64) + small headroom for `/ready` & graceful swap.
+max_client_conn = 128
+default_pool_size = 16
+min_pool_size = 2
+reserve_pool_size = 4
+reserve_pool_timeout = 2
+
+; Timeouts & health
+server_connect_timeout = 3
+server_login_retry = 2
+server_idle_timeout = 300
+server_lifetime = 1800
+query_timeout = 5
+client_idle_timeout = 300
+
+; Keep startup options clean and log minimally to stdout/stderr.
+ignore_startup_parameters = extra_float_digits,options
+log_connections = 0
+log_disconnections = 0
+log_pooler_errors = 1
+stats_period = 60
+pidfile = /tmp/pgbouncer.pid
+unix_socket_dir = /tmp

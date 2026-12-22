@@ -1,0 +1,17 @@
+mod Allows {𝓁} where
+from Prim.Native.String use String
+from RattleDescriptions.Mode {𝓁} use Allowance, allocations, unrestricted
+from std.List use List, [], ◌∷◌
+
+-- Pure protocol modules (`addr`, `conn`, `date`, `parser`, `router`, `response`, `metrics`)
+-- may only allocate: zero syscalls, zero threads, zero panics, terminating.
+-- Runtime modules (`sys`, `db_pool`, `worker`, `server`, `tests`) perform Linux epoll/socket/thread I/O.
+abbrev pub allowances : List (String × Allowance)
+allowances = [
+  ("", allocations),
+  ("sys", unrestricted),
+  ("db_pool", unrestricted),
+  ("worker", unrestricted),
+  ("server", unrestricted),
+  ("tests", unrestricted),
+]

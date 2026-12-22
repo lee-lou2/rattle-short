@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Pure-Rattle RFC 3986 / WHATWG-compatible URL, deep-link, webhook, and OG text validator.
 //!
 //! Guarantees:
@@ -13,9 +15,12 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 
 use codec::sha256::DedupeFields;
 use common::constants::{MAX_OG_DESCRIPTION_LEN, MAX_OG_TITLE_LEN};
+use common::error::AppError;
 use common::model::{LinkFields, ValidatedLinkFields};
 
-use crate::ssrf::{is_allowed_domain, is_global_ipv4, is_global_ipv6, parse_ipv6_strict};
+use crate::ssrf::{
+    is_allowed_domain, is_global_ipv4, is_global_ipv6, parse_ipv6_strict, strip_trailing_dots,
+};
 
 pub const MAX_URL_BYTES: usize = 2048;
 pub const MAX_OG_TITLE_CHARS: usize = MAX_OG_TITLE_LEN;
@@ -234,7 +239,7 @@ fn push_u16_hex_lower(out: &mut Vec<u8>, val: u16) {
 }
 
 /// Formats an `Ipv6Addr` canonically per RFC 5952 (compresses longest run of >= 2 zero segments).
-fn write_ipv6_canonical(out: &mut Vec<u8>, ip: Ipv6Addr) {
+pub(crate) fn write_ipv6_canonical(out: &mut Vec<u8>, ip: Ipv6Addr) {
     let segs = ip.segments();
     let mut best_start: usize = 8;
     let mut best_len: usize = 0;
@@ -276,7 +281,7 @@ fn write_ipv6_canonical(out: &mut Vec<u8>, ip: Ipv6Addr) {
     }
 }
 
-fn write_ipv4_canonical(out: &mut Vec<u8>, ip: Ipv4Addr) {
+pub(crate) fn write_ipv4_canonical(out: &mut Vec<u8>, ip: Ipv4Addr) {
     let [a, b, c, d] = ip.octets();
     push_u32_decimal(out, a as u32);
     out.push(b'.');
@@ -330,13 +335,9 @@ fn parse_ipv4_number(part: &[u8]) -> Option<u32> {
     Some(acc as u32)
 }
 
-/// Returns `true` iff `host` ends in a WHATWG IPv4 number label (after stripping optional single trailing dot).
+/// Returns `true` iff `host` ends in a WHATWG IPv4 number label (after stripping trailing dots).
 fn ends_in_number(host: &[u8]) -> bool {
-    let trimmed = if !host.is_empty() && host[host.len() - 1] == b'.' {
-        host.split_at(host.len() - 1).0
-    } else {
-        host
-    };
+    let trimmed = strip_trailing_dots(host);
     if trimmed.is_empty() {
         return false;
     }
@@ -433,11 +434,15 @@ fn parse_whatwg_ipv4(host: &[u8]) -> Result<Option<Ipv4Addr>, ()> {
 }
 
 fn is_forbidden_domain_byte(b: u8) -> bool {
+    if b >= 0x80 {
+        return true;
+    }
     matches!(
         b,
         0x00..=0x20
             | 0x7f
             | b'#'
+            | b'%'
             | b'/'
             | b':'
             | b'<'
@@ -450,6 +455,26 @@ fn is_forbidden_domain_byte(b: u8) -> bool {
             | b'^'
             | b'|'
     )
+}
+
+fn has_empty_domain_label(host: &[u8]) -> bool {
+    if host.is_empty() {
+        return true;
+    }
+    let mut prev_dot = true;
+    let mut i = 0;
+    while i < host.len() {
+        if host[i] == b'.' {
+            if prev_dot {
+                return true;
+            }
+            prev_dot = true;
+        } else {
+            prev_dot = false;
+        }
+        i += 1;
+    }
+    prev_dot
 }
 
 fn parse_port(bytes: &[u8]) -> Option<u16> {
@@ -468,6 +493,9 @@ fn parse_port(bytes: &[u8]) -> Option<u16> {
             return None;
         }
         i += 1;
+    }
+    if val == 0 {
+        return None;
     }
     Some(val as u16)
 }
@@ -628,10 +656,14 @@ pub fn parse_web_url_parts(raw: &str) -> Option<ParsedWebUrl> {
             }
             Err(()) => return None,
             Ok(None) => {
-                let mut lower: Vec<u8> = Vec::with_capacity(host_bytes.len());
+                let dom_bytes = strip_trailing_dots(host_bytes);
+                if dom_bytes.is_empty() || has_empty_domain_label(dom_bytes) {
+                    return None;
+                }
+                let mut lower: Vec<u8> = Vec::with_capacity(dom_bytes.len());
                 let mut k = 0;
-                while k < host_bytes.len() {
-                    lower.push(host_bytes[k].to_ascii_lowercase());
+                while k < dom_bytes.len() {
+                    lower.push(dom_bytes[k].to_ascii_lowercase());
                     k += 1;
                 }
                 host_header_buf.extend_from_slice(lower.as_slice());
@@ -695,7 +727,8 @@ pub fn parse_web_url_parts(raw: &str) -> Option<ParsedWebUrl> {
     })
 }
 
-/// Validates and canonicalizes an `http`/`https` URL (`<= 2048` bytes, zero ASCII control bytes).
+/// Validates and canonicalizes an `http`/`https` URL (`<= 2048` bytes, zero ASCII control bytes,
+/// no userinfo `@`, no `port == 0`, no `%`/non-ASCII/empty labels in hostname).
 pub fn validate_web_url(raw: &str) -> Option<String>
     ensures {
         elim result [
@@ -705,6 +738,9 @@ pub fn validate_web_url(raw: &str) -> Option<String>
     }
 {
     let parsed = parse_web_url_parts(raw)?;
+    if parsed.has_userinfo {
+        return None;
+    }
     let s = parsed.normalized;
     if s.is_empty()
         || s.len() > MAX_URL_BYTES
@@ -816,24 +852,76 @@ pub fn validate_text(raw: &str, max_chars: usize) -> Option<String>
     Some(String::from(trimmed))
 }
 
-fn normalize_opt_web_url(opt: &Option<String>, err_msg: &'static str) -> Result<Option<String>, &'static str> {
+/// Returns `true` iff `host` matches any entry in `self_hosts` (ASCII case-insensitive,
+/// trailing dots stripped). Used to prevent self-shortening redirect loops and self-webhooks.
+pub fn is_self_host(host: &ParsedHost, self_hosts: &[String]) -> bool {
+    if self_hosts.is_empty() {
+        return false;
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    let cand: &[u8] = match host {
+        ParsedHost::Domain(dom) => dom.as_bytes(),
+        ParsedHost::V4(v4) => {
+            write_ipv4_canonical(&mut buf, *v4);
+            buf.as_slice()
+        }
+        ParsedHost::V6(v6) => {
+            buf.push(b'[');
+            write_ipv6_canonical(&mut buf, *v6);
+            buf.push(b']');
+            buf.as_slice()
+        }
+    };
+    let mut i = 0;
+    while i < self_hosts.len() {
+        let entry = strip_trailing_dots(self_hosts[i].as_bytes());
+        if eq_ci(cand, entry) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_self_host_url(raw_url: &str, self_hosts: &[String]) -> bool {
+    if self_hosts.is_empty() {
+        return false;
+    }
+    match parse_web_url_parts(raw_url) {
+        Some(parsed) => is_self_host(&parsed.host, self_hosts),
+        None => false,
+    }
+}
+
+fn normalize_opt_web_url_with_self(
+    opt: &Option<String>,
+    self_hosts: &[String],
+    err_msg: &'static str,
+    self_err_msg: &'static str,
+) -> Result<Option<String>, AppError> {
     match opt {
         None => Ok(None),
         Some(s) if s.trim().is_empty() => Ok(None),
         Some(s) => match validate_web_url(s.as_str()) {
-            Some(v) => Ok(Some(v)),
-            None => Err(err_msg),
+            Some(v) => {
+                if is_self_host_url(v.as_str(), self_hosts) {
+                    Err(AppError::BadRequest(self_err_msg))
+                } else {
+                    Ok(Some(v))
+                }
+            }
+            None => Err(AppError::BadRequest(err_msg)),
         },
     }
 }
 
-fn normalize_opt_deep_link(opt: &Option<String>, err_msg: &'static str) -> Result<Option<String>, &'static str> {
+fn normalize_opt_deep_link(opt: &Option<String>, err_msg: &'static str) -> Result<Option<String>, AppError> {
     match opt {
         None => Ok(None),
         Some(s) if s.trim().is_empty() => Ok(None),
         Some(s) => match validate_deep_link(s.as_str()) {
             Some(v) => Ok(Some(v)),
-            None => Err(err_msg),
+            None => Err(AppError::BadRequest(err_msg)),
         },
     }
 }
@@ -842,7 +930,7 @@ fn normalize_opt_text(
     opt: &Option<String>,
     max_chars: usize,
     err_msg: &'static str,
-) -> Result<Option<String>, &'static str> {
+) -> Result<Option<String>, AppError> {
     match opt {
         None => Ok(None),
         Some(s) => {
@@ -852,27 +940,51 @@ fn normalize_opt_text(
             }
             match validate_text(trimmed, max_chars) {
                 Some(v) => Ok(Some(v)),
-                None => Err(err_msg),
+                None => Err(AppError::BadRequest(err_msg)),
             }
         }
     }
 }
 
-/// Normalizes and validates all 9 `POST /v1/urls` fields with exact parity to `links.rs`.
-/// Error strings contain the exact camelCase field name (`tests/api.rs` #3).
-pub fn validate_link_fields(raw: &LinkFields) -> Result<ValidatedLinkFields, &'static str> {
+/// Normalizes and validates all 9 `POST /v1/urls` fields and rejects self-shortening
+/// loops against `self_hosts` (`defaultFallbackUrl`, fallbacks, `ogImageUrl`, `webhookUrl`).
+pub fn validate_link_fields_with_self_hosts(
+    raw: &LinkFields,
+    self_hosts: &[String],
+) -> Result<ValidatedLinkFields, AppError> {
     let default_fallback_url = match &raw.default_fallback_url {
-        None => return Err("defaultFallbackUrl is required"),
-        Some(s) if s.trim().is_empty() => return Err("defaultFallbackUrl is required"),
+        None => return Err(AppError::BadRequest("defaultFallbackUrl is required")),
+        Some(s) if s.trim().is_empty() => {
+            return Err(AppError::BadRequest("defaultFallbackUrl is required"));
+        }
         Some(s) => match validate_web_url(s.as_str()) {
-            Some(v) => v,
-            None => return Err("Invalid defaultFallbackUrl"),
+            Some(v) => {
+                if is_self_host_url(v.as_str(), self_hosts) {
+                    return Err(AppError::BadRequest("defaultFallbackUrl cannot target this service"));
+                }
+                v
+            }
+            None => return Err(AppError::BadRequest("Invalid defaultFallbackUrl")),
         },
     };
-    let ios_fallback_url = normalize_opt_web_url(&raw.ios_fallback_url, "Invalid iosFallbackUrl")?;
-    let android_fallback_url =
-        normalize_opt_web_url(&raw.android_fallback_url, "Invalid androidFallbackUrl")?;
-    let og_image_url = normalize_opt_web_url(&raw.og_image_url, "Invalid ogImageUrl")?;
+    let ios_fallback_url = normalize_opt_web_url_with_self(
+        &raw.ios_fallback_url,
+        self_hosts,
+        "Invalid iosFallbackUrl",
+        "iosFallbackUrl cannot target this service",
+    )?;
+    let android_fallback_url = normalize_opt_web_url_with_self(
+        &raw.android_fallback_url,
+        self_hosts,
+        "Invalid androidFallbackUrl",
+        "androidFallbackUrl cannot target this service",
+    )?;
+    let og_image_url = normalize_opt_web_url_with_self(
+        &raw.og_image_url,
+        self_hosts,
+        "Invalid ogImageUrl",
+        "ogImageUrl cannot target this service",
+    )?;
     let ios_deep_link = normalize_opt_deep_link(&raw.ios_deep_link, "Invalid iosDeepLink")?;
     let android_deep_link =
         normalize_opt_deep_link(&raw.android_deep_link, "Invalid androidDeepLink")?;
@@ -880,8 +992,13 @@ pub fn validate_link_fields(raw: &LinkFields) -> Result<ValidatedLinkFields, &'s
         None => None,
         Some(s) if s.trim().is_empty() => None,
         Some(s) => match validate_webhook_url(s.as_str()) {
-            Some(v) => Some(v),
-            None => return Err("Invalid webhookUrl"),
+            Some(v) => {
+                if is_self_host_url(v.as_str(), self_hosts) {
+                    return Err(AppError::BadRequest("webhookUrl cannot target this service"));
+                }
+                Some(v)
+            }
+            None => return Err(AppError::BadRequest("Invalid webhookUrl")),
         },
     };
     let og_title = normalize_opt_text(&raw.og_title, MAX_OG_TITLE_CHARS, "Invalid ogTitle")?;
@@ -899,6 +1016,15 @@ pub fn validate_link_fields(raw: &LinkFields) -> Result<ValidatedLinkFields, &'s
         og_image_url,
         webhook_url,
     })
+}
+
+/// Normalizes and validates all 9 `POST /v1/urls` fields without self-host blocking.
+/// Error strings contain the exact camelCase field name.
+pub fn validate_link_fields(raw: &LinkFields) -> Result<ValidatedLinkFields, &'static str> {
+    match validate_link_fields_with_self_hosts(raw, &[]) {
+        Ok(v) => Ok(v),
+        Err(err) => Err(err.client_message()),
+    }
 }
 
 fn opt_str_bytes(opt: &Option<String>) -> Option<&[u8]> {

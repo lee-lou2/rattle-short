@@ -1,0 +1,191 @@
+# Turnkey Zero-FFI Enterprise Docker Compose Stack
+#
+# Shares `rattle-short`'s network namespace so plaintext loopback traffic stays
+# strictly inside the pod/host boundary while sidecars handle ALL TLS:
+#   - `rattle-short`  -> FROM scratch (637 KiB, UID 65532, read-only, drop ALL, 0 FFI, 0 CA roots)
+#   - `pgbouncer`     -> TLS verify-full to RDS / Cloud SQL / PG16 on 127.0.0.1:5432
+#   - `stunnel`       -> Optional alternative (`--profile stunnel`, disable `pgbouncer` first)
+#   - `envoy-egress`  -> Loopback HTTPS webhook egress proxy on 127.0.0.1:8081
+#
+# Required env vars (export or put in a `.env` file; never commit real secrets):
+#   PG_HOST, PG_PORT (default 5432), PG_DB, PG_USER, PG_PASSWORD
+#   WEBHOOK_SIGNING_SECRET (>= 32 bytes when set)
+#   METRICS_TOKEN (optional bearer token for /metrics)
+#
+# Usage:
+#   docker compose -f deploy/enterprise/docker-compose.yaml up -d
+#   docker compose -f deploy/enterprise/docker-compose.yaml --profile stunnel up -d rattle-short stunnel envoy-egress
+
+name: rattle-short-enterprise
+
+services:
+  rattle-short:
+    image: ${RATTLE_IMAGE:-ghcr.io/lee-lou2/rattle-short:0.2.0}
+    platform: linux/amd64
+    user: "65532:65532"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "3000:3000"
+      - "127.0.0.1:9090:3000"
+    environment:
+      RUST_ENV: production
+      BIND_ADDR: "0.0.0.0"
+      SERVER_PORT: "3000"
+      LOG_LEVEL: info
+      LOG_FORMAT: json
+      METRICS_ENABLED: "true"
+      METRICS_TOKEN: ${METRICS_TOKEN:-}
+      EXPOSE_PROOFS_ENDPOINT: "true"
+      ENABLE_HSTS: ${ENABLE_HSTS:-true}
+      # Loopback PG TLS sidecar (PgBouncer or stunnel)
+      DB_HOST: "127.0.0.1"
+      DB_PORT: "5432"
+      DB_NAME: ${PG_DB:?PG_DB is required}
+      DB_USER: ${PG_USER:?PG_USER is required}
+      DB_PASSWORD: ${PG_PASSWORD:?PG_PASSWORD is required}
+      DB_MAX_CONNECTIONS: "16"
+      DB_CONNECT_TIMEOUT_MS: "3000"
+      DB_IO_TIMEOUT_MS: "3000"
+      DB_READY_TIMEOUT_MS: "2000"
+      DB_ACQUIRE_TIMEOUT_MS: "3000"
+      DB_STATEMENT_TIMEOUT_MS: "2500"
+      DB_CONN_MAX_LIFETIME_SECS: "1800"
+      DB_CONN_IDLE_TIMEOUT_SECS: "300"
+      # Use `unnamed` if switching PgBouncer to `pool_mode = transaction`
+      DB_PREPARED_MODE: ${DB_PREPARED_MODE:-named}
+      DB_QUEUE_MAX_LEN: "1024"
+      RUN_MIGRATIONS: "false"
+      # Cache & rate limits
+      CACHE_MAX_CAPACITY_BYTES: "33554432"
+      CACHE_TTL_SECS: "60"
+      CACHE_NEGATIVE_TTL_SECS: "15"
+      RATE_LIMIT_PER_SECOND: "10"
+      RATE_LIMIT_BURST_SIZE: "20"
+      RATE_LIMIT_MAX_ENTRIES: "262144"
+      # Slowloris & graceful drain
+      IDLE_TIMEOUT_SECS: "60"
+      HEADER_TIMEOUT_SECS: "5"
+      BODY_TIMEOUT_SECS: "15"
+      REQ_TIMEOUT_SECS: "30"
+      SHUTDOWN_GRACE_SECS: "15"
+      SHUTDOWN_READINESS_DELAY_MS: "5000"
+      # Proxy & origin protection
+      TRUSTED_PROXY_DEPTH: ${TRUSTED_PROXY_DEPTH:-1}
+      SELF_HOSTS: ${SELF_HOSTS:-}
+      CORS_ORIGINS: ${CORS_ORIGINS:-}
+      # Loopback HTTPS webhook egress sidecar (Envoy)
+      WEBHOOK_EGRESS_PROXY: "127.0.0.1:8081"
+      WEBHOOK_SIGNING_SECRET: ${WEBHOOK_SIGNING_SECRET:-}
+      WEBHOOK_DRAIN_TIMEOUT_MS: "5000"
+    stop_grace_period: 45s
+    restart: unless-stopped
+    mem_limit: 256m
+    cpus: "2.0"
+
+  # Default PostgreSQL TLS sidecar: PgBouncer (TLS verify-full, session pooling).
+  pgbouncer:
+    image: ${PGBOUNCER_IMAGE:-edoburu/pgbouncer:v1.24.0-p0}
+    network_mode: "service:rattle-short"
+    depends_on:
+      - rattle-short
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+      - /run/pgbouncer:rw,noexec,nosuid,size=16m
+    environment:
+      PG_HOST: ${PG_HOST:?PG_HOST is required}
+      PG_PORT: ${PG_PORT:-5432}
+      PG_DB: ${PG_DB:?PG_DB is required}
+      PG_USER: ${PG_USER:?PG_USER is required}
+      PG_PASSWORD: ${PG_PASSWORD:?PG_PASSWORD is required}
+      PG_CA_FILE: ${PG_CA_FILE:-/etc/ssl/certs/ca-certificates.crt}
+    volumes:
+      - ./pgbouncer/pgbouncer.ini.tmpl:/etc/pgbouncer/pgbouncer.ini.tmpl:ro
+      - ${HOST_CA_BUNDLE:-/etc/ssl/certs/ca-certificates.crt}:/etc/ssl/certs/ca-certificates.crt:ro
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        printf '"%s" "%s"\n' "$$PG_USER" "$$PG_PASSWORD" > /tmp/userlist.txt
+        chmod 0600 /tmp/userlist.txt
+        sed \
+          -e "s|\$${PG_HOST}|$${PG_HOST}|g" \
+          -e "s|\$${PG_PORT}|$${PG_PORT}|g" \
+          -e "s|\$${PG_DB}|$${PG_DB}|g" \
+          -e "s|\$${PG_USER}|$${PG_USER}|g" \
+          -e "s|\$${PG_CA_FILE}|$${PG_CA_FILE}|g" \
+          /etc/pgbouncer/pgbouncer.ini.tmpl > /tmp/pgbouncer.ini
+        exec pgbouncer /tmp/pgbouncer.ini
+    restart: unless-stopped
+    mem_limit: 128m
+    cpus: "0.5"
+
+  # Alternative PostgreSQL TLS sidecar: stunnel (transparent 1:1 TLS via `protocol = pgsql`).
+  # Enable with `--profile stunnel` instead of `pgbouncer` (both bind 127.0.0.1:5432).
+  stunnel:
+    profiles: ["stunnel"]
+    image: ${STUNNEL_IMAGE:-dweomer/stunnel:latest}
+    network_mode: "service:rattle-short"
+    depends_on:
+      - rattle-short
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=8m
+    environment:
+      PG_HOST: ${PG_HOST:?PG_HOST is required}
+      PG_PORT: ${PG_PORT:-5432}
+      PG_CA_FILE: ${PG_CA_FILE:-/etc/ssl/certs/ca-certificates.crt}
+    volumes:
+      - ./stunnel/stunnel.conf.tmpl:/etc/stunnel/stunnel.conf.tmpl:ro
+      - ${HOST_CA_BUNDLE:-/etc/ssl/certs/ca-certificates.crt}:/etc/ssl/certs/ca-certificates.crt:ro
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        sed \
+          -e "s|\$${PG_HOST}|$${PG_HOST}|g" \
+          -e "s|\$${PG_PORT}|$${PG_PORT}|g" \
+          -e "s|\$${PG_CA_FILE}|$${PG_CA_FILE}|g" \
+          /etc/stunnel/stunnel.conf.tmpl > /tmp/stunnel.conf
+        exec stunnel /tmp/stunnel.conf
+    restart: unless-stopped
+    mem_limit: 64m
+    cpus: "0.25"
+
+  # Loopback HTTPS egress TLS proxy for webhooks (binds 127.0.0.1:8081 only).
+  envoy-egress:
+    image: ${ENVOY_IMAGE:-envoyproxy/envoy:v1.32.2}
+    network_mode: "service:rattle-short"
+    depends_on:
+      - rattle-short
+    user: "65532:65532"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    volumes:
+      - ./egress/envoy.yaml:/etc/envoy/envoy.yaml:ro
+      - ${HOST_CA_BUNDLE:-/etc/ssl/certs/ca-certificates.crt}:/etc/ssl/certs/ca-certificates.crt:ro
+    command:
+      - -c
+      - /etc/envoy/envoy.yaml
+      - --concurrency
+      - "1"
+    restart: unless-stopped
+    mem_limit: 128m
+    cpus: "0.5"

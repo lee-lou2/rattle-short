@@ -1,14 +1,18 @@
-//! Domain queries over PostgreSQL Extended Query Protocol with per-connection
-//! prepared-statement caching (`s_ping`, `s_find_id`, `s_find_hash`, `s_ins_url`).
+// Copyright 2026 url-shortener-rattle
+// SPDX-License-Identifier: MIT
+
+//! Domain queries over PostgreSQL Extended Query Protocol supporting both
+//! `PreparedMode::Named` (`s_ping`, `s_find_id`, `s_find_hash`, `s_ins_url`) and
+//! `PreparedMode::Unnamed` (single-RTT PgBouncer transaction-pooling compatible).
 //!
 //! Zero SQL string interpolation — every caller value flows through typed `Bind` parameters.
 //! All SQL literals use `static` for single `.rodata` placement.
 
 use std::time::Instant;
 
-use common::{LinkFields, LinkIdentity, LinkRecord, ValidatedLinkFields};
+use common::{LinkFields, LinkIdentity, LinkRecord, PreparedMode, ValidatedLinkFields};
 
-use crate::conn::{DEFAULT_IO_TIMEOUT, PgConn, PgError, READY_TIMEOUT};
+use crate::conn::{PgConn, PgError};
 use crate::pool::PgPool;
 use crate::protocol::{
     OID_INT8, OID_TEXT, decode_row_id_key, parse_data_row_spans,
@@ -147,9 +151,33 @@ pub fn decode_link_identity(payload: &[u8]) -> Result<LinkIdentity, PgError> {
 }
 
 #[total]
+fn stmt_name_for(conn: &PgConn, named: &'static [u8]) -> &'static [u8] {
+    match conn.prepared_mode() {
+        PreparedMode::Unnamed => b"",
+        PreparedMode::Named => named,
+    }
+}
+
+#[total]
 fn is_invalid_stmt_err(err: &PgError) -> bool {
     match *err {
         PgError::Server(ref f) => f.is_invalid_statement(),
+        _ => false,
+    }
+}
+
+#[total]
+fn is_duplicate_stmt_err(err: &PgError) -> bool {
+    match *err {
+        PgError::Server(ref f) => f.is_duplicate_statement(),
+        _ => false,
+    }
+}
+
+#[total]
+fn is_serialization_or_deadlock_err(err: &PgError) -> bool {
+    match *err {
+        PgError::Server(ref f) => f.is_serialization_or_deadlock(),
         _ => false,
     }
 }
@@ -160,23 +188,42 @@ fn is_invalid_stmt_err(err: &PgError) -> bool {
 #[never_panics]
 #[unconfined]
 pub fn conn_ready_ping(conn: &mut PgConn) -> Result<(), PgError> {
-    conn_ready_ping_with_timeout(conn, READY_TIMEOUT)
+    let now = match Instant::try_now() {
+        Ok(t) => t,
+        Err(_) => return Err(PgError::Io),
+    };
+    let deadline = match now.checked_add(crate::conn::READY_TIMEOUT) {
+        Some(d) => d,
+        None => return Err(PgError::Io),
+    };
+    conn_ready_ping_with_deadline(conn, deadline)
 }
 
 #[partial]
 #[never_panics]
 #[unconfined]
-fn conn_ready_ping_with_timeout(
-    conn: &mut PgConn,
-    timeout: core::time::Duration,
-) -> Result<(), PgError> {
-    if let Err(e) = conn.set_io_timeout(timeout) {
+fn conn_ready_ping_with_deadline(conn: &mut PgConn, deadline: Instant) -> Result<(), PgError> {
+    let now0 = match Instant::try_now() {
+        Ok(t) => t,
+        Err(_) => {
+            conn.mark_unhealthy();
+            return Err(PgError::Io);
+        }
+    };
+    let left0 = match deadline.checked_duration_since(now0) {
+        Some(d) if !d.is_zero() => d,
+        _ => return Err(PgError::Timeout),
+    };
+    conn.set_io_deadline(Some(deadline));
+    if let Err(e) = conn.set_io_timeout(left0) {
+        conn.set_io_deadline(None);
         conn.mark_unhealthy();
         return Err(e);
     }
+    let name = stmt_name_for(conn, NAME_PING);
     let res = match conn.pipeline_empty(
         BIT_PING,
-        NAME_PING,
+        name,
         SQL_PING.as_bytes(),
         &OIDS_EMPTY,
         &FMTS_EMPTY,
@@ -185,9 +232,20 @@ fn conn_ready_ping_with_timeout(
             Ok(Some(_)) => Ok(()),
             Ok(None) => Err(PgError::Protocol("SELECT 1 returned zero rows")),
             Err(e) if is_invalid_stmt_err(&e) => {
+                let now1 = match Instant::try_now() {
+                    Ok(t) => t,
+                    Err(_) => return Err(PgError::Io),
+                };
+                let left1 = match deadline.checked_duration_since(now1) {
+                    Some(d) if !d.is_zero() => d,
+                    _ => return Err(PgError::Timeout),
+                };
+                if let Err(te) = conn.set_io_timeout(left1) {
+                    return Err(te);
+                }
                 match conn.pipeline_empty(
                     BIT_PING,
-                    NAME_PING,
+                    name,
                     SQL_PING.as_bytes(),
                     &OIDS_EMPTY,
                     &FMTS_EMPTY,
@@ -205,9 +263,10 @@ fn conn_ready_ping_with_timeout(
         Err(e) => Err(e),
     };
 
+    conn.set_io_deadline(None);
     if res.is_err() || !conn.is_healthy() {
         conn.mark_unhealthy();
-    } else if conn.set_io_timeout(DEFAULT_IO_TIMEOUT).is_err() {
+    } else if conn.set_io_timeout(conn.default_io_timeout()).is_err() {
         conn.mark_unhealthy();
     }
     res
@@ -217,9 +276,10 @@ fn conn_ready_ping_with_timeout(
 #[never_panics]
 #[unconfined]
 pub fn conn_find_active(conn: &mut PgConn, id: i64) -> Result<Option<LinkRecord>, PgError> {
+    let name = stmt_name_for(conn, NAME_FIND_ACTIVE);
     conn.pipeline_i64(
         BIT_FIND_ACTIVE,
-        NAME_FIND_ACTIVE,
+        name,
         SQL_FIND_ACTIVE.as_bytes(),
         &OIDS_FIND_ACTIVE,
         id,
@@ -230,7 +290,7 @@ pub fn conn_find_active(conn: &mut PgConn, id: i64) -> Result<Option<LinkRecord>
         Err(e) if is_invalid_stmt_err(&e) => {
             conn.pipeline_i64(
                 BIT_FIND_ACTIVE,
-                NAME_FIND_ACTIVE,
+                name,
                 SQL_FIND_ACTIVE.as_bytes(),
                 &OIDS_FIND_ACTIVE,
                 id,
@@ -253,9 +313,10 @@ pub fn conn_find_by_hash(
     conn: &mut PgConn,
     hash_hex: &[u8; 64],
 ) -> Result<Option<LinkIdentity>, PgError> {
+    let name = stmt_name_for(conn, NAME_FIND_BY_HASH);
     conn.pipeline_text1(
         BIT_FIND_BY_HASH,
-        NAME_FIND_BY_HASH,
+        name,
         SQL_FIND_BY_HASH.as_bytes(),
         &OIDS_FIND_BY_HASH,
         hash_hex,
@@ -266,7 +327,7 @@ pub fn conn_find_by_hash(
         Err(e) if is_invalid_stmt_err(&e) => {
             conn.pipeline_text1(
                 BIT_FIND_BY_HASH,
-                NAME_FIND_BY_HASH,
+                name,
                 SQL_FIND_BY_HASH.as_bytes(),
                 &OIDS_FIND_BY_HASH,
                 hash_hex,
@@ -291,9 +352,10 @@ pub fn conn_insert_url(
     hash_hex: &[u8; 64],
     random_key: &[u8; 4],
 ) -> Result<Option<LinkIdentity>, PgError> {
+    let name = stmt_name_for(conn, NAME_INSERT_URL);
     conn.pipeline_insert(
         BIT_INSERT_URL,
-        NAME_INSERT_URL,
+        name,
         SQL_INSERT_URL.as_bytes(),
         &OIDS_INSERT_URL,
         random_key,
@@ -314,7 +376,7 @@ pub fn conn_insert_url(
         Err(e) if is_invalid_stmt_err(&e) => {
             conn.pipeline_insert(
                 BIT_INSERT_URL,
-                NAME_INSERT_URL,
+                name,
                 SQL_INSERT_URL.as_bytes(),
                 &OIDS_INSERT_URL,
                 random_key,
@@ -341,6 +403,7 @@ pub fn conn_insert_url(
 }
 
 /// Race-safe `SELECT` -> `INSERT ... ON CONFLICT DO NOTHING` (0 sequence burn on duplicates).
+/// Also retries transiently on PostgreSQL `40001` (serialization failure) and `40P01` (deadlock).
 #[partial]
 #[never_panics]
 #[unconfined]
@@ -352,84 +415,106 @@ pub fn conn_create_or_find(
 ) -> Result<(LinkIdentity, bool), PgError> {
     let mut attempt: usize = 0;
     while attempt < CREATE_OR_FIND_RETRIES {
-        if let Some(existing) = conn_find_by_hash(conn, hash_hex)? {
-            return Ok((existing, false));
+        match conn_find_by_hash(conn, hash_hex) {
+            Ok(Some(existing)) => return Ok((existing, false)),
+            Ok(None) => {}
+            Err(e) if is_serialization_or_deadlock_err(&e) && attempt + 1 < CREATE_OR_FIND_RETRIES => {
+                attempt += 1;
+                continue;
+            }
+            Err(e) => return Err(e),
         }
-        if let Some(inserted) = conn_insert_url(conn, fields, hash_hex, random_key)? {
-            return Ok((inserted, true));
+        match conn_insert_url(conn, fields, hash_hex, random_key) {
+            Ok(Some(inserted)) => return Ok((inserted, true)),
+            Ok(None) => {}
+            Err(e) if is_serialization_or_deadlock_err(&e) && attempt + 1 < CREATE_OR_FIND_RETRIES => {
+                attempt += 1;
+                continue;
+            }
+            Err(e) => return Err(e),
         }
         attempt += 1;
     }
     Err(PgError::RetryExhausted)
 }
 
-// ---- Pooled Operations (auto-retry once on broken/stale connection) ----
+// ---- Pooled Operations (drain stale idle sockets + retry within deadline) ----
 
 impl PgPool {
-    /// Readiness probe (`SELECT 1`) with strict 2-second deadline.
-    /// Marks connection unhealthy on timeout or error so dead sockets never return to the pool.
-    /// Only retries once on immediate `PgError::Io` (e.g. stale idle socket) when time remains;
-    /// NEVER retries on `PgError::Timeout` (prevents doubling 2s into 4s).
+    /// Readiness probe (`SELECT 1`) with strict `ready_timeout_ms` deadline.
+    /// Drains stale idle sockets cleanly on restart/failover (`Io`, `57P*`, `08*`, `25006`,
+    /// `0A000`, `42P05`) while time remains, and retries at most once on a fresh socket.
     #[partial]
     #[never_panics]
     #[unconfined]
     pub fn ready_ping(&self) -> Result<(), PgError> {
         let start = match Instant::try_now() {
             Ok(t) => t,
-            Err(_) => return Err(PgError::Io),
-        };
-        let mut conn = self.acquire_with_timeout(READY_TIMEOUT)?;
-        let elapsed_acq = match Instant::try_now() {
-            Ok(now) => now.saturating_duration_since(start),
             Err(_) => {
-                conn.mark_unhealthy();
-                self.release(conn);
+                self.record_error();
                 return Err(PgError::Io);
             }
         };
-        let first_left = match READY_TIMEOUT.checked_sub(elapsed_acq) {
-            Some(d) if !d.is_zero() => d,
-            _ => {
-                self.release(conn);
-                return Err(PgError::Timeout);
+        let deadline = match start.checked_add(self.config().ready_timeout()) {
+            Some(d) => d,
+            None => {
+                self.record_error();
+                return Err(PgError::Io);
             }
         };
-        let res = conn_ready_ping_with_timeout(&mut conn, first_left);
-        let healthy = conn.is_healthy();
-        self.release(conn);
-        match res {
-            Ok(()) => Ok(()),
-            Err(PgError::Io) if !healthy => {
-                let elapsed = match Instant::try_now() {
-                    Ok(now) => now.saturating_duration_since(start),
-                    Err(_) => return Err(PgError::Io),
-                };
-                match READY_TIMEOUT.checked_sub(elapsed) {
-                    Some(left) if !left.is_zero() => {
-                        let mut retry_conn = self.acquire_with_timeout(left)?;
-                        let retry_elapsed = match Instant::try_now() {
-                            Ok(now) => now.saturating_duration_since(start),
-                            Err(_) => {
-                                retry_conn.mark_unhealthy();
-                                self.release(retry_conn);
-                                return Err(PgError::Io);
-                            }
-                        };
-                        let retry_left = match READY_TIMEOUT.checked_sub(retry_elapsed) {
-                            Some(d) if !d.is_zero() => d,
-                            _ => {
-                                self.release(retry_conn);
-                                return Err(PgError::Timeout);
-                            }
-                        };
-                        let retry_res = conn_ready_ping_with_timeout(&mut retry_conn, retry_left);
-                        self.release(retry_conn);
-                        retry_res
+        let max_idle_retries = self.config().max_connections as usize;
+        let mut idle_retries: usize = 0;
+        let mut fresh_retries: usize = 0;
+        let mut fallback_unnamed = false;
+
+        loop {
+            let (mut conn, was_idle) = self.acquire_with_deadline_meta(deadline)?;
+            if fallback_unnamed {
+                conn.force_unnamed_prepared();
+            }
+            let res = conn_ready_ping_with_deadline(&mut conn, deadline);
+            self.release(conn);
+            match res {
+                Ok(()) => return Ok(()),
+                Err(e) if e.is_retryable_connection_error() => {
+                    if is_duplicate_stmt_err(&e) {
+                        fallback_unnamed = true;
                     }
-                    _ => Err(PgError::Timeout),
+                    let now = match Instant::try_now() {
+                        Ok(t) => t,
+                        Err(_) => {
+                            self.record_error();
+                            return Err(PgError::Io);
+                        }
+                    };
+                    let has_time = match deadline.checked_duration_since(now) {
+                        Some(d) => !d.is_zero(),
+                        None => false,
+                    };
+                    if has_time && was_idle && idle_retries < max_idle_retries {
+                        idle_retries += 1;
+                        self.record_retry();
+                        continue;
+                    }
+                    if has_time && !was_idle && fresh_retries < 1 {
+                        fresh_retries += 1;
+                        self.record_retry();
+                        continue;
+                    }
+                    match e {
+                        PgError::Timeout => self.record_timeout(),
+                        _ => self.record_error(),
+                    }
+                    return Err(e);
+                }
+                Err(e) => {
+                    match e {
+                        PgError::Timeout => self.record_timeout(),
+                        _ => self.record_error(),
+                    }
+                    return Err(e);
                 }
             }
-            Err(e) => Err(e),
         }
     }
 
@@ -444,16 +529,61 @@ impl PgPool {
     #[never_panics]
     #[unconfined]
     pub fn find_active(&self, id: i64) -> Result<Option<LinkRecord>, PgError> {
-        let mut attempt: usize = 0;
+        let start = match Instant::try_now() {
+            Ok(t) => t,
+            Err(_) => {
+                self.record_error();
+                return Err(PgError::Io);
+            }
+        };
+        let deadline = match start.checked_add(self.config().acquire_timeout()) {
+            Some(d) => d,
+            None => {
+                self.record_error();
+                return Err(PgError::Io);
+            }
+        };
+        let max_idle_retries = self.config().max_connections as usize;
+        let mut idle_retries: usize = 0;
+        let mut fresh_retries: usize = 0;
+        let mut fallback_unnamed = false;
+
         loop {
-            let mut conn = self.acquire()?;
+            let (mut conn, was_idle) = self.acquire_with_deadline_meta(deadline)?;
+            if fallback_unnamed {
+                conn.force_unnamed_prepared();
+            }
             let res = conn_find_active(&mut conn, id);
             self.release(conn);
             match res {
-                Err(e) if attempt == 0 && e.is_retryable_connection_error() => {
-                    attempt += 1;
+                Ok(val) => return Ok(val),
+                Err(e) if e.is_retryable_connection_error() => {
+                    if is_duplicate_stmt_err(&e) {
+                        fallback_unnamed = true;
+                    }
+                    if was_idle && idle_retries < max_idle_retries {
+                        idle_retries += 1;
+                        self.record_retry();
+                        continue;
+                    }
+                    if !was_idle && fresh_retries < 1 {
+                        fresh_retries += 1;
+                        self.record_retry();
+                        continue;
+                    }
+                    match e {
+                        PgError::Timeout => self.record_timeout(),
+                        _ => self.record_error(),
+                    }
+                    return Err(e);
                 }
-                other => return other,
+                Err(e) => {
+                    match e {
+                        PgError::Timeout => self.record_timeout(),
+                        _ => self.record_error(),
+                    }
+                    return Err(e);
+                }
             }
         }
     }
@@ -469,16 +599,61 @@ impl PgPool {
         hash_hex: &[u8; 64],
         random_key: &[u8; 4],
     ) -> Result<(LinkIdentity, bool), PgError> {
-        let mut attempt: usize = 0;
+        let start = match Instant::try_now() {
+            Ok(t) => t,
+            Err(_) => {
+                self.record_error();
+                return Err(PgError::Io);
+            }
+        };
+        let deadline = match start.checked_add(self.config().acquire_timeout()) {
+            Some(d) => d,
+            None => {
+                self.record_error();
+                return Err(PgError::Io);
+            }
+        };
+        let max_idle_retries = self.config().max_connections as usize;
+        let mut idle_retries: usize = 0;
+        let mut fresh_retries: usize = 0;
+        let mut fallback_unnamed = false;
+
         loop {
-            let mut conn = self.acquire()?;
+            let (mut conn, was_idle) = self.acquire_with_deadline_meta(deadline)?;
+            if fallback_unnamed {
+                conn.force_unnamed_prepared();
+            }
             let res = conn_create_or_find(&mut conn, fields, hash_hex, random_key);
             self.release(conn);
             match res {
-                Err(e) if attempt == 0 && e.is_retryable_connection_error() => {
-                    attempt += 1;
+                Ok(val) => return Ok(val),
+                Err(e) if e.is_retryable_connection_error() => {
+                    if is_duplicate_stmt_err(&e) {
+                        fallback_unnamed = true;
+                    }
+                    if was_idle && idle_retries < max_idle_retries {
+                        idle_retries += 1;
+                        self.record_retry();
+                        continue;
+                    }
+                    if !was_idle && fresh_retries < 1 {
+                        fresh_retries += 1;
+                        self.record_retry();
+                        continue;
+                    }
+                    match e {
+                        PgError::Timeout => self.record_timeout(),
+                        _ => self.record_error(),
+                    }
+                    return Err(e);
                 }
-                other => return other,
+                Err(e) => {
+                    match e {
+                        PgError::Timeout => self.record_timeout(),
+                        _ => self.record_error(),
+                    }
+                    return Err(e);
+                }
             }
         }
     }

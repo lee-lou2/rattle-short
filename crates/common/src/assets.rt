@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Static asset embedding helpers (workaround for missing `include_bytes!`).
 //!
 //! Verified upstream behavior:

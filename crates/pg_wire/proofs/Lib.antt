@@ -9,7 +9,8 @@ from Rattle.pg_wire.crate.needs use
     auth-all_scram_nonce_bytes-loop-i-preserved-goal,
     auth-all_scram_nonce_bytes-returns-goal,
     auth-all_scram_nonce_bytes-returns-then-not-is_scram_nonce_byte-goal,
-    pool-impl-PgPool-acquire_with_timeout-poll-ret-requires-clause-buffer_1_form-goal,
+    pool-impl-PgPool-acquire_with_deadline_meta-poll-ret-requires-clause-buffer_1_form-goal,
+    pool-is_fd_idle_alive-poll-ret-requires-clause-buffer_1_form-goal,
     protocol-contains_nul-loop-i-preserved-goal,
     protocol-contains_nul-returns-goal,
     protocol-contains_nul-returns-then-bytes-eq0-goal,
@@ -517,9 +518,14 @@ protocol-parse_decimal_u32-loop-i-preserved known =
     in
     (omega only (h_i_lt, known.i.is), known.if-acc.is, sym step ∙ inv.2)
 
-pub pool-impl-PgPool-acquire_with_timeout-poll-ret-requires-clause-buffer_1_form {𝓁} :
-    pool-impl-PgPool-acquire_with_timeout-poll-ret-requires-clause-buffer_1_form-goal {𝓁}
-pool-impl-PgPool-acquire_with_timeout-poll-ret-requires-clause-buffer_1_form _ =
+pub pool-impl-PgPool-acquire_with_deadline_meta-poll-ret-requires-clause-buffer_1_form {𝓁} :
+    pool-impl-PgPool-acquire_with_deadline_meta-poll-ret-requires-clause-buffer_1_form-goal {𝓁}
+pool-impl-PgPool-acquire_with_deadline_meta-poll-ret-requires-clause-buffer_1_form _ =
+    next_entry no_entries
+
+pub pool-is_fd_idle_alive-poll-ret-requires-clause-buffer_1_form {𝓁} :
+    pool-is_fd_idle_alive-poll-ret-requires-clause-buffer_1_form-goal {𝓁}
+pool-is_fd_idle_alive-poll-ret-requires-clause-buffer_1_form _ =
     next_entry no_entries
 
 pub ruleset default_tactic = (

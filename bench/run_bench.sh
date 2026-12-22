@@ -58,6 +58,9 @@ RATTLE_INC_RELEASE_MS="null"
 OUT_PATH="${SCRIPT_DIR}/results.json"
 DRY_RUN=0
 TOOL="rsloadgen"
+BASELINE_JSON=""
+MAX_REGRESS_PCT="1.0"
+MAX_IDLE_RSS_BYTES="2097152"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -88,6 +91,9 @@ while [[ $# -gt 0 ]]; do
     --rattle-inc-debug-ms) RATTLE_INC_DEBUG_MS="$2"; shift 2 ;;
     --rattle-inc-release-ms) RATTLE_INC_RELEASE_MS="$2"; shift 2 ;;
     --tool) TOOL="$2"; shift 2 ;;
+    --baseline) BASELINE_JSON="$2"; shift 2 ;;
+    --max-regress-pct) MAX_REGRESS_PCT="$2"; shift 2 ;;
+    --max-idle-rss-bytes) MAX_IDLE_RSS_BYTES="$2"; shift 2 ;;
     --out) OUT_PATH="$2"; shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
     -h|--help) sed -n '2,28p' "$0"; exit 0 ;;
@@ -354,11 +360,11 @@ stop_server() {
 }
 
 pg_idx_scan() {
-  psql "$DB_URL" -tAc "SELECT pg_stat_force_next_flush(); SELECT COALESCE(idx_scan, 0) FROM pg_stat_user_tables WHERE relname = 'urls';" | tail -n1 | tr -d '[:space:]'
+  psql "$DB_URL" -v ON_ERROR_STOP=1 -tAc "SELECT pg_stat_force_next_flush(); SELECT COALESCE(idx_scan, 0) FROM pg_stat_user_tables WHERE relname = 'urls';" | tail -n1 | tr -d '[:space:]'
 }
 
 pg_seq_last() {
-  psql "$DB_URL" -tAc "SELECT last_value FROM urls_id_seq;" | tr -d '[:space:]'
+  psql "$DB_URL" -v ON_ERROR_STOP=1 -tAc "SELECT last_value FROM urls_id_seq;" | tr -d '[:space:]'
 }
 
 parse_wrk_json() {
@@ -804,4 +810,64 @@ doc = {
 out_path.parent.mkdir(parents=True, exist_ok=True)
 out_path.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
 print(f"[bench] Wrote {out_path} ({len(results)} rows, status=complete)")
+PY
+
+# Strict audit-json, zero-error, and baseline regression guard (<= max_regress_pct, idle RSS cap).
+python3 - "$OUT_PATH" "$AUDIT_JSON" "$BASELINE_JSON" "$MAX_REGRESS_PCT" "$MAX_IDLE_RSS_BYTES" <<'PY'
+import json, sys
+from pathlib import Path
+
+out_path = Path(sys.argv[1])
+audit_s, baseline_s, max_reg_s, max_rss_s = sys.argv[2:]
+max_reg_pct = float(max_reg_s)
+max_idle_rss = int(max_rss_s)
+doc = json.loads(out_path.read_text(encoding="utf-8"))
+failures = []
+
+if audit_s:
+    audit = json.loads(Path(audit_s).read_text(encoding="utf-8"))
+    if audit.get("audit_status") != "PASS":
+        failures.append(f"audit_status={audit.get('audit_status')!r} != 'PASS'")
+    for k in ("error_count", "axioms_count", "ffi_axioms", "unproved_items"):
+        if (audit.get(k) or 0) != 0:
+            failures.append(f"audit {k}={audit.get(k)} != 0")
+
+for row in doc.get("results", []):
+    sc = row["scenario"] + ("_pipe" if row.get("pipelined") else "")
+    for eng in ("rust", "rattle", "rattle_wp"):
+        if eng in row and row[eng] and (row[eng].get("errors") or 0) > 0:
+            failures.append(f"{eng} cores={row['cores']} {sc} had {row[eng]['errors']} errors")
+
+if max_idle_rss > 0:
+    rat_rss = doc.get("engines", {}).get("rattle", {}).get("rss_idle_bytes") or 0
+    if rat_rss > max_idle_rss:
+        failures.append(f"rattle rss_idle_bytes={rat_rss} > max_idle_rss_bytes={max_idle_rss}")
+
+if baseline_s:
+    base = json.loads(Path(baseline_s).read_text(encoding="utf-8"))
+    base_map = {
+        (r["cores"], r["scenario"], bool(r.get("pipelined"))): r
+        for r in base.get("results", [])
+    }
+    guarded = {"hot_302", "invalid_404", "create_dup"}
+    for row in doc.get("results", []):
+        if row["scenario"] not in guarded or row.get("pipelined"):
+            continue
+        key = (row["cores"], row["scenario"], False)
+        b_row = base_map.get(key)
+        if not b_row or "rattle" not in b_row or "rattle" not in row:
+            continue
+        b_rps = (b_row["rattle"].get("rps") or {}).get("median") or 0.0
+        c_rps = (row["rattle"].get("rps") or {}).get("median") or 0.0
+        if b_rps > 0:
+            drop_pct = ((b_rps - c_rps) / b_rps) * 100.0
+            if drop_pct > max_reg_pct:
+                failures.append(
+                    f"regression cores={row['cores']} {row['scenario']}: {c_rps:.1f} vs baseline {b_rps:.1f} (-{drop_pct:.2f}% > {max_reg_pct:.2f}%)"
+                )
+
+if failures:
+    print("[bench][FAIL] Guards failed:\n  - " + "\n  - ".join(failures), file=sys.stderr)
+    raise SystemExit(1)
+print("[bench][PASS] Zero errors, audit green, idle RSS & regression guards passed.")
 PY

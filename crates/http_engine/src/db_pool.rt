@@ -1,13 +1,16 @@
 // Copyright 2026 url-shortener-rattle
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 
 //! Bounded DB / slow-path offload worker pool for `crates/http_engine`.
 //!
 //! Keeps `epoll` worker threads strictly non-blocking on hot hits while running
-//! up to `min(max(db_max_connections, 1), 32)` PostgreSQL queries in parallel:
+//! up to `min(max(db_max_connections, 1), 64)` PostgreSQL queries in parallel:
 //! - Hot `GET /{short_key}` L0/L1 hits & negative hits never touch this pool.
 //! - Cold cache misses, `POST /v1/urls`, and `GET /ready` enqueue a `DbJob`
-//!   tagged with `(worker_id, slot_idx, conn_gen)` and optional matched CORS origin.
+//!   into a fixed-capacity ring buffer (`SubmitOutcome::{Enqueued, Full, Closed}`).
+//! - Expired jobs (`deadline_ns != 0 && now_ns >= deadline_ns`) are dropped before
+//!   acquiring a PG connection.
+//! - On shutdown (`q.closed == true`), workers exit immediately without draining dead work.
 //! - Results return via each worker's lock-minimized `Vec<DbResult>` queue and
 //!   per-worker `eventfd2` wakeup. Stale results (`meta[slot].conn_gen != conn_gen`)
 //!   are discarded cleanly (ABA-safe).
@@ -16,7 +19,7 @@ use core::mem;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
-use cache::{CacheLoadError, CachedLink, CoarseClock, LinkCache, OwnedLookup};
+use cache::{CachedLink, CoarseClock, FlightBegin, FlightOutcome, LinkCache, OwnedLookup};
 use codec::short_key::{RandomKey, encode_short_key_raw};
 use common::{LinkRecord, ValidatedLinkFields};
 use pg_wire::{PgError, PgPool};
@@ -29,7 +32,31 @@ use views::redirect::{RedirectView, build_direct_wire, build_html_wire, render_r
 
 use crate::sys;
 
-pub const MAX_DB_WORKERS: usize = 32;
+pub const MAX_DB_WORKERS: usize = 64;
+pub const DEFAULT_DB_QUEUE_MAX_LEN: usize = 1024;
+
+#[derive(Clone, Copy, Debug, Drop, PartialEq, Eq)]
+pub enum SubmitOutcome {
+    Enqueued,
+    Full,
+    Closed,
+}
+
+#[derive(Clone, Copy, Debug, Drop, PartialEq, Eq)]
+pub enum DbErrorKind {
+    TransientOverload,
+    Timeout,
+    Internal,
+}
+
+#[derive(Clone, Copy, Debug, Drop, PartialEq, Eq)]
+pub struct DbQueueStats {
+    pub depth: usize,
+    pub high_water: usize,
+    pub rejected_full: u64,
+    pub expired_dropped: u64,
+    pub shutdown_discarded: u64,
+}
 
 /// Per-epoll-worker completion mailbox signaled by `eventfd2`.
 #[derive(Clone, Drop)]
@@ -95,6 +122,7 @@ pub struct DbJob {
     pub worker_id: usize,
     pub slot_idx: usize,
     pub conn_gen: u64,
+    pub deadline_ns: u64,
     pub kind: DbJobKind,
 }
 
@@ -125,6 +153,7 @@ pub enum DbResultKind {
         is_head: bool,
         keep_alive: bool,
         cors_origin: Option<Vec<u8>>,
+        kind: DbErrorKind,
     },
     Created {
         short_key: [u8; 15],
@@ -136,6 +165,7 @@ pub enum DbResultKind {
     CreateError {
         keep_alive: bool,
         cors_origin: Option<Vec<u8>>,
+        kind: DbErrorKind,
     },
 }
 
@@ -146,45 +176,128 @@ pub struct DbResult {
     pub kind: DbResultKind,
 }
 
-/// Amortized O(1) FIFO queue backed by `Vec<Option<DbJob>>` + `head` cursor
-/// (zero `Vec::remove(0)` shifts).
+/// Fixed-capacity O(1) bounded FIFO ring buffer backed by `Vec<Option<DbJob>>`.
+/// Never grows past `cap` and never retains spike high-water allocations.
 #[derive(Drop)]
 struct JobQueue {
-    items: Vec<Option<DbJob>>,
+    slots: Vec<Option<DbJob>>,
     head: usize,
+    len: usize,
+    cap: usize,
     closed: bool,
+    high_water: usize,
+    rejected_full: u64,
+    expired_dropped: u64,
+    shutdown_discarded: u64,
 }
 
 impl JobQueue {
-    fn new() -> JobQueue {
+    #[partial]
+    #[never_panics]
+    fn new(max_len: usize) -> JobQueue {
+        let cap = if max_len == 0 { 1 } else { max_len };
+        let mut slots: Vec<Option<DbJob>> = Vec::with_capacity(cap);
+        let mut i = 0;
+        while i < cap {
+            slots.push(None);
+            i += 1;
+        }
         JobQueue {
-            items: Vec::new(),
+            slots,
             head: 0,
+            len: 0,
+            cap,
             closed: false,
+            high_water: 0,
+            rejected_full: 0,
+            expired_dropped: 0,
+            shutdown_discarded: 0,
         }
     }
 
+    #[partial]
+    #[never_panics]
     fn is_empty(&self) -> bool {
-        self.head >= self.items.len()
+        self.len == 0
     }
 
-    fn push_fifo(&mut self, job: DbJob) {
-        self.items.push(Some(job));
-    }
-
-    fn pop_fifo(&mut self) -> Option<DbJob> {
-        if self.head >= self.items.len() {
-            self.items.truncate(0);
+    #[partial]
+    #[never_panics]
+    fn push_fifo(&mut self, job: DbJob) -> SubmitOutcome {
+        if self.closed {
+            return SubmitOutcome::Closed;
+        }
+        if self.len >= self.cap || self.slots.len() < self.cap || self.cap == 0 {
+            self.rejected_full = self.rejected_full.saturating_add(1);
+            return SubmitOutcome::Full;
+        }
+        if self.head >= self.cap {
             self.head = 0;
+        }
+        let rem = self.cap - self.head;
+        let tail = if self.len < rem {
+            self.head + self.len
+        } else {
+            self.len - rem
+        };
+        if tail >= self.slots.len() {
+            self.rejected_full = self.rejected_full.saturating_add(1);
+            return SubmitOutcome::Full;
+        }
+        self.slots[tail] = Some(job);
+        self.len += 1;
+        if self.len > self.high_water {
+            self.high_water = self.len;
+        }
+        SubmitOutcome::Enqueued
+    }
+
+    #[partial]
+    #[never_panics]
+    fn pop_fifo(&mut self) -> Option<DbJob> {
+        if self.len == 0 || self.cap == 0 || self.head >= self.slots.len() {
             return None;
         }
-        let job = mem::replace(&mut self.items[self.head], None);
-        self.head += 1;
-        if self.head >= self.items.len() {
-            self.items.truncate(0);
-            self.head = 0;
-        }
+        let job = mem::replace(&mut self.slots[self.head], None);
+        self.head = (self.head + 1) % self.cap;
+        self.len -= 1;
         job
+    }
+
+    #[partial]
+    #[never_panics]
+    fn close_and_discard(&mut self) {
+        self.closed = true;
+        if self.cap == 0 {
+            self.len = 0;
+            self.head = 0;
+            return;
+        }
+        while self.len > 0 {
+            if self.head < self.slots.len() {
+                let _ = mem::replace(&mut self.slots[self.head], None);
+            }
+            if self.head < self.cap - 1 {
+                self.head += 1;
+            } else {
+                self.head = 0;
+            }
+            self.len -= 1;
+            self.shutdown_discarded = self.shutdown_discarded.saturating_add(1);
+        }
+        self.head = 0;
+    }
+
+    #[partial]
+    #[never_panics]
+    fn stats(&self) -> DbQueueStats {
+        DbQueueStats {
+            depth: self.len,
+            high_water: self.high_water,
+            rejected_full: self.rejected_full,
+            expired_dropped: self.expired_dropped,
+            shutdown_discarded: self.shutdown_discarded,
+        }
     }
 }
 
@@ -342,10 +455,33 @@ impl DbExecutor {
         policies: Arc<PagePolicies>,
         done_channels: Vec<DbDoneChannel>,
     ) -> DbExecutorHandle {
+        DbExecutor::start_with_queue_limit(
+            db_max_connections,
+            DEFAULT_DB_QUEUE_MAX_LEN,
+            pg,
+            cache,
+            clock,
+            policies,
+            done_channels,
+        )
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn start_with_queue_limit(
+        db_max_connections: u32,
+        max_queue_len: usize,
+        pg: PgPool,
+        cache: LinkCache,
+        clock: CoarseClock,
+        policies: Arc<PagePolicies>,
+        done_channels: Vec<DbDoneChannel>,
+    ) -> DbExecutorHandle {
         let raw_workers = if db_max_connections == 0 { 1usize } else { db_max_connections as usize };
         let worker_count = if raw_workers <= MAX_DB_WORKERS { raw_workers } else { MAX_DB_WORKERS };
         let shared = Arc::new(SharedDbState {
-            queue: Mutex::new(JobQueue::new()),
+            queue: Mutex::new(JobQueue::new(max_queue_len)),
             cv: Condvar::new(),
             pg,
             cache,
@@ -371,14 +507,21 @@ impl DbExecutor {
     #[partial]
     #[never_panics]
     #[unconfined]
-    pub fn submit(&self, job: DbJob) -> bool {
+    pub fn submit(&self, job: DbJob) -> SubmitOutcome {
         let mut q = self.shared.queue.lock();
-        if q.closed {
-            return false;
+        let outcome = q.push_fifo(job);
+        if outcome == SubmitOutcome::Enqueued {
+            self.shared.cv.notify_one();
         }
-        q.push_fifo(job);
-        self.shared.cv.notify_one();
-        true
+        outcome
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn queue_stats(&self) -> DbQueueStats {
+        let q = self.shared.queue.lock();
+        q.stats()
     }
 }
 
@@ -391,15 +534,59 @@ impl DbExecutorHandle {
     #[partial]
     #[never_panics]
     #[unconfined]
+    pub fn queue_stats(&self) -> DbQueueStats {
+        self.executor.queue_stats()
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
     pub fn stop_and_join(mut self) {
         {
             let mut q = self.executor.shared.queue.lock();
-            q.closed = true;
+            q.close_and_discard();
             self.executor.shared.cv.notify_all();
         }
         while let Some(h) = self.handles.pop() {
             let _ = h.join();
         }
+    }
+}
+
+#[total]
+fn classify_pg_error(err: &PgError) -> DbErrorKind {
+    match *err {
+        PgError::Timeout => DbErrorKind::Timeout,
+        _ => {
+            if err.is_transient_overload() {
+                DbErrorKind::TransientOverload
+            } else {
+                DbErrorKind::Internal
+            }
+        }
+    }
+}
+
+#[total]
+fn expired_job_result(job: DbJobKind) -> DbResultKind {
+    match job {
+        DbJobKind::ReadyPing { is_head, keep_alive, cors_origin } => DbResultKind::Ready {
+            connected: false,
+            is_head,
+            keep_alive,
+            cors_origin,
+        },
+        DbJobKind::ColdMiss { is_head, keep_alive, cors_origin, .. } => DbResultKind::RedirectError {
+            is_head,
+            keep_alive,
+            cors_origin,
+            kind: DbErrorKind::Timeout,
+        },
+        DbJobKind::CreateUrl { keep_alive, cors_origin, .. } => DbResultKind::CreateError {
+            keep_alive,
+            cors_origin,
+            kind: DbErrorKind::Timeout,
+        },
     }
 }
 
@@ -413,7 +600,8 @@ fn run_db_worker(shared: Arc<SharedDbState>) {
             while q.is_empty() && !q.closed {
                 q = shared.cv.wait(q);
             }
-            if q.is_empty() && q.closed {
+            // Exit immediately on shutdown — epoll workers are already joined.
+            if q.closed {
                 None
             } else {
                 q.pop_fifo()
@@ -423,6 +611,18 @@ fn run_db_worker(shared: Arc<SharedDbState>) {
             return;
         };
         if job.worker_id >= shared.done_channels.len() {
+            continue;
+        }
+        if job.deadline_ns != 0 && shared.clock.now_ns() >= job.deadline_ns {
+            {
+                let mut q = shared.queue.lock();
+                q.expired_dropped = q.expired_dropped.saturating_add(1);
+            }
+            shared.done_channels[job.worker_id].push_and_wake(DbResult {
+                slot_idx: job.slot_idx,
+                conn_gen: job.conn_gen,
+                kind: expired_job_result(job.kind),
+            });
             continue;
         }
         let kind = execute_job(&shared, job.kind);
@@ -457,22 +657,9 @@ fn execute_job(shared: &SharedDbState, job: DbJobKind) -> DbResultKind {
             user_agent,
             cors_origin,
         } => {
-            let now_ns = shared.clock.now_ns();
-            let pg = shared.pg.clone();
-            let policies = shared.policies.clone();
-            let res = shared.cache.get_or_load::<PgError, _>(
-                id,
-                random_key,
-                now_ns,
-                move |link_id: i64| -> Result<Option<CachedLink>, PgError> {
-                    let Some(record) = pg.find_active(link_id)? else {
-                        return Ok(None);
-                    };
-                    Ok(compile_link_from_record(&record, policies.as_ref()))
-                },
-            );
-            match res {
-                Ok(OwnedLookup::Hit { entry, expires_at_ns }) => DbResultKind::RedirectHit {
+            let start_ns = shared.clock.now_ns();
+            match shared.cache.singleflight_begin(id, random_key, start_ns) {
+                FlightBegin::Hit { entry, expires_at_ns } => DbResultKind::RedirectHit {
                     id,
                     link: entry,
                     expires_at_ns,
@@ -482,18 +669,82 @@ fn execute_job(shared: &SharedDbState, job: DbJobKind) -> DbResultKind {
                     user_agent,
                     cors_origin,
                 },
-                Ok(OwnedLookup::NotFound) => DbResultKind::RedirectNotFound {
+                FlightBegin::NotFound => DbResultKind::RedirectNotFound {
                     is_head,
                     keep_alive,
                     cors_origin,
                 },
-                Err(CacheLoadError::Leader(_)) | Err(CacheLoadError::LeaderFailed) => {
-                    DbResultKind::RedirectError {
+                FlightBegin::Leader(claim) => match shared.pg.find_active(id) {
+                    Ok(opt_record) => {
+                        let compiled = match opt_record {
+                            Some(ref record) => {
+                                compile_link_from_record(record, shared.policies.as_ref())
+                            }
+                            None => None,
+                        };
+                        // Sample clock AFTER PG query returns so TTL reflects completion time.
+                        let done_ns = shared.clock.now_ns();
+                        match claim.complete(random_key, compiled, done_ns) {
+                            OwnedLookup::Hit { entry, expires_at_ns } => DbResultKind::RedirectHit {
+                                id,
+                                link: entry,
+                                expires_at_ns,
+                                short_key,
+                                is_head,
+                                keep_alive,
+                                user_agent,
+                                cors_origin,
+                            },
+                            OwnedLookup::NotFound => DbResultKind::RedirectNotFound {
+                                is_head,
+                                keep_alive,
+                                cors_origin,
+                            },
+                        }
+                    }
+                    Err(e) => {
+                        claim.fail();
+                        DbResultKind::RedirectError {
+                            is_head,
+                            keep_alive,
+                            cors_origin,
+                            kind: classify_pg_error(&e),
+                        }
+                    }
+                },
+                FlightBegin::Follower(flight) => match flight.wait() {
+                    FlightOutcome::Found { entry, expires_at_ns } => {
+                        if entry.matches_key(random_key) {
+                            DbResultKind::RedirectHit {
+                                id,
+                                link: entry,
+                                expires_at_ns,
+                                short_key,
+                                is_head,
+                                keep_alive,
+                                user_agent,
+                                cors_origin,
+                            }
+                        } else {
+                            DbResultKind::RedirectNotFound {
+                                is_head,
+                                keep_alive,
+                                cors_origin,
+                            }
+                        }
+                    }
+                    FlightOutcome::Missing => DbResultKind::RedirectNotFound {
                         is_head,
                         keep_alive,
                         cors_origin,
-                    }
-                }
+                    },
+                    FlightOutcome::Failed => DbResultKind::RedirectError {
+                        is_head,
+                        keep_alive,
+                        cors_origin,
+                        kind: DbErrorKind::TransientOverload,
+                    },
+                },
             }
         }
         DbJobKind::CreateUrl {
@@ -505,7 +756,11 @@ fn execute_job(shared: &SharedDbState, job: DbJobKind) -> DbResultKind {
         } => match shared.pg.create_or_find(&fields, &hash_hex, &random_key) {
             Ok((identity, created)) => {
                 let Some(encoded) = encode_short_key_raw(identity.id, identity.random_key.as_bytes()) else {
-                    return DbResultKind::CreateError { keep_alive, cors_origin };
+                    return DbResultKind::CreateError {
+                        keep_alive,
+                        cors_origin,
+                        kind: DbErrorKind::Internal,
+                    };
                 };
                 let mut key_buf = [0u8; 15];
                 let eb = encoded.as_bytes();
@@ -532,7 +787,11 @@ fn execute_job(shared: &SharedDbState, job: DbJobKind) -> DbResultKind {
                     cors_origin,
                 }
             }
-            Err(_) => DbResultKind::CreateError { keep_alive, cors_origin },
+            Err(e) => DbResultKind::CreateError {
+                keep_alive,
+                cors_origin,
+                kind: classify_pg_error(&e),
+            },
         },
     }
 }

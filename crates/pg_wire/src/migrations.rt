@@ -1,3 +1,6 @@
+// Copyright 2026 url-shortener-rattle
+// SPDX-License-Identifier: MIT
+
 //! Boot-time invalid-index guard & idempotent fresh-DB schema bootstrap.
 //!
 //! Verified final schema across all 10 PostgreSQL migrations in `url-shortener/migrations/`:
@@ -9,31 +12,44 @@
 //!
 //! Production compatibility:
 //! - NEVER reads, writes, or alters `_sqlx_migrations`.
-//! - Returns immediately with ZERO DDL locks when `urls` and `idx_urls_hashed_value_active_unique` exist.
-//! - Checks legacy `random_key VARCHAR(2)` when `idx_urls_hashed_value_active_unique` is absent.
+//! - Serializes concurrent replica startups with session-level `pg_advisory_lock(7281940211639821)`
+//!   and guaranteed `pg_advisory_unlock` (marks connection unhealthy if unlock fails).
+//! - Sets `lock_timeout = '5s'` and `statement_timeout = '60s'` around DDL, resets afterward.
+//! - Qualifies `pg_class`/`pg_index` checks with `current_schema()` (no `search_path` ambiguity).
+//! - Wraps fresh-DB `CREATE TABLE` + `CREATE UNIQUE INDEX` in `BEGIN` / `COMMIT`, while keeping
+//!   existing-table `CREATE UNIQUE INDEX CONCURRENTLY` strictly outside any transaction.
+//! - Requires direct PostgreSQL or PgBouncer session pooling (never transaction pooling).
 
 use crate::conn::{PgConn, PgError};
 use crate::pool::PgPool;
 use crate::protocol::{decode_row_bool, decode_row_opt_u32, decode_row_two_bools};
 
-static SQL_CHECK_INVALID_INDEX: &str = "SELECT EXISTS (SELECT 1 FROM pg_index WHERE indexrelid = to_regclass('idx_urls_hashed_value_active_unique') AND NOT indisvalid)";
+static SQL_ADVISORY_LOCK: &str = "SELECT pg_advisory_lock(7281940211639821)";
+static SQL_ADVISORY_UNLOCK: &str = "SELECT pg_advisory_unlock(7281940211639821)";
 
-static SQL_CHECK_SCHEMA_EXISTS: &str = "SELECT to_regclass('urls') IS NOT NULL, to_regclass('idx_urls_hashed_value_active_unique') IS NOT NULL";
+static SQL_SET_LOCK_TIMEOUT: &str = "SET lock_timeout = '5s'";
+static SQL_SET_STATEMENT_TIMEOUT: &str = "SET statement_timeout = '60s'";
+static SQL_RESET_TIMEOUTS: &str = "RESET lock_timeout; RESET statement_timeout";
+
+static SQL_CHECK_INVALID_INDEX: &str = "SELECT EXISTS (SELECT 1 FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = current_schema() AND c.relname = 'idx_urls_hashed_value_active_unique' AND NOT i.indisvalid)";
+
+static SQL_CHECK_SCHEMA_EXISTS: &str = "SELECT EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = current_schema() AND c.relname = 'urls' AND c.relkind IN ('r', 'p')), EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = current_schema() AND c.relname = 'idx_urls_hashed_value_active_unique' AND c.relkind = 'i')";
 
 static SQL_CHECK_RANDOM_KEY_LEN: &str = "SELECT character_maximum_length FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'urls' AND column_name = 'random_key'";
 
 static SQL_ALTER_RANDOM_KEY_4: &str = "ALTER TABLE urls ALTER COLUMN random_key TYPE VARCHAR(4)";
 
-static SQL_CREATE_URLS_TABLE: &str = "CREATE TABLE IF NOT EXISTS urls (id BIGSERIAL PRIMARY KEY, random_key VARCHAR(4) NOT NULL, ios_deep_link TEXT, ios_fallback_url TEXT, android_deep_link TEXT, android_fallback_url TEXT, default_fallback_url TEXT NOT NULL, hashed_value TEXT NOT NULL, webhook_url TEXT, og_title VARCHAR(255), og_description TEXT, og_image_url TEXT, is_active BOOLEAN NOT NULL DEFAULT TRUE, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), deleted_at TIMESTAMPTZ)";
-
-static SQL_CREATE_ACTIVE_HASH_INDEX: &str = "CREATE UNIQUE INDEX IF NOT EXISTS idx_urls_hashed_value_active_unique ON urls (hashed_value) WHERE deleted_at IS NULL AND is_active = true";
-
 static SQL_CREATE_ACTIVE_HASH_INDEX_CONCURRENTLY: &str = "CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS idx_urls_hashed_value_active_unique ON urls (hashed_value) WHERE deleted_at IS NULL AND is_active = true";
+
+static SQL_BOOTSTRAP_FRESH_DB: &str = "BEGIN; CREATE TABLE IF NOT EXISTS urls (id BIGSERIAL PRIMARY KEY, random_key VARCHAR(4) NOT NULL, ios_deep_link TEXT, ios_fallback_url TEXT, android_deep_link TEXT, android_fallback_url TEXT, default_fallback_url TEXT NOT NULL, hashed_value TEXT NOT NULL, webhook_url TEXT, og_title VARCHAR(255), og_description TEXT, og_image_url TEXT, is_active BOOLEAN NOT NULL DEFAULT TRUE, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), deleted_at TIMESTAMPTZ); CREATE UNIQUE INDEX IF NOT EXISTS idx_urls_hashed_value_active_unique ON urls (hashed_value) WHERE deleted_at IS NULL AND is_active = true; COMMIT";
 
 #[partial]
 #[never_panics]
 #[unconfined]
-pub fn run_migrations_on_conn(conn: &mut PgConn) -> Result<(), PgError> {
+fn run_migrations_locked(conn: &mut PgConn) -> Result<(), PgError> {
+    conn.exec_static_simple_query(SQL_SET_LOCK_TIMEOUT.as_bytes())?;
+    conn.exec_static_simple_query(SQL_SET_STATEMENT_TIMEOUT.as_bytes())?;
+
     // 1. Guard against an interrupted CONCURRENTLY index build leaving an invalid index.
     let invalid_row = match conn.exec_static_simple_query(SQL_CHECK_INVALID_INDEX.as_bytes())? {
         Some(r) => r,
@@ -62,14 +78,17 @@ pub fn run_migrations_on_conn(conn: &mut PgConn) -> Result<(), PgError> {
         return Ok(());
     }
 
-    // 3. Fresh DB bootstrap matching exact final post-migration state (never touches _sqlx_migrations).
+    // 3. Atomic fresh-DB bootstrap matching exact final post-migration state (never touches _sqlx_migrations).
+    //    Sent as a single compound Simple Query so PostgreSQL runs BEGIN/DDL/COMMIT atomically
+    //    and returns ReadyForQuery('I') on success (or drops the unhealthy connection on error,
+    //    auto-rolling back the transaction and releasing the session advisory lock).
     if !has_table {
-        conn.exec_static_simple_query(SQL_CREATE_URLS_TABLE.as_bytes())?;
-        conn.exec_static_simple_query(SQL_CREATE_ACTIVE_HASH_INDEX.as_bytes())?;
+        conn.exec_static_simple_query(SQL_BOOTSTRAP_FRESH_DB.as_bytes())?;
         return Ok(());
     }
 
     // 4. Existing table missing idx_urls_hashed_value_active_unique: check legacy VARCHAR(2).
+    //    `CONCURRENTLY` MUST run outside any transaction block.
     let rk_row = conn.exec_static_simple_query(SQL_CHECK_RANDOM_KEY_LEN.as_bytes())?;
     if let Some(row) = rk_row {
         if let Some(Some(max_len)) = decode_row_opt_u32(row.as_slice()) {
@@ -80,6 +99,48 @@ pub fn run_migrations_on_conn(conn: &mut PgConn) -> Result<(), PgError> {
     }
     conn.exec_static_simple_query(SQL_CREATE_ACTIVE_HASH_INDEX_CONCURRENTLY.as_bytes())?;
     Ok(())
+}
+
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn run_migrations_on_conn(conn: &mut PgConn) -> Result<(), PgError> {
+    conn.exec_static_simple_query(SQL_ADVISORY_LOCK.as_bytes())?;
+
+    let res = run_migrations_locked(conn);
+
+    if conn.is_healthy() {
+        if conn.exec_static_simple_query(SQL_RESET_TIMEOUTS.as_bytes()).is_err() {
+            conn.mark_unhealthy();
+        }
+    }
+
+    let mut unlock_ok = false;
+    if conn.is_healthy() {
+        match conn.exec_static_simple_query(SQL_ADVISORY_UNLOCK.as_bytes()) {
+            Ok(Some(row)) => {
+                if decode_row_bool(row.as_slice()) == Some(true) {
+                    unlock_ok = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    if !unlock_ok {
+        // Close socket immediately so PostgreSQL releases the session-scoped advisory lock.
+        conn.mark_unhealthy();
+    }
+
+    match res {
+        Ok(()) => {
+            if unlock_ok {
+                Ok(())
+            } else {
+                Err(PgError::Migration("failed to release migration advisory lock"))
+            }
+        }
+        Err(e) => Err(e),
+    }
 }
 
 impl PgPool {

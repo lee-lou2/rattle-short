@@ -1,3 +1,6 @@
+// Copyright 2026 url-shortener-rattle
+// SPDX-License-Identifier: MIT
+
 //! PostgreSQL wire protocol v3 authentication: Cleartext, MD5, and SCRAM-SHA-256.
 //!
 //! Pure validation, attribute parsing, and cryptographic message assembly are `#[total]`
@@ -6,7 +9,7 @@
 //! Security invariants:
 //! - Only `"SCRAM-SHA-256"` is selected; `"SCRAM-SHA-256-PLUS"` is never chosen without TLS.
 //! - Rejects mandatory `m=` extensions, duplicate attributes, empty/invalid Base64 salts,
-//!   non-prefix or equal-length server nonces, and iteration counts outside `1..=1_000_000`.
+//!   non-prefix or equal-length server nonces, and iteration counts outside `1..=100_000`.
 //! - Verifies `SASLFinal` server signature in constant time via `codec::hmac::ct_eq_32`.
 //! - Non-ASCII passwords are not SASLprep-normalized (RFC 4013); ASCII passwords are exact.
 
@@ -29,7 +32,7 @@ pub const AUTH_SASL: u32 = 10;
 pub const AUTH_SASL_CONTINUE: u32 = 11;
 pub const AUTH_SASL_FINAL: u32 = 12;
 
-pub const MAX_SCRAM_ITERS: u32 = 1_000_000;
+pub const MAX_SCRAM_ITERS: u32 = 100_000;
 pub const MAX_SCRAM_SALT_LEN: usize = 256;
 pub const SCRAM_CLIENT_NONCE_LEN: usize = 24;
 pub const SCRAM_PROOF_B64_LEN: usize = 44;
@@ -156,7 +159,7 @@ fn bytes_start_with(haystack: &[u8], prefix: &[u8]) -> bool {
 /// Guarantees:
 /// - `nonce` starts with `client_nonce`, is strictly longer, and has only RFC 5802 nonce bytes.
 /// - `salt` span is non-empty (caller also validates strict Base64 into bounded buffer).
-/// - `1 <= iterations <= MAX_SCRAM_ITERS` (`1_000_000`).
+/// - `1 <= iterations <= MAX_SCRAM_ITERS` (`100_000`).
 /// - Rejects `m=` mandatory extensions, duplicate `r`/`s`/`i`, and malformed `k=v` pairs.
 #[total]
 pub fn parse_scram_server_first(
@@ -308,6 +311,8 @@ pub fn parse_scram_server_final(msg: &[u8]) -> Option<ScramServerFinal>
             sig_start = val_start;
             sig_end = val_end;
             has_v = true;
+        } else if (key < b'a' || key > b'z') && (key < b'A' || key > b'Z') {
+            return None;
         }
         if comma == msg.len() {
             break;

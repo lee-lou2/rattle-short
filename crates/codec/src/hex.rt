@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Zero-allocation lowercase hexadecimal encoder.
 
 pub static HEX_LOWER: [u8; 16] = *b"0123456789abcdef";

@@ -1,29 +1,31 @@
 // Copyright 2026 url-shortener-rattle
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 
 //! Thread-per-core `SO_REUSEPORT` + `epoll` HTTP/1.1 worker loop.
 //!
 //! Hot-path guarantees:
 //! - `WorkerCache` L0 hit: 0 locks, 0 atomics, 0 `Arc` refcount bumps, 0 heap allocs.
+//! - Plain `u64` `LocalMetrics` increments flushed once per `epoll_wait` batch (`Release`).
 //! - Complete RFC 9110 wire response emitted in ONE `std::io::send_message(MSG_NOSIGNAL)`
 //!   syscall splicing a 1s-cached 39-byte `Date: ... \r\n\r\n` buffer onto the
 //!   pre-baked `hit.head_prefix_no_crlf()` (zero extra cache RAM, exact Hyper parity).
 //! - Pipelined batches coalesce into `pipe_tx_buf` and flush in one `sendto(MSG_NOSIGNAL)`.
-//! - Cold misses, `POST /v1/urls`, and `GET /ready` offload to `DbExecutor` and return
-//!   via `done_evfd` with `conn_gen` ABA guards.
+//! - Slowloris-safe phase deadlines + silent idle keep-alive close + `504` on DB timeout.
+//! - Clean `SIGTERM` drain: `eff_ka = keep_alive && !draining` on every response, hard grace cap.
 
 use core::str;
 use std::io::IoSlice;
-use std::net::IpAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use cache::{CachedLink, CoarseClock, FastLookup, LinkCache, WorkerCache};
 use codec::csprng::try_generate_random_key;
 use codec::sha256::dedupe_hash_v2_hex;
-use codec::short_key::{RandomKey, parse_short_key};
-use security::gcra::{RateLimiter, extract_client_key};
+use codec::short_key::parse_short_key;
+use pg_wire::PgPool;
+use security::gcra::{RateLimiter, extract_client_key_with_xff};
 use security::origin_guard::{OriginGuard, is_trusted_peer};
-use security::url_validate::{as_dedupe_fields, validate_link_fields};
+use security::url_validate::{as_dedupe_fields, validate_link_fields_with_self_hosts};
 use security::webhook::WebhookDispatcher;
 use views::csp::PagePolicies;
 use views::json::parse_create_request;
@@ -32,11 +34,21 @@ use crate::addr::decode_peer_ip;
 use crate::conn::{
     ConnMeta, FLAG_CLOSE_AFTER_TX, FLAG_IN_LARGE, FLAG_PENDING_DB, FLAG_POST_GUARDS_PASSED,
     FLAG_SENT_100, INLINE_RX_CAP, LARGE_POOL_INIT_SLOTS, LARGE_POOL_MAX_SLOTS, LARGE_RX_CAP,
-    NO_FD, NO_IDX, NS_PER_SEC, PIPE_TX_CAP, STATE_FREE, STATE_READING, STATE_WRITING, compact_rx,
-    inline_rx_bounds, large_rx_bounds,
+    NO_IDX, NS_PER_SEC, PHASE_BODY, PIPE_TX_CAP, STATE_READING, STATE_WRITING,
+    TX_POOL_MAX_RETAIN_BYTES, TimeoutKind, TimeoutPolicy, compact_rx, inline_rx_bounds,
+    large_rx_bounds,
 };
 use crate::date::epoch_http_date_crlf;
-use crate::db_pool::{DbDoneChannel, DbExecutor, DbJob, DbJobKind, DbResult, DbResultKind};
+use crate::db_pool::{
+    DbDoneChannel, DbErrorKind, DbExecutor, DbJob, DbJobKind, DbResult, DbResultKind,
+    SubmitOutcome,
+};
+use crate::metrics::{
+    CACHE_COLD_MISS, CACHE_L0_HIT, CACHE_L0_NEG, DB_KIND_CREATE, DB_KIND_READY, DB_KIND_REDIRECT,
+    DB_OUT_ERROR, DB_OUT_NOT_FOUND, DB_OUT_OK, DB_OUT_QUEUE_DROPPED, DB_OUT_TIMEOUT, LocalMetrics,
+    MetricsRegistry, ROUTE_CREATE, ROUTE_HEALTH, ROUTE_INDEX, ROUTE_METRICS, ROUTE_OTHER,
+    ROUTE_PROOFS, ROUTE_READY, ROUTE_REDIRECT, ST_200, ST_302, ST_404, ST_500, ST_503,
+};
 use crate::parser::{
     FastGetOutcome, MAX_BODY_BYTES, Method, ParseOutcome, ParsedRequest, Span, parse_request,
     try_parse_fast_get,
@@ -46,13 +58,14 @@ use crate::response::{
     RESP_100_CONTINUE, RESP_200_HEALTH_ENGINE, RESP_200_HEALTH_ENGINE_HEAD_LEN, RESP_200_READY,
     RESP_200_READY_HEAD_LEN, RESP_404, RESP_404_HEAD_LEN, RESP_500, RESP_500_HEAD_LEN,
     RESP_503_READY, RESP_503_READY_HEAD_LEN, RESP_PROOFS_JSON, RESP_PROOFS_JSON_HEAD_LEN,
-    StaticResp, is_header_value_safe, static_error_resp, write_cors_preflight, write_created_body,
-    write_error_body, write_http_json_response,
+    StaticResp, is_header_value_safe, static_405_resp, static_error_resp, write_cors_preflight,
+    write_created_body, write_error_body, write_http_json_response, write_prometheus_response,
 };
 use crate::router::{RouteAction, route_request};
+use crate::server::log_lifecycle;
 use crate::sys::{
     self, EPOLL_BUF_LEN, EPOLLERR, EPOLLHUP, EPOLLIN, EPOLLOUT, EPOLLRDHUP, ERR_EAGAIN,
-    ERR_EINTR,
+    ERR_EINTR, ERR_EMFILE, ERR_ENFILE,
 };
 
 const TAG_LISTENER: u64 = 0;
@@ -62,6 +75,7 @@ const TAG_CONN_BASE: u64 = 3;
 
 const LISTEN_BACKLOG: u32 = 4096;
 const EPOLL_TIMEOUT_MS: u32 = 1000;
+const RL_PRUNE_INTERVAL_SECS: u64 = 60;
 
 /// Immutable runtime configuration shared across all epoll worker threads.
 #[derive(Clone, Drop)]
@@ -71,11 +85,26 @@ pub struct WorkerShared {
     pub max_conns: usize,
     pub quickack_enabled: bool,
     pub log_debug: bool,
+    pub log_json: bool,
+    pub production: bool,
     pub cors_enabled: bool,
     pub cors_allow_any: bool,
+    pub trusted_proxy_depth: u8,
+    pub self_hosts: Arc<Vec<String>>,
+    pub metrics_enabled: bool,
+    pub metrics_token: Option<Arc<Vec<u8>>>,
+    pub expose_proofs_endpoint: bool,
+    pub enable_hsts: bool,
+    pub timeout_policy: TimeoutPolicy,
+    pub shutdown_grace_secs: u64,
+    pub start_sec: u64,
     pub shutdown_fd: u32,
+    pub shutting_down: Arc<AtomicBool>,
+    pub active_workers: Arc<AtomicUsize>,
+    pub metrics: MetricsRegistry,
     pub clock: CoarseClock,
     pub cache: LinkCache,
+    pub pg: PgPool,
     pub policies: Arc<PagePolicies>,
     pub origin_guard: Arc<OriginGuard>,
     pub rate_limiter: Arc<RateLimiter>,
@@ -97,6 +126,7 @@ struct WorkerState {
     done: DbDoneChannel,
     shared: WorkerShared,
     worker_cache: WorkerCache,
+    local_metrics: LocalMetrics,
     meta: Vec<ConnMeta>,
     free_list: Vec<usize>,
     active_count: usize,
@@ -108,11 +138,15 @@ struct WorkerState {
     pipe_tx_buf: Vec<u8>,
     scratch_resp: Vec<u8>,
     scratch_body: Vec<u8>,
+    metrics_buf: Vec<u8>,
     done_batch: Vec<DbResult>,
     date_crlf_crlf: [u8; 39],
     date_hdr: [u8; 37],
     last_date_sec: u64,
     last_sweep_sec: u64,
+    last_prune_sec: u64,
+    accept_paused_until_sec: u64,
+    shutdown_deadline_sec: u64,
     now_ns: u64,
     now_sec: u64,
     next_gen: u64,
@@ -120,8 +154,51 @@ struct WorkerState {
     listen_open: bool,
 }
 
+#[partial]
+#[never_panics]
+#[unconfined]
+fn close_raw_fd(fd: u32) {
+    unsafe { sys::close_fd(fd) };
+}
+
+#[partial]
+#[never_panics]
+#[unconfined]
+fn shutdown_close_raw_fd(fd: u32) {
+    unsafe { sys::shutdown_and_close_fd(fd) };
+}
+
+/// Constant-time-ish ASCII byte slice equality for bearer token verification.
+#[total]
+fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    let mut i = 0;
+    while i < a.len() {
+        diff = diff | (a[i] ^ b[i]);
+        i += 1;
+    }
+    diff == 0
+}
+
+#[total]
+fn route_metric_id(action: RouteAction) -> usize {
+    match action {
+        RouteAction::Redirect { .. } => ROUTE_REDIRECT,
+        RouteAction::CreateUrl => ROUTE_CREATE,
+        RouteAction::Index { .. } => ROUTE_INDEX,
+        RouteAction::Health { .. } => ROUTE_HEALTH,
+        RouteAction::Ready { .. } => ROUTE_READY,
+        RouteAction::Metrics { .. } => ROUTE_METRICS,
+        RouteAction::Proofs { .. } => ROUTE_PROOFS,
+        RouteAction::CorsPreflight | RouteAction::MethodNotAllowed { .. } | RouteAction::NotFound => ROUTE_OTHER,
+    }
+}
+
 /// Runs one thread-per-core `SO_REUSEPORT` + `epoll` event loop until shutdown
-/// completes and all in-flight writes drain.
+/// completes and all in-flight writes drain (bounded by `shutdown_grace_secs`).
 #[partial]
 #[never_panics]
 #[unconfined]
@@ -132,28 +209,29 @@ pub fn run_worker(worker_id: usize, shared: WorkerShared, done: DbDoneChannel) -
         LISTEN_BACKLOG,
     ) {
         Ok(fd) => fd,
-        Err(e) => return errno_to_i32(e),
+        Err(e) => {
+            shared.active_workers.fetch_sub(1, Ordering::AcqRel);
+            sys::signal_shutdown_eventfd(shared.shutdown_fd);
+            return errno_to_i32(e);
+        }
     };
     let epfd = match sys::epoll_create() {
         Ok(fd) => fd,
         Err(e) => {
-            unsafe { sys::close_fd(listen_fd) };
+            close_raw_fd(listen_fd);
+            shared.active_workers.fetch_sub(1, Ordering::AcqRel);
+            sys::signal_shutdown_eventfd(shared.shutdown_fd);
             return errno_to_i32(e);
         }
     };
-    if sys::epoll_add(epfd, listen_fd, EPOLLIN, TAG_LISTENER) < 0 {
-        unsafe { sys::close_fd(epfd) };
-        unsafe { sys::close_fd(listen_fd) };
-        return -1;
-    }
-    if sys::epoll_add(epfd, shared.shutdown_fd, EPOLLIN, TAG_SHUTDOWN) < 0 {
-        unsafe { sys::close_fd(epfd) };
-        unsafe { sys::close_fd(listen_fd) };
-        return -1;
-    }
-    if sys::epoll_add(epfd, done.evfd, EPOLLIN, TAG_DB_DONE) < 0 {
-        unsafe { sys::close_fd(epfd) };
-        unsafe { sys::close_fd(listen_fd) };
+    if sys::epoll_add(epfd, listen_fd, EPOLLIN, TAG_LISTENER) < 0
+        || sys::epoll_add(epfd, shared.shutdown_fd, EPOLLIN, TAG_SHUTDOWN) < 0
+        || sys::epoll_add(epfd, done.evfd, EPOLLIN, TAG_DB_DONE) < 0
+    {
+        close_raw_fd(epfd);
+        close_raw_fd(listen_fd);
+        shared.active_workers.fetch_sub(1, Ordering::AcqRel);
+        sys::signal_shutdown_eventfd(shared.shutdown_fd);
         return -1;
     }
 
@@ -191,6 +269,7 @@ pub fn run_worker(worker_id: usize, shared: WorkerShared, done: DbDoneChannel) -
         done,
         shared,
         worker_cache,
+        local_metrics: LocalMetrics::new(),
         meta,
         free_list,
         active_count: 0,
@@ -202,11 +281,15 @@ pub fn run_worker(worker_id: usize, shared: WorkerShared, done: DbDoneChannel) -
         pipe_tx_buf: Vec::with_capacity(PIPE_TX_CAP),
         scratch_resp: Vec::with_capacity(1024),
         scratch_body: Vec::with_capacity(256),
+        metrics_buf: Vec::with_capacity(4096),
         done_batch: Vec::with_capacity(32),
         date_crlf_crlf,
         date_hdr,
         last_date_sec: now_sec,
         last_sweep_sec: now_sec,
+        last_prune_sec: now_sec,
+        accept_paused_until_sec: 0,
+        shutdown_deadline_sec: 0,
         now_ns,
         now_sec,
         next_gen: 1,
@@ -214,6 +297,7 @@ pub fn run_worker(worker_id: usize, shared: WorkerShared, done: DbDoneChannel) -
         listen_open: true,
     };
 
+    let mut exit_rc: i32 = 0;
     let mut ev_buf = [0u8; EPOLL_BUF_LEN];
     loop {
         let ready = sys::epoll_wait(st.epfd, &mut ev_buf, EPOLL_TIMEOUT_MS);
@@ -241,20 +325,63 @@ pub fn run_worker(worker_id: usize, shared: WorkerShared, done: DbDoneChannel) -
                 ei += 1;
             }
         } else if ready < 0 && ready != ERR_EINTR {
+            exit_rc = errno_to_i32(ready);
+            log_lifecycle(
+                st.shared.log_json,
+                b"error",
+                b"epoll_wait_failed",
+                b"fatal epoll_wait error",
+                Some(if ready < 0 && ready > -1_000_000 { (0i64 - ready as i64) as u64 } else { 0 }),
+            );
             break;
         }
 
         if st.now_sec > st.last_sweep_sec {
             st.last_sweep_sec = st.now_sec;
+            if st.accept_paused_until_sec > 0
+                && st.now_sec >= st.accept_paused_until_sec
+                && st.listen_open
+                && !st.draining
+            {
+                st.accept_paused_until_sec = 0;
+                let _ = sys::epoll_add(st.epfd, st.listen_fd, EPOLLIN, TAG_LISTENER);
+            }
             st.sweep_timeouts();
+            if st.worker_id == 0 && st.now_sec.saturating_sub(st.last_prune_sec) >= RL_PRUNE_INTERVAL_SECS {
+                st.last_prune_sec = st.now_sec;
+                st.shared.rate_limiter.prune_all(st.now_ns);
+            }
         }
-        if st.draining && st.active_count == 0 {
-            break;
+
+        // Batch-publish plain u64 counters ONCE per epoll_wait iteration (0 atomics per req!).
+        st.local_metrics.set_active_conns(st.active_count);
+        st.shared.metrics.flush_worker(st.worker_id, &mut st.local_metrics);
+
+        if st.draining {
+            if st.active_count == 0 {
+                break;
+            }
+            if st.shutdown_deadline_sec > 0 && st.now_sec >= st.shutdown_deadline_sec {
+                log_lifecycle(
+                    st.shared.log_json,
+                    b"warn",
+                    b"drain_timeout",
+                    b"closing remaining active connections",
+                    Some(st.active_count as u64),
+                );
+                break;
+            }
         }
     }
 
     st.cleanup_all();
-    0
+    st.local_metrics.set_active_conns(0);
+    st.shared.metrics.flush_worker(st.worker_id, &mut st.local_metrics);
+    let prev = st.shared.active_workers.fetch_sub(1, Ordering::AcqRel);
+    if exit_rc != 0 && prev <= 1 {
+        sys::signal_shutdown_eventfd(st.shared.shutdown_fd);
+    }
+    exit_rc
 }
 
 #[total]
@@ -326,17 +453,24 @@ impl WorkerState {
     #[partial]
     #[never_panics]
     #[unconfined]
+    fn db_deadline_ns(&self) -> u64 {
+        self.now_ns.saturating_add(self.shared.timeout_policy.req_secs.saturating_mul(NS_PER_SEC))
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
     fn enter_drain_mode(&mut self) {
         if self.draining {
             return;
         }
         self.draining = true;
-        // Remove level-triggered shutdown eventfd immediately so epoll_wait
-        // never busy-spins while draining in-flight WRITING sockets!
+        self.shared.shutting_down.store(true, Ordering::Release);
+        self.shutdown_deadline_sec = self.now_sec.saturating_add(self.shared.shutdown_grace_secs);
         let _ = sys::epoll_del(self.epfd, self.shared.shutdown_fd);
         if self.listen_open {
             let _ = sys::epoll_del(self.epfd, self.listen_fd);
-            unsafe { sys::close_fd(self.listen_fd) };
+            close_raw_fd(self.listen_fd);
             self.listen_open = false;
         }
         let mut s = 0;
@@ -364,6 +498,12 @@ impl WorkerState {
                 if fd_ans == ERR_EINTR {
                     continue;
                 }
+                if fd_ans == ERR_EMFILE || fd_ans == ERR_ENFILE {
+                    // Prevent level-triggered 100% CPU busy-spin on FD exhaustion.
+                    self.local_metrics.inc_accept_drop_emfile();
+                    let _ = sys::epoll_del(self.epfd, self.listen_fd);
+                    self.accept_paused_until_sec = self.now_sec.saturating_add(1);
+                }
                 break;
             }
             if fd_ans > 0xffff_ffff {
@@ -371,20 +511,21 @@ impl WorkerState {
             }
             let fd = fd_ans as u32;
             let Some(slot) = self.free_list.pop() else {
-                unsafe { sys::close_fd(fd) };
+                self.local_metrics.inc_accept_drop_max();
+                close_raw_fd(fd);
                 continue;
             };
             if slot >= self.meta.len() {
-                unsafe { sys::close_fd(fd) };
+                close_raw_fd(fd);
                 continue;
             }
             let Some(tag) = conn_tag(slot) else {
-                unsafe { sys::close_fd(fd) };
+                close_raw_fd(fd);
                 self.free_list.push(slot);
                 continue;
             };
             if sys::epoll_add(self.epfd, fd, EPOLLIN | EPOLLRDHUP, tag) < 0 {
-                unsafe { sys::close_fd(fd) };
+                close_raw_fd(fd);
                 self.free_list.push(slot);
                 continue;
             }
@@ -394,7 +535,13 @@ impl WorkerState {
             if self.next_gen == 0 {
                 self.next_gen = 1;
             }
-            self.meta[slot] = ConnMeta::init_active(fd, conn_gen, peer_ip, self.now_sec);
+            self.meta[slot] = ConnMeta::init_active(
+                fd,
+                conn_gen,
+                peer_ip,
+                self.now_sec,
+                self.shared.timeout_policy,
+            );
             self.active_count = self.active_count.saturating_add(1);
         }
     }
@@ -410,9 +557,8 @@ impl WorkerState {
         if current_slots >= LARGE_POOL_MAX_SLOTS {
             return None;
         }
-        let add = LARGE_RX_CAP;
         let mut i = 0;
-        while i < add {
+        while i < LARGE_RX_CAP {
             self.large_pool.push(0);
             i += 1;
         }
@@ -445,7 +591,12 @@ impl WorkerState {
         }
         let tidx = self.meta[slot].tx_idx;
         if tidx != NO_IDX && (tidx as usize) < self.tx_pool.len() {
-            self.tx_pool[tidx as usize].data.truncate(0);
+            // Release oversized high-water buffers instead of retaining spike RAM forever.
+            if self.tx_pool[tidx as usize].data.capacity() > TX_POOL_MAX_RETAIN_BYTES {
+                self.tx_pool[tidx as usize].data = Vec::new();
+            } else {
+                self.tx_pool[tidx as usize].data.truncate(0);
+            }
             self.tx_pool[tidx as usize].off = 0;
             self.tx_free.push(tidx);
         }
@@ -482,8 +633,8 @@ impl WorkerState {
         self.tx_pool[tidx as usize].data.extend_from_bytes(remaining);
         self.tx_pool[tidx as usize].off = 0;
         self.meta[slot].tx_idx = tidx;
-        self.meta[slot].state = STATE_WRITING;
-        if close_after {
+        self.meta[slot].enter_writing(self.now_sec, self.shared.timeout_policy);
+        if close_after || self.draining {
             self.meta[slot].set_flag(FLAG_CLOSE_AFTER_TX);
         }
         let fd = self.meta[slot].fd;
@@ -491,7 +642,8 @@ impl WorkerState {
             self.close_slot(slot);
             return;
         };
-        if sys::epoll_mod(self.epfd, fd, EPOLLIN | EPOLLOUT | EPOLLRDHUP, tag) < 0 {
+        // Arm EPOLLOUT | EPOLLRDHUP ONLY (no EPOLLIN busy-wakeups during backpressure).
+        if sys::epoll_mod(self.epfd, fd, EPOLLOUT | EPOLLRDHUP, tag) < 0 {
             self.close_slot(slot);
         }
     }
@@ -505,7 +657,7 @@ impl WorkerState {
         }
         let fd = self.meta[slot].fd;
         let _ = sys::epoll_del(self.epfd, fd);
-        unsafe { sys::shutdown_and_close_fd(fd) };
+        shutdown_close_raw_fd(fd);
         self.release_large_buf(slot);
         self.release_tx_buf(slot);
         if slot >= self.meta.len() {
@@ -513,7 +665,6 @@ impl WorkerState {
         }
         let next_gen = self.meta[slot].conn_gen.wrapping_add(1);
         self.meta[slot] = ConnMeta::empty();
-        // Bump conn_gen even when free so late DB completions never match recycled slots.
         self.meta[slot].conn_gen = if next_gen == 0 { 1 } else { next_gen };
         self.free_list.push(slot);
         if self.active_count > 0 {
@@ -525,13 +676,28 @@ impl WorkerState {
     #[never_panics]
     #[unconfined]
     fn sweep_timeouts(&mut self) {
+        if self.active_count == 0 {
+            return;
+        }
+        let policy = self.shared.timeout_policy;
         let mut s = 0;
         while s < self.meta.len() {
-            if self.meta[s].is_timed_out(self.now_sec) {
-                if self.meta[s].state == STATE_READING && !self.meta[s].has_flag(FLAG_PENDING_DB) {
-                    let fd = self.meta[s].fd;
-                    let resp_408 = static_error_resp(408);
-                    let _ = self.try_send_static(s, fd, resp_408, false, None);
+            let kind = self.meta[s].timeout_kind(self.now_sec, policy);
+            if kind != TimeoutKind::None {
+                match kind {
+                    TimeoutKind::SilentClose => {}
+                    TimeoutKind::Send408 => {
+                        let fd = self.meta[s].fd;
+                        self.local_metrics.inc_req(ROUTE_OTHER, 408);
+                        let _ = self.try_send_static(s, fd, static_error_resp(408), false, None);
+                    }
+                    TimeoutKind::Send504 => {
+                        let fd = self.meta[s].fd;
+                        self.local_metrics.inc_req(ROUTE_OTHER, 504);
+                        self.local_metrics.inc_db(DB_KIND_REDIRECT, DB_OUT_TIMEOUT);
+                        let _ = self.try_send_static(s, fd, static_error_resp(504), false, None);
+                    }
+                    TimeoutKind::None => {}
                 }
                 self.close_slot(s);
             }
@@ -552,10 +718,10 @@ impl WorkerState {
         }
         if self.listen_open {
             let _ = sys::epoll_del(self.epfd, self.listen_fd);
-            unsafe { sys::close_fd(self.listen_fd) };
+            close_raw_fd(self.listen_fd);
             self.listen_open = false;
         }
-        unsafe { sys::close_fd(self.epfd) };
+        close_raw_fd(self.epfd);
     }
 
     #[partial]
@@ -565,7 +731,7 @@ impl WorkerState {
         if slot >= self.meta.len() || !self.meta[slot].is_active() {
             return;
         }
-        if (events & (EPOLLERR | EPOLLHUP)) != 0 {
+        if (events & EPOLLERR) != 0 {
             self.close_slot(slot);
             return;
         }
@@ -575,11 +741,19 @@ impl WorkerState {
                 return;
             }
         }
-        if (events & EPOLLIN) != 0 && self.meta[slot].state == STATE_READING && !self.meta[slot].has_flag(FLAG_PENDING_DB) {
+        // Drain EPOLLIN before handling EPOLLHUP/EPOLLRDHUP so final requests are not lost.
+        if (events & EPOLLIN) != 0
+            && self.meta[slot].state == STATE_READING
+            && !self.meta[slot].has_flag(FLAG_PENDING_DB)
+        {
             self.read_and_process(slot);
             if slot >= self.meta.len() || !self.meta[slot].is_active() {
                 return;
             }
+        }
+        if (events & EPOLLHUP) != 0 && !self.meta[slot].has_flag(FLAG_PENDING_DB) {
+            self.close_slot(slot);
+            return;
         }
         if (events & EPOLLRDHUP) != 0
             && self.meta[slot].state == STATE_READING
@@ -593,16 +767,32 @@ impl WorkerState {
     #[partial]
     #[never_panics]
     #[unconfined]
+    fn finish_writing_to_reading(&mut self, slot: usize, fd: u32) {
+        if slot >= self.meta.len() {
+            return;
+        }
+        self.meta[slot].state = STATE_READING;
+        if self.meta[slot].unread_len() == 0 {
+            self.meta[slot].enter_idle(self.now_sec, self.shared.timeout_policy);
+        }
+        if let Some(tag) = conn_tag(slot) {
+            let _ = sys::epoll_mod(self.epfd, fd, EPOLLIN | EPOLLRDHUP, tag);
+        }
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
     fn flush_pending_tx(&mut self, slot: usize) {
         if slot >= self.meta.len() {
             return;
         }
+        let fd = self.meta[slot].fd;
         let tidx = self.meta[slot].tx_idx;
         if tidx == NO_IDX || (tidx as usize) >= self.tx_pool.len() {
-            self.meta[slot].state = STATE_READING;
+            self.finish_writing_to_reading(slot, fd);
             return;
         }
-        let fd = self.meta[slot].fd;
         let off = self.tx_pool[tidx as usize].off;
         let total = self.tx_pool[tidx as usize].data.len();
         if off >= total {
@@ -611,10 +801,7 @@ impl WorkerState {
             if close_after || self.draining {
                 self.close_slot(slot);
             } else if slot < self.meta.len() {
-                self.meta[slot].state = STATE_READING;
-                if let Some(tag) = conn_tag(slot) {
-                    let _ = sys::epoll_mod(self.epfd, fd, EPOLLIN | EPOLLRDHUP, tag);
-                }
+                self.finish_writing_to_reading(slot, fd);
             }
             return;
         }
@@ -629,10 +816,7 @@ impl WorkerState {
                 if close_after || self.draining {
                     self.close_slot(slot);
                 } else if slot < self.meta.len() {
-                    self.meta[slot].state = STATE_READING;
-                    if let Some(tag) = conn_tag(slot) {
-                        let _ = sys::epoll_mod(self.epfd, fd, EPOLLIN | EPOLLRDHUP, tag);
-                    }
+                    self.finish_writing_to_reading(slot, fd);
                 }
             }
         } else if sent == ERR_EAGAIN || sent == ERR_EINTR {
@@ -660,7 +844,9 @@ impl WorkerState {
                 return;
             };
             if cur_len >= LARGE_RX_CAP {
-                let _ = self.try_send_static(slot, fd, static_error_resp(431), false, None);
+                let status: u16 = if self.meta[slot].phase == PHASE_BODY { 413 } else { 431 };
+                self.local_metrics.inc_req(ROUTE_OTHER, status);
+                let _ = self.try_send_static(slot, fd, static_error_resp(status), false, None);
                 self.close_slot(slot);
                 return;
             }
@@ -674,9 +860,10 @@ impl WorkerState {
                 return;
             };
             if cur_len >= INLINE_RX_CAP {
-                // Header/body exceeded 2 KiB inline slot: promote to 48 KiB large pool.
                 if !self.promote_to_large(slot) {
-                    let _ = self.try_send_static(slot, fd, static_error_resp(431), false, None);
+                    self.local_metrics.inc_large_pool_exhausted();
+                    self.local_metrics.inc_req(ROUTE_OTHER, 503);
+                    let _ = self.try_send_static(slot, fd, static_error_resp(503), false, None);
                     self.close_slot(slot);
                     return;
                 }
@@ -704,7 +891,8 @@ impl WorkerState {
             return;
         }
         self.meta[slot].rx_len = cur_len.saturating_add(n as usize);
-        self.meta[slot].refresh_deadline(self.now_sec);
+        // Slowloris fix: ONLY starts header timer when transitioning out of PHASE_IDLE.
+        self.meta[slot].begin_header_read_if_idle(self.now_sec, self.shared.timeout_policy);
 
         self.process_buffered_requests(slot);
     }
@@ -763,7 +951,6 @@ impl WorkerState {
         true
     }
 
-    /// Processes one or more complete (possibly pipelined) HTTP/1.1 requests in `slot`.
     #[partial]
     #[never_panics]
     #[unconfined]
@@ -789,6 +976,7 @@ impl WorkerState {
             if off >= len {
                 self.meta[slot].rx_off = 0;
                 self.meta[slot].rx_len = 0;
+                self.meta[slot].enter_idle(self.now_sec, self.shared.timeout_policy);
                 break;
             }
             let in_large = self.meta[slot].has_flag(FLAG_IN_LARGE);
@@ -811,9 +999,6 @@ impl WorkerState {
                 return;
             };
 
-            // Fast-path check for zero-CORS `GET /{short_key} HTTP/1.1`.
-            // When CORS is enabled, route through `handle_redirect_full` so `ACAO`/`Vary`
-            // headers match Tower CORS semantics on every response.
             let fast = if !self.shared.cors_enabled {
                 let opt_slice = if in_large {
                     subslice(self.large_pool.as_slice(), req_base, avail)
@@ -831,10 +1016,11 @@ impl WorkerState {
 
             match fast {
                 FastGetOutcome::Hit { key_start, key_len, consumed, keep_alive, has_ua, ua } => {
-                    let will_have_more = off.saturating_add(consumed) < len;
+                    let eff_ka = keep_alive && !self.draining;
+                    let will_have_more = eff_ka && off.saturating_add(consumed) < len;
                     let use_pipe = will_have_more || pipelined_count > 0;
                     let handled = self.handle_fast_get(
-                        slot, fd, in_large, req_base, avail, key_start, key_len, keep_alive, has_ua, ua, use_pipe,
+                        slot, fd, in_large, req_base, avail, key_start, key_len, eff_ka, has_ua, ua, use_pipe,
                     );
                     if slot >= self.meta.len() {
                         return;
@@ -842,7 +1028,7 @@ impl WorkerState {
                     self.meta[slot].advance_rx(consumed);
                     self.meta[slot].clear_flag(FLAG_SENT_100);
                     self.meta[slot].clear_flag(FLAG_POST_GUARDS_PASSED);
-                    if !keep_alive {
+                    if !eff_ka && !self.meta[slot].has_flag(FLAG_PENDING_DB) {
                         force_close = true;
                         break;
                     }
@@ -864,6 +1050,7 @@ impl WorkerState {
                     if slot >= self.meta.len() || !self.meta[slot].is_active() {
                         return;
                     }
+                    self.local_metrics.inc_req(ROUTE_OTHER, code);
                     let _ = self.try_send_static(slot, fd, static_error_resp(code), false, None);
                     self.close_slot(slot);
                     return;
@@ -871,7 +1058,6 @@ impl WorkerState {
                 FastGetOutcome::Miss => {}
             }
 
-            // Full parser path (`POST /v1/urls`, `GET /`, `/health`, `/ready`, `OPTIONS`, `HEAD`, `405`, `404`, multi-CORS).
             let parsed = {
                 let opt_slice = if in_large {
                     subslice(self.large_pool.as_slice(), req_base, avail)
@@ -891,7 +1077,13 @@ impl WorkerState {
                         sys::set_quickack(fd);
                     }
                     if avail >= cap && !in_large {
-                        let _ = self.promote_to_large(slot);
+                        if !self.promote_to_large(slot) {
+                            self.local_metrics.inc_large_pool_exhausted();
+                            self.local_metrics.inc_req(ROUTE_OTHER, 503);
+                            let _ = self.try_send_static(slot, fd, static_error_resp(503), false, None);
+                            self.close_slot(slot);
+                            return;
+                        }
                     }
                     break;
                 }
@@ -900,6 +1092,7 @@ impl WorkerState {
                     if slot >= self.meta.len() || !self.meta[slot].is_active() {
                         return;
                     }
+                    self.local_metrics.inc_req(ROUTE_OTHER, code);
                     let _ = self.try_send_static(slot, fd, static_error_resp(code), false, None);
                     self.close_slot(slot);
                     return;
@@ -909,22 +1102,37 @@ impl WorkerState {
                     if slot >= self.meta.len() || !self.meta[slot].is_active() {
                         return;
                     }
-                    // Early guard check on incomplete POST /v1/urls: reject 403/429 BEFORE buffering body!
-                    let early = self.handle_early_headers(slot, fd, in_large, req_base, avail, &req);
-                    if !early || slot >= self.meta.len() {
+                    let is_create = self.handle_early_headers(slot, fd, in_large, req_base, avail, &req);
+                    let Some(may_continue) = is_create else {
+                        return;
+                    };
+                    if slot >= self.meta.len() {
                         return;
                     }
-                    if req.method == Method::Post
+                    self.meta[slot].enter_body_read(self.now_sec, self.shared.timeout_policy);
+                    if may_continue
+                        && req.method == Method::Post
+                        && req.http_minor == 1
                         && req.expect_100
                         && req.content_length <= MAX_BODY_BYTES
                         && !self.meta[slot].has_flag(FLAG_SENT_100)
                     {
-                        let _ = sys::send_nosignal(fd, RESP_100_CONTINUE);
-                        self.meta[slot].set_flag(FLAG_SENT_100);
+                        let n100 = sys::send_nosignal(fd, RESP_100_CONTINUE);
+                        if n100 == RESP_100_CONTINUE.len() as isize {
+                            self.meta[slot].set_flag(FLAG_SENT_100);
+                        } else if n100 == ERR_EAGAIN || n100 == ERR_EINTR {
+                            self.queue_pending_tx(slot, RESP_100_CONTINUE, false);
+                            return;
+                        } else {
+                            self.close_slot(slot);
+                            return;
+                        }
                     }
                     if req.total_len > cap && !in_large {
                         if !self.promote_to_large(slot) {
-                            let _ = self.try_send_static(slot, fd, static_error_resp(413), false, None);
+                            self.local_metrics.inc_large_pool_exhausted();
+                            self.local_metrics.inc_req(ROUTE_OTHER, 503);
+                            let _ = self.try_send_static(slot, fd, static_error_resp(503), false, None);
                             self.close_slot(slot);
                             return;
                         }
@@ -939,8 +1147,8 @@ impl WorkerState {
                     if slot >= self.meta.len() || !self.meta[slot].is_active() {
                         return;
                     }
-                    let keep_alive = req.keep_alive;
-                    self.handle_complete_request(slot, fd, in_large, req_base, avail, &req);
+                    let eff_ka = req.keep_alive && !self.draining;
+                    self.handle_complete_request(slot, fd, in_large, req_base, avail, &req, eff_ka);
                     if slot >= self.meta.len() {
                         return;
                     }
@@ -953,8 +1161,11 @@ impl WorkerState {
                     if slot >= self.meta.len() {
                         return;
                     }
-                    if !keep_alive && !self.meta[slot].has_flag(FLAG_PENDING_DB) {
+                    if !eff_ka && !self.meta[slot].has_flag(FLAG_PENDING_DB) {
                         force_close = true;
+                        break;
+                    }
+                    if self.draining {
                         break;
                     }
                 }
@@ -962,10 +1173,14 @@ impl WorkerState {
         }
 
         self.flush_pipe_if_any(slot, fd);
-        if force_close && slot < self.meta.len() && self.meta[slot].is_active() && self.meta[slot].state != STATE_WRITING {
+        if force_close
+            && slot < self.meta.len()
+            && self.meta[slot].is_active()
+            && self.meta[slot].state != STATE_WRITING
+            && !self.meta[slot].has_flag(FLAG_PENDING_DB)
+        {
             self.close_slot(slot);
         }
-        // Compact remaining unread tail to offset 0 so next read has full room.
         if slot < self.meta.len() && self.meta[slot].is_active() && self.meta[slot].rx_off > 0 && self.meta[slot].rx_len > 0 {
             let off = self.meta[slot].rx_off;
             let len = self.meta[slot].rx_len;
@@ -993,6 +1208,7 @@ impl WorkerState {
         }
     }
 
+    /// Flushes `pipe_tx_buf` with ZERO intermediate `to_vec()` copy.
     #[partial]
     #[never_panics]
     #[unconfined]
@@ -1005,9 +1221,10 @@ impl WorkerState {
         let total = self.pipe_tx_buf.len();
         if sent < 0 {
             if sent == ERR_EAGAIN || sent == ERR_EINTR {
-                let copy = self.pipe_tx_buf.as_slice().to_vec();
-                self.pipe_tx_buf.truncate(0);
-                self.queue_pending_tx(slot, copy.as_slice(), false);
+                let mut buf = core::mem::replace(&mut self.pipe_tx_buf, Vec::new());
+                self.queue_pending_tx(slot, buf.as_slice(), self.draining);
+                buf.truncate(0);
+                self.pipe_tx_buf = buf;
             } else {
                 self.pipe_tx_buf.truncate(0);
                 self.close_slot(slot);
@@ -1016,16 +1233,70 @@ impl WorkerState {
         }
         let written = sent as usize;
         if written < total {
-            let rem = self.pipe_tx_buf.as_slice().split_at(written).1.to_vec();
-            self.pipe_tx_buf.truncate(0);
-            self.queue_pending_tx(slot, rem.as_slice(), false);
+            let mut buf = core::mem::replace(&mut self.pipe_tx_buf, Vec::new());
+            self.queue_pending_tx(slot, buf.as_slice().split_at(written).1, self.draining);
+            buf.truncate(0);
+            self.pipe_tx_buf = buf;
         } else {
             self.pipe_tx_buf.truncate(0);
         }
     }
 
-    /// Returns `true` if handled synchronously (eligible for pipelining continue),
-    /// or `false` if offloaded to DB pool or queued into pending TX.
+    /// Zero-copy send from `self.scratch_resp` (copies ONLY unwritten tail on `-EAGAIN`).
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn send_scratch_resp(&mut self, slot: usize, fd: u32, close_after: bool) -> bool {
+        let sent = sys::send_nosignal(fd, self.scratch_resp.as_slice());
+        let total = self.scratch_resp.len();
+        if sent >= 0 && (sent as usize) >= total {
+            return true;
+        }
+        if sent < 0 && sent != ERR_EAGAIN && sent != ERR_EINTR {
+            self.close_slot(slot);
+            return false;
+        }
+        let written = if sent > 0 { sent as usize } else { 0 };
+        let mut buf = core::mem::replace(&mut self.scratch_resp, Vec::new());
+        self.queue_pending_tx(slot, buf.as_slice().split_at(written).1, close_after);
+        buf.truncate(0);
+        self.scratch_resp = buf;
+        false
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn submit_db_job(&mut self, slot: usize, fd: u32, kind_metric: usize, job: DbJob, eff_ka: bool, cors_ref: Option<&[u8]>) -> bool {
+        match self.shared.db_exec.submit(job) {
+            SubmitOutcome::Enqueued => {
+                if slot < self.meta.len() {
+                    self.meta[slot].enter_pending_db(self.now_sec, self.shared.timeout_policy);
+                }
+                true
+            }
+            SubmitOutcome::Full | SubmitOutcome::Closed => {
+                self.local_metrics.inc_db(kind_metric, DB_OUT_QUEUE_DROPPED);
+                let route = if kind_metric == DB_KIND_CREATE {
+                    ROUTE_CREATE
+                } else if kind_metric == DB_KIND_READY {
+                    ROUTE_READY
+                } else {
+                    ROUTE_REDIRECT
+                };
+                self.local_metrics.inc_req_bucket(route, ST_503);
+                if kind_metric == DB_KIND_READY {
+                    let prefix = RESP_503_READY.split_at(RESP_503_READY_HEAD_LEN - 2).0;
+                    let body = RESP_503_READY.split_at(RESP_503_READY_HEAD_LEN).1;
+                    let _ = self.try_send_prebaked(slot, fd, prefix, body, false, eff_ka, cors_ref);
+                } else {
+                    let _ = self.try_send_static(slot, fd, static_error_resp(503), eff_ka, cors_ref);
+                }
+                false
+            }
+        }
+    }
+
     #[partial]
     #[never_panics]
     #[unconfined]
@@ -1050,12 +1321,15 @@ impl WorkerState {
                 subslice(self.rx_arena.as_slice(), req_base, avail)
             };
             let Some(slice) = opt_slice else {
+                self.local_metrics.inc_req_bucket(ROUTE_REDIRECT, ST_404);
                 return self.emit_static_or_pipe(slot, fd, StaticResp { wire: RESP_404, head_len: RESP_404_HEAD_LEN }, keep_alive, use_pipe);
             };
             let Some(key_slice) = subslice(slice, key_start, key_len) else {
+                self.local_metrics.inc_req_bucket(ROUTE_REDIRECT, ST_404);
                 return self.emit_static_or_pipe(slot, fd, StaticResp { wire: RESP_404, head_len: RESP_404_HEAD_LEN }, keep_alive, use_pipe);
             };
             if key_len > 15 {
+                self.local_metrics.inc_req_bucket(ROUTE_REDIRECT, ST_404);
                 return self.emit_static_or_pipe(slot, fd, StaticResp { wire: RESP_404, head_len: RESP_404_HEAD_LEN }, keep_alive, use_pipe);
             }
             let parsed = parse_short_key(key_slice);
@@ -1065,11 +1339,10 @@ impl WorkerState {
         };
 
         let Some((id, rk)) = key_parsed else {
+            self.local_metrics.inc_req_bucket(ROUTE_REDIRECT, ST_404);
             return self.emit_static_or_pipe(slot, fd, StaticResp { wire: RESP_404, head_len: RESP_404_HEAD_LEN }, keep_alive, use_pipe);
         };
 
-        // Scope `HitRef` borrow of `self.worker_cache` strictly inside this block so
-        // `&mut self` calls on partial write / pipe overflow / cold miss never alias it.
         let outcome = match self.worker_cache.lookup_fast(id, rk, self.now_ns) {
             FastLookup::Hit(hit) => {
                 if let Some(url) = hit.webhook_url() {
@@ -1097,6 +1370,8 @@ impl WorkerState {
                 let prefix = hit.head_prefix_no_crlf();
                 let body = hit.body_bytes();
                 let is_html = hit.is_html();
+                self.local_metrics.inc_cache(CACHE_L0_HIT);
+                self.local_metrics.inc_req_bucket(ROUTE_REDIRECT, if is_html { ST_200 } else { ST_302 });
                 if keep_alive && use_pipe {
                     let needed = prefix.len().saturating_add(39).saturating_add(if is_html { body.len() } else { 0 });
                     if self.pipe_tx_buf.len().saturating_add(needed) > PIPE_TX_CAP {
@@ -1110,7 +1385,6 @@ impl WorkerState {
                         FastSendOutcome::Done
                     }
                 } else if keep_alive {
-                    // Single send_message(MSG_NOSIGNAL) syscall: 0 locks, 0 atomics, 0 copies!
                     let sent = if is_html {
                         let iovs = [
                             IoSlice::new(prefix),
@@ -1180,9 +1454,12 @@ impl WorkerState {
                 self.finish_spliced_send(slot, sent, total, entry.head_prefix_no_crlf(), entry.body_bytes(), is_html, ka, None, false)
             }
             FastSendOutcome::NotFound => {
+                self.local_metrics.inc_cache(CACHE_L0_NEG);
+                self.local_metrics.inc_req_bucket(ROUTE_REDIRECT, ST_404);
                 self.emit_static_or_pipe(slot, fd, StaticResp { wire: RESP_404, head_len: RESP_404_HEAD_LEN }, keep_alive, use_pipe)
             }
             FastSendOutcome::ColdMiss => {
+                self.local_metrics.inc_cache(CACHE_COLD_MISS);
                 self.flush_pipe_if_any(slot, fd);
                 if slot >= self.meta.len() || !self.meta[slot].is_active() {
                     return false;
@@ -1208,6 +1485,7 @@ impl WorkerState {
                     worker_id: self.worker_id,
                     slot_idx: slot,
                     conn_gen: self.meta[slot].conn_gen,
+                    deadline_ns: self.db_deadline_ns(),
                     kind: DbJobKind::ColdMiss {
                         id,
                         random_key: rk,
@@ -1218,13 +1496,7 @@ impl WorkerState {
                         cors_origin: None,
                     },
                 };
-                if self.shared.db_exec.submit(job) {
-                    if slot < self.meta.len() {
-                        self.meta[slot].set_flag(FLAG_PENDING_DB);
-                    }
-                } else {
-                    let _ = self.try_send_static(slot, fd, static_error_resp(500), keep_alive, None);
-                }
+                let _ = self.submit_db_job(slot, fd, DB_KIND_REDIRECT, job, keep_alive, None);
                 false
             }
         }
@@ -1436,8 +1708,8 @@ impl WorkerState {
     }
 
     /// Runs `OriginGuard` (`403`) and `RateLimiter` (`429`) on `POST /v1/urls` as soon
-    /// as headers complete, before waiting for large bodies or `100 Continue`.
-    /// Returns `true` if request may continue buffering body, `false` if already rejected & closed/responded.
+    /// as headers complete. Returns `Some(true)` for `CreateUrl` allowed, `Some(false)`
+    /// for other routes (skip `100 Continue`), or `None` if already rejected.
     #[partial]
     #[never_panics]
     #[unconfined]
@@ -1449,7 +1721,7 @@ impl WorkerState {
         req_base: usize,
         avail: usize,
         req: &ParsedRequest,
-    ) -> bool {
+    ) -> Option<bool> {
         let action = {
             let opt_slice = if in_large {
                 subslice(self.large_pool.as_slice(), req_base, avail)
@@ -1457,39 +1729,41 @@ impl WorkerState {
                 subslice(self.rx_arena.as_slice(), req_base, avail)
             };
             let Some(slice) = opt_slice else {
-                return false;
+                return None;
             };
             let Some(path_end) = req.path.start.checked_add(req.path.len) else {
-                return false;
+                return None;
             };
             if path_end > slice.len() {
-                return false;
+                return None;
             }
             route_request(req.method, slice, req.path, self.shared.cors_enabled)
         };
         if action != RouteAction::CreateUrl {
-            return true;
+            return Some(false);
         }
-        let guard_res = self.eval_post_guards(slot, in_large, req_base, avail, req);
-        match guard_res {
+        match self.eval_post_guards(slot, in_large, req_base, avail, req) {
             PostGuardOutcome::Allow => {
                 if slot < self.meta.len() {
                     self.meta[slot].set_flag(FLAG_POST_GUARDS_PASSED);
                 }
-                true
+                Some(true)
             }
             PostGuardOutcome::Forbidden(cors) => {
                 let c_ref = match &cors { Some(v) => Some(v.as_slice()), None => None };
+                self.local_metrics.inc_req(ROUTE_CREATE, 403);
                 let _ = self.try_send_static(slot, fd, static_error_resp(403), false, c_ref);
                 self.close_slot(slot);
-                false
+                None
             }
             PostGuardOutcome::RateLimited { retry_after, cors } => {
                 let c_ref = match &cors { Some(v) => Some(v.as_slice()), None => None };
                 let vary = match &cors { Some(v) => v.as_slice() != b"*", None => false };
+                self.local_metrics.inc_rate_limited();
+                self.local_metrics.inc_req(ROUTE_CREATE, 429);
                 self.scratch_body.truncate(0);
                 write_error_body(&mut self.scratch_body, b"Too many requests");
-                let ok = write_http_json_response(
+                if write_http_json_response(
                     &mut self.scratch_resp,
                     b"HTTP/1.1 429 Too Many Requests",
                     self.scratch_body.as_slice(),
@@ -1500,12 +1774,14 @@ impl WorkerState {
                     c_ref,
                     vary,
                     self.shared.cors_enabled,
-                );
-                if ok {
-                    let _ = sys::send_nosignal(fd, self.scratch_resp.as_slice());
+                ) {
+                    if self.send_scratch_resp(slot, fd, true) {
+                        self.close_slot(slot);
+                    }
+                } else {
+                    self.close_slot(slot);
                 }
-                self.close_slot(slot);
-                false
+                None
             }
         }
     }
@@ -1533,6 +1809,7 @@ impl WorkerState {
         let site = opt_span_slice(req.has_site, req.site, slice);
         let host = opt_span_slice(req.has_host, req.host, slice);
         let xfp = opt_span_slice(req.has_xfp, req.xfp, slice);
+        let xff = opt_span_slice(req.has_xff && !req.dup_xff, req.xff, slice);
         let cf_ip = opt_span_slice(req.has_cf_ip, req.cf_ip, slice);
         let peer = if slot < self.meta.len() { self.meta[slot].peer_ip } else { None };
         let trusted = match peer {
@@ -1541,7 +1818,6 @@ impl WorkerState {
         };
         let cors = self.select_cors_origin(origin);
 
-        // 1. OriginGuard runs FIRST (403 consumes zero rate-limit tokens!).
         if !self.shared.origin_guard.check(
             false,
             origin,
@@ -1557,12 +1833,56 @@ impl WorkerState {
             return PostGuardOutcome::Forbidden(cors);
         }
 
-        // 2. Per-IP GCRA rate limiter (full nanosecond CLOCK_MONOTONIC_COARSE).
-        let rate_key = extract_client_key(peer, cf_ip, req.dup_cf_ip);
+        let rate_key = extract_client_key_with_xff(
+            peer,
+            cf_ip,
+            req.dup_cf_ip,
+            xff,
+            self.shared.trusted_proxy_depth,
+        );
         if let Err(retry_after) = self.shared.rate_limiter.check_key(rate_key, self.now_ns) {
             return PostGuardOutcome::RateLimited { retry_after, cors };
         }
         PostGuardOutcome::Allow
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn is_metrics_authorized(&self, slot: usize, in_large: bool, req_base: usize, avail: usize, req: &ParsedRequest) -> bool {
+        if !self.shared.metrics_enabled {
+            return false;
+        }
+        if let Some(ref tok) = self.shared.metrics_token {
+            let opt_slice = if in_large {
+                subslice(self.large_pool.as_slice(), req_base, avail)
+            } else {
+                subslice(self.rx_arena.as_slice(), req_base, avail)
+            };
+            let Some(slice) = opt_slice else {
+                return false;
+            };
+            let Some(auth) = opt_span_slice(req.has_auth, req.auth, slice) else {
+                return false;
+            };
+            if auth.len() < 7 {
+                return false;
+            }
+            let prefix = auth.split_at(7).0;
+            if !prefix.eq_ignore_ascii_case(b"Bearer ") {
+                return false;
+            }
+            let supplied = auth.split_at(7).1;
+            return ct_eq_bytes(supplied, tok.as_slice());
+        }
+        if self.shared.production {
+            let peer = if slot < self.meta.len() { self.meta[slot].peer_ip } else { None };
+            return match peer {
+                Some(ip) => is_trusted_peer(ip),
+                None => false,
+            };
+        }
+        true
     }
 
     #[partial]
@@ -1576,6 +1896,7 @@ impl WorkerState {
         req_base: usize,
         avail: usize,
         req: &ParsedRequest,
+        eff_ka: bool,
     ) {
         let (action, cors_owned) = {
             let opt_slice = if in_large {
@@ -1615,37 +1936,96 @@ impl WorkerState {
                     None => if self.shared.cors_allow_any { b"*" } else { b"" },
                 };
                 if origin_bytes.len() == 0 {
-                    let _ = self.try_send_static(slot, fd, static_error_resp(405), req.keep_alive, None);
+                    self.local_metrics.inc_req(ROUTE_OTHER, 403);
+                    let _ = self.try_send_static(slot, fd, static_error_resp(403), eff_ka, None);
                     return;
                 }
-                if write_cors_preflight(&mut self.scratch_resp, origin_bytes, vary, req.keep_alive, Some(&self.date_hdr)) {
-                    let resp_vec = self.scratch_resp.as_slice().to_vec();
-                    let _ = self.send_owned_bytes(slot, fd, resp_vec.as_slice(), !req.keep_alive);
+                self.local_metrics.inc_req_bucket(ROUTE_OTHER, ST_200);
+                if write_cors_preflight(&mut self.scratch_resp, origin_bytes, vary, eff_ka, Some(&self.date_hdr)) {
+                    let _ = self.send_scratch_resp(slot, fd, !eff_ka);
                 }
             }
             RouteAction::Index { is_head } => {
+                self.local_metrics.inc_req_bucket(ROUTE_INDEX, ST_200);
                 let policies = self.shared.policies.clone();
                 let wire = policies.index_wire_response();
                 let hlen = policies.index_head_len;
                 if hlen < 2 || hlen > wire.len() {
-                    let _ = self.try_send_static(slot, fd, static_error_resp(500), req.keep_alive, cors_ref);
+                    let _ = self.try_send_static(slot, fd, static_error_resp(500), eff_ka, cors_ref);
                     return;
                 }
                 let prefix = wire.split_at(hlen - 2).0;
                 let body = wire.split_at(hlen).1;
-                let _ = self.try_send_prebaked(slot, fd, prefix, body, is_head, req.keep_alive, cors_ref);
+                let _ = self.try_send_prebaked(slot, fd, prefix, body, is_head, eff_ka, cors_ref);
             }
             RouteAction::Health { is_head } => {
+                self.local_metrics.inc_req_bucket(ROUTE_HEALTH, ST_200);
                 let prefix = RESP_200_HEALTH_ENGINE.split_at(RESP_200_HEALTH_ENGINE_HEAD_LEN - 2).0;
                 let body = RESP_200_HEALTH_ENGINE.split_at(RESP_200_HEALTH_ENGINE_HEAD_LEN).1;
-                let _ = self.try_send_prebaked(slot, fd, prefix, body, is_head, req.keep_alive, cors_ref);
+                let _ = self.try_send_prebaked(slot, fd, prefix, body, is_head, eff_ka, cors_ref);
+            }
+            RouteAction::Metrics { is_head } => {
+                if !self.shared.metrics_enabled {
+                    self.local_metrics.inc_req_bucket(ROUTE_METRICS, ST_404);
+                    let resp = static_error_resp(404);
+                    let _ = self.try_send_prebaked(slot, fd, resp.wire.split_at(resp.head_len - 2).0, resp.wire.split_at(resp.head_len).1, is_head, eff_ka, cors_ref);
+                    return;
+                }
+                if !self.is_metrics_authorized(slot, in_large, req_base, avail, req) {
+                    self.local_metrics.inc_req(ROUTE_METRICS, 403);
+                    let resp = static_error_resp(403);
+                    let _ = self.try_send_prebaked(slot, fd, resp.wire.split_at(resp.head_len - 2).0, resp.wire.split_at(resp.head_len).1, is_head, eff_ka, cors_ref);
+                    return;
+                }
+                self.local_metrics.inc_req_bucket(ROUTE_METRICS, ST_200);
+                self.shared.metrics.flush_worker(self.worker_id, &mut self.local_metrics);
+                let cache_stats = self.shared.cache.stats();
+                let pg_stats = self.shared.pg.stats();
+                let dbq_stats = self.shared.db_exec.queue_stats();
+                let rl_stats = self.shared.rate_limiter.stats();
+                let wh_stats = self.shared.webhooks.stats();
+                let uptime_secs = self.now_sec.saturating_sub(self.shared.start_sec);
+                let draining = self.draining || self.shared.shutting_down.load(Ordering::Acquire);
+                self.shared.metrics.render_prometheus(
+                    &mut self.metrics_buf,
+                    &cache_stats,
+                    &pg_stats,
+                    &dbq_stats,
+                    &rl_stats,
+                    &wh_stats,
+                    uptime_secs,
+                    draining,
+                );
+                write_prometheus_response(
+                    &mut self.scratch_resp,
+                    self.metrics_buf.as_slice(),
+                    eff_ka,
+                    is_head,
+                    Some(&self.date_hdr),
+                    self.shared.enable_hsts,
+                );
+                let _ = self.send_scratch_resp(slot, fd, !eff_ka);
             }
             RouteAction::Proofs { is_head } => {
+                if !self.shared.expose_proofs_endpoint {
+                    self.local_metrics.inc_req_bucket(ROUTE_PROOFS, ST_404);
+                    let resp = static_error_resp(404);
+                    let _ = self.try_send_prebaked(slot, fd, resp.wire.split_at(resp.head_len - 2).0, resp.wire.split_at(resp.head_len).1, is_head, eff_ka, cors_ref);
+                    return;
+                }
+                self.local_metrics.inc_req_bucket(ROUTE_PROOFS, ST_200);
                 let prefix = RESP_PROOFS_JSON.split_at(RESP_PROOFS_JSON_HEAD_LEN - 2).0;
                 let body = RESP_PROOFS_JSON.split_at(RESP_PROOFS_JSON_HEAD_LEN).1;
-                let _ = self.try_send_prebaked(slot, fd, prefix, body, is_head, req.keep_alive, cors_ref);
+                let _ = self.try_send_prebaked(slot, fd, prefix, body, is_head, eff_ka, cors_ref);
             }
             RouteAction::Ready { is_head } => {
+                if self.draining || self.shared.shutting_down.load(Ordering::Acquire) {
+                    self.local_metrics.inc_req_bucket(ROUTE_READY, ST_503);
+                    let prefix = RESP_503_READY.split_at(RESP_503_READY_HEAD_LEN - 2).0;
+                    let body = RESP_503_READY.split_at(RESP_503_READY_HEAD_LEN).1;
+                    let _ = self.try_send_prebaked(slot, fd, prefix, body, is_head, false, cors_ref);
+                    return;
+                }
                 if slot >= self.meta.len() {
                     return;
                 }
@@ -1653,47 +2033,42 @@ impl WorkerState {
                     worker_id: self.worker_id,
                     slot_idx: slot,
                     conn_gen: self.meta[slot].conn_gen,
+                    deadline_ns: self.db_deadline_ns(),
                     kind: DbJobKind::ReadyPing {
                         is_head,
-                        keep_alive: req.keep_alive,
+                        keep_alive: eff_ka,
                         cors_origin: cors_owned.clone(),
                     },
                 };
-                if self.shared.db_exec.submit(job) {
-                    if slot < self.meta.len() {
-                        self.meta[slot].set_flag(FLAG_PENDING_DB);
-                    }
-                } else {
-                    let prefix = RESP_503_READY.split_at(RESP_503_READY_HEAD_LEN - 2).0;
-                    let body = RESP_503_READY.split_at(RESP_503_READY_HEAD_LEN).1;
-                    let _ = self.try_send_prebaked(slot, fd, prefix, body, is_head, req.keep_alive, cors_ref);
-                }
+                let _ = self.submit_db_job(slot, fd, DB_KIND_READY, job, eff_ka, cors_ref);
             }
             RouteAction::Redirect { key_start, key_len, is_head } => {
-                self.handle_redirect_full(slot, fd, in_large, req_base, avail, key_start, key_len, is_head, req.keep_alive, req.has_ua, req.user_agent, cors_owned);
+                self.handle_redirect_full(slot, fd, in_large, req_base, avail, key_start, key_len, is_head, eff_ka, req.has_ua, req.user_agent, cors_owned);
             }
             RouteAction::CreateUrl => {
                 if slot >= self.meta.len() {
                     return;
                 }
                 if !self.meta[slot].has_flag(FLAG_POST_GUARDS_PASSED) {
-                    let guard = self.eval_post_guards(slot, in_large, req_base, avail, req);
-                    match guard {
+                    match self.eval_post_guards(slot, in_large, req_base, avail, req) {
                         PostGuardOutcome::Forbidden(c) => {
                             let cr = match &c { Some(v) => Some(v.as_slice()), None => None };
-                            let _ = self.try_send_static(slot, fd, static_error_resp(403), req.keep_alive, cr);
+                            self.local_metrics.inc_req(ROUTE_CREATE, 403);
+                            let _ = self.try_send_static(slot, fd, static_error_resp(403), eff_ka, cr);
                             return;
                         }
                         PostGuardOutcome::RateLimited { retry_after, cors } => {
                             let cr = match &cors { Some(v) => Some(v.as_slice()), None => None };
                             let v_orig = match &cors { Some(v) => v.as_slice() != b"*", None => false };
+                            self.local_metrics.inc_rate_limited();
+                            self.local_metrics.inc_req(ROUTE_CREATE, 429);
                             self.scratch_body.truncate(0);
                             write_error_body(&mut self.scratch_body, b"Too many requests");
                             if write_http_json_response(
                                 &mut self.scratch_resp,
                                 b"HTTP/1.1 429 Too Many Requests",
                                 self.scratch_body.as_slice(),
-                                req.keep_alive,
+                                eff_ka,
                                 false,
                                 Some(&self.date_hdr),
                                 Some(retry_after),
@@ -1701,8 +2076,7 @@ impl WorkerState {
                                 v_orig,
                                 self.shared.cors_enabled,
                             ) {
-                                let resp_vec = self.scratch_resp.as_slice().to_vec();
-                                let _ = self.send_owned_bytes(slot, fd, resp_vec.as_slice(), !req.keep_alive);
+                                let _ = self.send_scratch_resp(slot, fd, !eff_ka);
                             }
                             return;
                         }
@@ -1710,7 +2084,8 @@ impl WorkerState {
                     }
                 }
                 if req.content_length > MAX_BODY_BYTES {
-                    let _ = self.try_send_static(slot, fd, static_error_resp(413), req.keep_alive, cors_ref);
+                    self.local_metrics.inc_req(ROUTE_CREATE, 413);
+                    let _ = self.try_send_static(slot, fd, static_error_resp(413), eff_ka, cors_ref);
                     return;
                 }
                 let parse_res = {
@@ -1720,12 +2095,14 @@ impl WorkerState {
                         subslice(self.rx_arena.as_slice(), req_base, avail)
                     };
                     let Some(slice) = opt_slice else {
-                        let _ = self.try_send_static(slot, fd, static_error_resp(400), req.keep_alive, cors_ref);
+                        self.local_metrics.inc_req(ROUTE_CREATE, 400);
+                        let _ = self.try_send_static(slot, fd, static_error_resp(400), eff_ka, cors_ref);
                         return;
                     };
                     let ct = opt_span_slice(req.has_ct && !req.dup_ct, req.content_type, slice);
                     let Some(body) = subslice(slice, req.header_end, req.content_length) else {
-                        let _ = self.try_send_static(slot, fd, static_error_resp(400), req.keep_alive, cors_ref);
+                        self.local_metrics.inc_req(ROUTE_CREATE, 400);
+                        let _ = self.try_send_static(slot, fd, static_error_resp(400), eff_ka, cors_ref);
                         return;
                     };
                     parse_create_request(ct, body)
@@ -1733,20 +2110,27 @@ impl WorkerState {
                 let parsed_fields = match parse_res {
                     Ok(f) => f,
                     Err(err_kind) => {
-                        let _ = self.try_send_static(slot, fd, static_error_resp(err_kind.status_code()), req.keep_alive, cors_ref);
+                        let st = err_kind.status_code();
+                        self.local_metrics.inc_req(ROUTE_CREATE, st);
+                        let _ = self.try_send_static(slot, fd, static_error_resp(st), eff_ka, cors_ref);
                         return;
                     }
                 };
-                let validated = match validate_link_fields(&parsed_fields) {
+                let validated = match validate_link_fields_with_self_hosts(
+                    &parsed_fields,
+                    self.shared.self_hosts.as_slice(),
+                ) {
                     Ok(v) => v,
-                    Err(msg) => {
+                    Err(err) => {
+                        let st = err.status_code();
+                        self.local_metrics.inc_req(ROUTE_CREATE, st);
                         self.scratch_body.truncate(0);
-                        write_error_body(&mut self.scratch_body, msg.as_bytes());
+                        write_error_body(&mut self.scratch_body, err.client_message().as_bytes());
                         if write_http_json_response(
                             &mut self.scratch_resp,
                             b"HTTP/1.1 400 Bad Request",
                             self.scratch_body.as_slice(),
-                            req.keep_alive,
+                            eff_ka,
                             false,
                             Some(&self.date_hdr),
                             None,
@@ -1754,18 +2138,19 @@ impl WorkerState {
                             vary,
                             self.shared.cors_enabled,
                         ) {
-                            let resp_vec = self.scratch_resp.as_slice().to_vec();
-                            let _ = self.send_owned_bytes(slot, fd, resp_vec.as_slice(), !req.keep_alive);
+                            let _ = self.send_scratch_resp(slot, fd, !eff_ka);
                         }
                         return;
                     }
                 };
                 let Some(hash_hex) = dedupe_hash_v2_hex(&as_dedupe_fields(&validated)) else {
-                    let _ = self.try_send_static(slot, fd, static_error_resp(400), req.keep_alive, cors_ref);
+                    self.local_metrics.inc_req(ROUTE_CREATE, 400);
+                    let _ = self.try_send_static(slot, fd, static_error_resp(400), eff_ka, cors_ref);
                     return;
                 };
                 let Some(random_key) = try_generate_random_key() else {
-                    let _ = self.try_send_static(slot, fd, static_error_resp(500), req.keep_alive, cors_ref);
+                    self.local_metrics.inc_req_bucket(ROUTE_CREATE, ST_500);
+                    let _ = self.try_send_static(slot, fd, static_error_resp(500), eff_ka, cors_ref);
                     return;
                 };
                 if slot >= self.meta.len() {
@@ -1775,33 +2160,30 @@ impl WorkerState {
                     worker_id: self.worker_id,
                     slot_idx: slot,
                     conn_gen: self.meta[slot].conn_gen,
+                    deadline_ns: self.db_deadline_ns(),
                     kind: DbJobKind::CreateUrl {
                         fields: validated,
                         hash_hex,
                         random_key,
-                        keep_alive: req.keep_alive,
+                        keep_alive: eff_ka,
                         cors_origin: cors_owned.clone(),
                     },
                 };
-                if self.shared.db_exec.submit(job) {
-                    if slot < self.meta.len() {
-                        self.meta[slot].set_flag(FLAG_PENDING_DB);
-                    }
-                } else {
-                    let _ = self.try_send_static(slot, fd, static_error_resp(500), req.keep_alive, cors_ref);
-                }
+                let _ = self.submit_db_job(slot, fd, DB_KIND_CREATE, job, eff_ka, cors_ref);
             }
-            RouteAction::MethodNotAllowed => {
-                let resp = static_error_resp(405);
+            RouteAction::MethodNotAllowed { allow } => {
+                self.local_metrics.inc_req(route_metric_id(action), 405);
+                let resp = static_405_resp(allow);
                 let prefix = resp.wire.split_at(resp.head_len - 2).0;
                 let body = resp.wire.split_at(resp.head_len).1;
-                let _ = self.try_send_prebaked(slot, fd, prefix, body, req.method == Method::Head, req.keep_alive, cors_ref);
+                let _ = self.try_send_prebaked(slot, fd, prefix, body, req.method == Method::Head, eff_ka, cors_ref);
             }
             RouteAction::NotFound => {
+                self.local_metrics.inc_req_bucket(ROUTE_OTHER, ST_404);
                 let resp = static_error_resp(404);
                 let prefix = resp.wire.split_at(resp.head_len - 2).0;
                 let body = resp.wire.split_at(resp.head_len).1;
-                let _ = self.try_send_prebaked(slot, fd, prefix, body, req.method == Method::Head, req.keep_alive, cors_ref);
+                let _ = self.try_send_prebaked(slot, fd, prefix, body, req.method == Method::Head, eff_ka, cors_ref);
             }
         }
     }
@@ -1819,7 +2201,7 @@ impl WorkerState {
         key_start: usize,
         key_len: usize,
         is_head: bool,
-        keep_alive: bool,
+        eff_ka: bool,
         has_ua: bool,
         ua: Span,
         cors_owned: Option<Vec<u8>>,
@@ -1835,21 +2217,24 @@ impl WorkerState {
                 subslice(self.rx_arena.as_slice(), req_base, avail)
             };
             let Some(slice) = opt_slice else {
+                self.local_metrics.inc_req_bucket(ROUTE_REDIRECT, ST_404);
                 let prefix = RESP_404.split_at(RESP_404_HEAD_LEN - 2).0;
                 let body = RESP_404.split_at(RESP_404_HEAD_LEN).1;
-                let _ = self.try_send_prebaked(slot, fd, prefix, body, is_head, keep_alive, cors_ref);
+                let _ = self.try_send_prebaked(slot, fd, prefix, body, is_head, eff_ka, cors_ref);
                 return;
             };
             let Some(key_slice) = subslice(slice, key_start, key_len) else {
+                self.local_metrics.inc_req_bucket(ROUTE_REDIRECT, ST_404);
                 let prefix = RESP_404.split_at(RESP_404_HEAD_LEN - 2).0;
                 let body = RESP_404.split_at(RESP_404_HEAD_LEN).1;
-                let _ = self.try_send_prebaked(slot, fd, prefix, body, is_head, keep_alive, cors_ref);
+                let _ = self.try_send_prebaked(slot, fd, prefix, body, is_head, eff_ka, cors_ref);
                 return;
             };
             if key_len > 15 {
+                self.local_metrics.inc_req_bucket(ROUTE_REDIRECT, ST_404);
                 let prefix = RESP_404.split_at(RESP_404_HEAD_LEN - 2).0;
                 let body = RESP_404.split_at(RESP_404_HEAD_LEN).1;
-                let _ = self.try_send_prebaked(slot, fd, prefix, body, is_head, keep_alive, cors_ref);
+                let _ = self.try_send_prebaked(slot, fd, prefix, body, is_head, eff_ka, cors_ref);
                 return;
             }
             let parsed = parse_short_key(key_slice);
@@ -1862,21 +2247,24 @@ impl WorkerState {
             ((kb, key_len), parsed, ua_vec.to_vec())
         };
         let Some((id, rk)) = key_parsed else {
+            self.local_metrics.inc_req_bucket(ROUTE_REDIRECT, ST_404);
             let prefix = RESP_404.split_at(RESP_404_HEAD_LEN - 2).0;
             let body = RESP_404.split_at(RESP_404_HEAD_LEN).1;
-            let _ = self.try_send_prebaked(slot, fd, prefix, body, is_head, keep_alive, cors_ref);
+            let _ = self.try_send_prebaked(slot, fd, prefix, body, is_head, eff_ka, cors_ref);
             return;
         };
-        // Release `HitRef` borrow of `self.worker_cache` before calling `self.try_send_prebaked`.
         let hit_opt: Option<Arc<CachedLink>> = match self.worker_cache.lookup_fast(id, rk, self.now_ns) {
             FastLookup::Hit(hit) => Some(hit.clone_arc()),
             FastLookup::NotFound => {
+                self.local_metrics.inc_cache(CACHE_L0_NEG);
+                self.local_metrics.inc_req_bucket(ROUTE_REDIRECT, ST_404);
                 let prefix = RESP_404.split_at(RESP_404_HEAD_LEN - 2).0;
                 let body = RESP_404.split_at(RESP_404_HEAD_LEN).1;
-                let _ = self.try_send_prebaked(slot, fd, prefix, body, is_head, keep_alive, cors_ref);
+                let _ = self.try_send_prebaked(slot, fd, prefix, body, is_head, eff_ka, cors_ref);
                 return;
             }
             FastLookup::ColdMiss => {
+                self.local_metrics.inc_cache(CACHE_COLD_MISS);
                 if slot >= self.meta.len() {
                     return;
                 }
@@ -1886,28 +2274,25 @@ impl WorkerState {
                     worker_id: self.worker_id,
                     slot_idx: slot,
                     conn_gen: self.meta[slot].conn_gen,
+                    deadline_ns: self.db_deadline_ns(),
                     kind: DbJobKind::ColdMiss {
                         id,
                         random_key: rk,
                         short_key: sk,
                         is_head,
-                        keep_alive,
+                        keep_alive: eff_ka,
                         user_agent: ua_owned,
                         cors_origin: cors_owned.clone(),
                     },
                 };
-                if self.shared.db_exec.submit(job) {
-                    if slot < self.meta.len() {
-                        self.meta[slot].set_flag(FLAG_PENDING_DB);
-                    }
-                } else {
-                    let _ = self.try_send_static(slot, fd, static_error_resp(500), keep_alive, cors_ref);
-                }
+                let _ = self.submit_db_job(slot, fd, DB_KIND_REDIRECT, job, eff_ka, cors_ref);
                 return;
             }
         };
         if let Some(arc) = hit_opt {
             let entry = arc.as_ref();
+            self.local_metrics.inc_cache(CACHE_L0_HIT);
+            self.local_metrics.inc_req_bucket(ROUTE_REDIRECT, if entry.is_html() { ST_200 } else { ST_302 });
             if !is_head {
                 if let Some(url) = entry.webhook_url() {
                     let key_bytes = key_copy.0.as_slice().split_at(key_copy.1).0;
@@ -1922,28 +2307,8 @@ impl WorkerState {
             }
             let prefix = entry.head_prefix_no_crlf();
             let body = entry.body_bytes();
-            let _ = self.try_send_prebaked(slot, fd, prefix, body, is_head, keep_alive, cors_ref);
+            let _ = self.try_send_prebaked(slot, fd, prefix, body, is_head, eff_ka, cors_ref);
         }
-    }
-
-    #[partial]
-    #[never_panics]
-    #[unconfined]
-    fn send_owned_bytes(&mut self, slot: usize, fd: u32, bytes: &[u8], close_after: bool) -> bool {
-        let sent = sys::send_nosignal(fd, bytes);
-        if sent >= 0 && (sent as usize) >= bytes.len() {
-            return true;
-        }
-        if sent < 0 && sent != ERR_EAGAIN && sent != ERR_EINTR {
-            self.close_slot(slot);
-            return false;
-        }
-        let written = if sent > 0 { sent as usize } else { 0 };
-        if written < bytes.len() {
-            self.queue_pending_tx(slot, bytes.split_at(written).1, close_after);
-            return false;
-        }
-        true
     }
 
     #[partial]
@@ -1953,7 +2318,6 @@ impl WorkerState {
         self.done_batch.truncate(0);
         let done = self.done.clone();
         done.drain_all(&mut self.done_batch);
-        // `drain_all` pushes newest-first, so `pop()` processes results in exact O(1) FIFO order.
         while let Some(res) = self.done_batch.pop() {
             self.handle_db_result(res);
         }
@@ -1962,12 +2326,14 @@ impl WorkerState {
     #[partial]
     #[never_panics]
     #[unconfined]
-    #[partial]
-    #[never_panics]
-    #[unconfined]
     fn maybe_close_after_db(&mut self, slot: usize, keep_alive: bool) {
-        if !keep_alive && slot < self.meta.len() && self.meta[slot].is_active() && self.meta[slot].state != STATE_WRITING {
+        if slot >= self.meta.len() || !self.meta[slot].is_active() {
+            return;
+        }
+        if (!keep_alive || self.draining) && self.meta[slot].state != STATE_WRITING {
             self.close_slot(slot);
+        } else if self.meta[slot].state == STATE_READING && self.meta[slot].unread_len() == 0 {
+            self.meta[slot].enter_idle(self.now_sec, self.shared.timeout_policy);
         }
     }
 
@@ -1979,29 +2345,42 @@ impl WorkerState {
         if slot >= self.meta.len() {
             return;
         }
-        // ABA guard: discard completion if connection slot was closed or recycled.
         if !self.meta[slot].is_active() || self.meta[slot].conn_gen != res.conn_gen {
             return;
         }
         self.meta[slot].clear_flag(FLAG_PENDING_DB);
+        // Release large POST RX buffer immediately once DB finishes (prevents pinning!).
+        if self.meta[slot].rx_len == 0 && self.meta[slot].has_flag(FLAG_IN_LARGE) {
+            self.release_large_buf(slot);
+        }
+        if slot >= self.meta.len() {
+            return;
+        }
         let fd = self.meta[slot].fd;
         match res.kind {
             DbResultKind::Ready { connected, is_head, keep_alive, cors_origin } => {
+                let eff_ka = keep_alive && !self.draining && !self.shared.shutting_down.load(Ordering::Acquire);
+                let ok = connected && !self.draining && !self.shared.shutting_down.load(Ordering::Acquire);
+                self.local_metrics.inc_db(DB_KIND_READY, if ok { DB_OUT_OK } else { DB_OUT_ERROR });
+                self.local_metrics.inc_req_bucket(ROUTE_READY, if ok { ST_200 } else { ST_503 });
                 let cors_ref: Option<&[u8]> = match &cors_origin { Some(v) => Some(v.as_slice()), None => None };
-                let resp = if connected {
+                let resp = if ok {
                     StaticResp { wire: RESP_200_READY, head_len: RESP_200_READY_HEAD_LEN }
                 } else {
                     StaticResp { wire: RESP_503_READY, head_len: RESP_503_READY_HEAD_LEN }
                 };
                 let prefix = resp.wire.split_at(resp.head_len - 2).0;
                 let body = resp.wire.split_at(resp.head_len).1;
-                let _ = self.try_send_prebaked(slot, fd, prefix, body, is_head, keep_alive, cors_ref);
-                self.maybe_close_after_db(slot, keep_alive);
+                let _ = self.try_send_prebaked(slot, fd, prefix, body, is_head, eff_ka, cors_ref);
+                self.maybe_close_after_db(slot, eff_ka);
             }
             DbResultKind::RedirectHit { id, link, expires_at_ns, short_key, is_head, keep_alive, user_agent, cors_origin } => {
+                let eff_ka = keep_alive && !self.draining;
+                self.local_metrics.inc_db(DB_KIND_REDIRECT, DB_OUT_OK);
                 let cors_ref: Option<&[u8]> = match &cors_origin { Some(v) => Some(v.as_slice()), None => None };
                 self.worker_cache.install_local_with_expiry(id, link.clone(), expires_at_ns, self.now_ns);
                 let entry = link.as_ref();
+                self.local_metrics.inc_req_bucket(ROUTE_REDIRECT, if entry.is_html() { ST_200 } else { ST_302 });
                 if !is_head {
                     if let Some(url) = entry.webhook_url() {
                         if let Ok(key_str) = str::from_utf8(short_key.as_slice()) {
@@ -2015,24 +2394,40 @@ impl WorkerState {
                 }
                 let prefix = entry.head_prefix_no_crlf();
                 let body = entry.body_bytes();
-                let _ = self.try_send_prebaked(slot, fd, prefix, body, is_head, keep_alive, cors_ref);
-                self.maybe_close_after_db(slot, keep_alive);
+                let _ = self.try_send_prebaked(slot, fd, prefix, body, is_head, eff_ka, cors_ref);
+                self.maybe_close_after_db(slot, eff_ka);
             }
             DbResultKind::RedirectNotFound { is_head, keep_alive, cors_origin } => {
+                let eff_ka = keep_alive && !self.draining;
+                self.local_metrics.inc_db(DB_KIND_REDIRECT, DB_OUT_NOT_FOUND);
+                self.local_metrics.inc_req_bucket(ROUTE_REDIRECT, ST_404);
                 let cors_ref: Option<&[u8]> = match &cors_origin { Some(v) => Some(v.as_slice()), None => None };
                 let prefix = RESP_404.split_at(RESP_404_HEAD_LEN - 2).0;
                 let body = RESP_404.split_at(RESP_404_HEAD_LEN).1;
-                let _ = self.try_send_prebaked(slot, fd, prefix, body, is_head, keep_alive, cors_ref);
-                self.maybe_close_after_db(slot, keep_alive);
+                let _ = self.try_send_prebaked(slot, fd, prefix, body, is_head, eff_ka, cors_ref);
+                self.maybe_close_after_db(slot, eff_ka);
             }
-            DbResultKind::RedirectError { is_head, keep_alive, cors_origin } => {
+            DbResultKind::RedirectError { is_head, keep_alive, cors_origin, kind } => {
+                let eff_ka = keep_alive && !self.draining;
+                let (status, out_m) = match kind {
+                    DbErrorKind::TransientOverload => (503u16, DB_OUT_QUEUE_DROPPED),
+                    DbErrorKind::Timeout => (504u16, DB_OUT_TIMEOUT),
+                    DbErrorKind::Internal => (500u16, DB_OUT_ERROR),
+                };
+                self.local_metrics.inc_db(DB_KIND_REDIRECT, out_m);
+                self.local_metrics.inc_req(ROUTE_REDIRECT, status);
                 let cors_ref: Option<&[u8]> = match &cors_origin { Some(v) => Some(v.as_slice()), None => None };
-                let prefix = RESP_500.split_at(RESP_500_HEAD_LEN - 2).0;
-                let body = RESP_500.split_at(RESP_500_HEAD_LEN).1;
-                let _ = self.try_send_prebaked(slot, fd, prefix, body, is_head, keep_alive, cors_ref);
-                self.maybe_close_after_db(slot, keep_alive);
+                let resp = static_error_resp(status);
+                let prefix = resp.wire.split_at(resp.head_len - 2).0;
+                let body = resp.wire.split_at(resp.head_len).1;
+                let _ = self.try_send_prebaked(slot, fd, prefix, body, is_head, eff_ka, cors_ref);
+                self.maybe_close_after_db(slot, eff_ka);
             }
             DbResultKind::Created { short_key, key_len, created, keep_alive, cors_origin } => {
+                let eff_ka = keep_alive && !self.draining;
+                let status: u16 = if created { 201 } else { 200 };
+                self.local_metrics.inc_db(DB_KIND_CREATE, DB_OUT_OK);
+                self.local_metrics.inc_req(ROUTE_CREATE, status);
                 let cors_ref: Option<&[u8]> = match &cors_origin { Some(v) => Some(v.as_slice()), None => None };
                 let vary = match &cors_origin { Some(v) => v.as_slice() != b"*", None => false };
                 let klen = if key_len <= 15 { key_len } else { 15 };
@@ -2047,7 +2442,7 @@ impl WorkerState {
                     &mut self.scratch_resp,
                     status_line,
                     self.scratch_body.as_slice(),
-                    keep_alive,
+                    eff_ka,
                     false,
                     Some(&self.date_hdr),
                     None,
@@ -2055,19 +2450,31 @@ impl WorkerState {
                     vary,
                     false,
                 ) {
-                    let resp_vec = self.scratch_resp.as_slice().to_vec();
-                    let _ = self.send_owned_bytes(slot, fd, resp_vec.as_slice(), !keep_alive);
+                    let _ = self.send_scratch_resp(slot, fd, !eff_ka);
                 }
-                self.maybe_close_after_db(slot, keep_alive);
+                self.maybe_close_after_db(slot, eff_ka);
             }
-            DbResultKind::CreateError { keep_alive, cors_origin } => {
+            DbResultKind::CreateError { keep_alive, cors_origin, kind } => {
+                let eff_ka = keep_alive && !self.draining;
+                let (status, out_m) = match kind {
+                    DbErrorKind::TransientOverload => (503u16, DB_OUT_QUEUE_DROPPED),
+                    DbErrorKind::Timeout => (504u16, DB_OUT_TIMEOUT),
+                    DbErrorKind::Internal => (500u16, DB_OUT_ERROR),
+                };
+                self.local_metrics.inc_db(DB_KIND_CREATE, out_m);
+                self.local_metrics.inc_req(ROUTE_CREATE, status);
                 let cors_ref: Option<&[u8]> = match &cors_origin { Some(v) => Some(v.as_slice()), None => None };
-                let _ = self.try_send_static(slot, fd, static_error_resp(500), keep_alive, cors_ref);
-                self.maybe_close_after_db(slot, keep_alive);
+                let _ = self.try_send_static(slot, fd, static_error_resp(status), eff_ka, cors_ref);
+                self.maybe_close_after_db(slot, eff_ka);
             }
         }
-        // If connection stayed open with pipelined bytes already buffered, continue!
-        if slot < self.meta.len() && self.meta[slot].is_active() && self.meta[slot].state == STATE_READING && self.meta[slot].unread_len() > 0 {
+        // Only process pipelined tail when NOT draining.
+        if !self.draining
+            && slot < self.meta.len()
+            && self.meta[slot].is_active()
+            && self.meta[slot].state == STATE_READING
+            && self.meta[slot].unread_len() > 0
+        {
             self.process_buffered_requests(slot);
         }
     }

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! SSRF IP filter and hostname policy with exact parity to `url-shortener/src/webhook.rs`.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};

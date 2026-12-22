@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Unit tests for `crates/cache` (compiled & verified under `rattle_test`).
 
 use std::sync::Arc;
@@ -91,7 +93,7 @@ fn wire_direct_and_html_reject_crlf_and_frame_correctly()
     assert!(CachedLink::compile_direct(key, b"https://example.com/\0", None, None).is_none());
     assert!(!has_no_header_ctrl(b"abc\ndef"));
     let direct = CachedLink::compile_direct(key, b"https://example.com/", None, None).unwrap();
-    let expected = b"HTTP/1.1 302 Found\r\nLocation: https://example.com/\r\nCache-Control: private, no-cache\r\nX-Content-Type-Options: nosniff\r\nContent-Length: 0\r\n\r\n";
+    let expected = b"HTTP/1.1 302 Found\r\nLocation: https://example.com/\r\nCache-Control: private, no-cache\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nX-Frame-Options: DENY\r\nPermissions-Policy: camera=(), microphone=(), geolocation=()\r\nContent-Length: 0\r\n\r\n";
     assert!(direct.wire_bytes() == expected.as_slice());
     assert!(direct.head_bytes() == expected.as_slice());
     assert!(direct.body_bytes().is_empty());
@@ -224,6 +226,12 @@ fn zero_capacity_and_eviction_preserve_budget()
     assert!(zero_cache.total_bytes() == 0);
     assert!(zero_cache.entry_count() == 0);
     assert!(zero_cache.all_shards_within_budget());
+    let mut zw = zero_cache.new_worker_cache();
+    let key = RandomKey::from_stored(b"AbXy").unwrap();
+    zw.install_local(1, Arc::new(make_direct(b"AbXy", b"https://example.com/")), 1000);
+    assert!(zw.probe_l0(1, key, 1001).is_none());
+    let st = zero_cache.stats();
+    assert!(st.total_bytes == 0 && st.entry_count == 0 && st.max_capacity_bytes == 0);
 
     let small = LinkCache::new_with_seed(128 * 1024, 23, fixed_clock());
     let mut id: i64 = 1;

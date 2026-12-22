@@ -1,6 +1,4 @@
 -- Loop invariants and termination measures for `common`.
--- NOTE: Verify exact generated field names with `bazel run //crates/common:common.dev`
--- once `build/rattle` finishes bootstrapping.
 
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
@@ -12,9 +10,13 @@ from RattleGenerated.Prelude use
     ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
 from Rattle.common.crate.given use
     config-eq_ascii_icase-given,
+    config-has_empty_domain_label-given,
     config-impl-EnvSource-a-get-given,
+    config-is_valid_ipv6_bytes-given,
     config-parse_cors_origins-given,
+    config-parse_ipv4_octets-given,
     config-parse_rate_bps-given,
+    config-parse_self_hosts-given,
     config-parse_u64_bounded-given,
     config-starts_with_bytes-given,
     config-trim_ascii_bytes-given,
@@ -24,6 +26,34 @@ abbrev pub config-impl-EnvSource-a-get {𝓁} : config-impl-EnvSource-a-get-give
 config-impl-EnvSource-a-get = record {
   loop-i = λ now. now.i ≤ length now.entries.now;
   loop-i-measure = λ now. length now.entries - now.i;
+}
+
+abbrev pub config-parse_ipv4_octets {𝓁} : config-parse_ipv4_octets-given {𝓁, _}
+config-parse_ipv4_octets = record {
+  loop-i = λ now. (now.idx ≤ 4) × (now.i ≤ length now.bytes.now);
+  loop-i-measure = λ now. length now.bytes - now.i;
+  loop-i-2 = λ now.
+      (now.digits ≤ 3)
+      × (now.val ≤ 255)
+      × (now.i ≤ length now.bytes.now)
+      × (now.i-initial ≤ now.i)
+      × ((now.digits ≡ 0) ⊎ (now.i-initial < now.i));
+  loop-i-2-measure = λ now. length now.bytes - now.i;
+}
+
+abbrev pub config-is_valid_ipv6_bytes {𝓁} : config-is_valid_ipv6_bytes-given {𝓁, _}
+config-is_valid_ipv6_bytes = record {
+  loop-i = λ now.
+      (now.left_len ≤ 8)
+      × (now.right_len ≤ 8)
+      × (now.i ≤ length now.bytes.now);
+  loop-i-measure = λ now. length now.bytes - now.i;
+  loop-i-2 = λ now.
+      (now.digits ≤ 4)
+      × (now.i ≤ length now.bytes.now)
+      × (now.i-initial ≤ now.i)
+      × ((now.digits ≡ 0) ⊎ (now.i-initial < now.i));
+  loop-i-2-measure = λ now. length now.bytes - now.i;
 }
 
 abbrev pub config-trim_ascii_bytes {𝓁} : config-trim_ascii_bytes-given {𝓁, _}
@@ -61,6 +91,22 @@ config-parse_cors_origins = record {
   loop-i-measure = λ now. length now.raw + 1 - now.i;
 }
 
+abbrev pub config-has_empty_domain_label {𝓁} : config-has_empty_domain_label-given {𝓁, _}
+config-has_empty_domain_label = record {
+  loop-i = λ now. now.i ≤ length now.host.now;
+  loop-i-measure = λ now. length now.host - now.i;
+}
+
+abbrev pub config-parse_self_hosts {𝓁} : config-parse_self_hosts-given {𝓁, _}
+config-parse_self_hosts = record {
+  loop-i = λ now. (now.start ≤ now.i) × (now.i ≤ length now.raw.now);
+  loop-i-measure = λ now. length now.raw + 1 - now.i;
+  loop-part = λ _. ⊤;
+  loop-part-measure = λ now. length now.part;
+  loop-j = λ now. now.j ≤ length now.part.now;
+  loop-j-measure = λ now. length now.part - now.j;
+}
+
 abbrev pub config-starts_with_bytes {𝓁} : config-starts_with_bytes-given {𝓁, _}
 config-starts_with_bytes = record {
   loop-i = λ now. (now.i ≤ length now.needle.now) × (length now.needle.now ≤ length now.haystack.now);
@@ -71,6 +117,7 @@ abbrev pub config-validate_origin_bytes {𝓁} : config-validate_origin_bytes-gi
 config-validate_origin_bytes = record {
   loop-i = λ now.
     (now.i ≤ length now.rest.now)
-    × elim now.colon_pos [ None ↦ ⊤ | Some p ↦ p < now.i ];
+    × elim now.colon_pos [ None ↦ ⊤ | Some p ↦ p < now.i ]
+    × elim now.bracket_close [ None ↦ ⊤ | Some p ↦ p < now.i ];
   loop-i-measure = λ now. length now.rest - now.i;
 }

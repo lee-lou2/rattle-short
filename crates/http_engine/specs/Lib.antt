@@ -1,5 +1,7 @@
--- Formal HTTP/1.1 framing, smuggling-safety, CRLF-freedom, and `nosniff` specifications
--- for `crates/http_engine`.
+-- Formal HTTP/1.1 framing, smuggling-safety, CRLF-freedom, `X-Request-Id`, and `nosniff`
+-- specifications for `crates/http_engine`.
+
+pub mod Allows
 
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
@@ -30,6 +32,24 @@ is_decimal_digit b = leb 48 b && leb b 57
 abbrev pub all_decimal_digits : List ℕ → Bool
 all_decimal_digits [] = true
 all_decimal_digits (b ∷ rest) = is_decimal_digit b && all_decimal_digits rest
+
+-- Strict `X-Request-Id` syntax: length 1..=64, ASCII `[A-Za-z0-9._-]`.
+abbrev pub is_request_id_byte : ℕ → Bool
+is_request_id_byte b =
+    (leb 65 b && leb b 90)
+    || (leb 97 b && leb b 122)
+    || (leb 48 b && leb b 57)
+    || eqb b 46
+    || eqb b 95
+    || eqb b 45
+
+abbrev pub all_request_id_bytes : List ℕ → Bool
+all_request_id_bytes [] = true
+all_request_id_bytes (b ∷ rest) = is_request_id_byte b && all_request_id_bytes rest
+
+abbrev pub is_valid_request_id : List ℕ → Bool
+is_valid_request_id xs =
+    leb 1 (length xs) && leb (length xs) 64 && all_request_id_bytes xs
 
 -- Byte-list prefix and substring predicates for wire-response safety contracts.
 abbrev pub starts_with_bytes : List ℕ → List ℕ → Bool

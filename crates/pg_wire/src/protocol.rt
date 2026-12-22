@@ -1,3 +1,6 @@
+// Copyright 2026 url-shortener-rattle
+// SPDX-License-Identifier: MIT
+
 //! Pure-Rattle, zero-FFI, `#[total]` PostgreSQL wire protocol v3 framing & codecs.
 //!
 //! Guarantees:
@@ -40,6 +43,7 @@ pub const BE_PARSE_OK: u8 = b'1';
 pub const BE_BIND_OK: u8 = b'2';
 pub const BE_NO_DATA: u8 = b'n';
 pub const BE_EMPTY_QUERY: u8 = b'I';
+pub const BE_NOTIFICATION: u8 = b'A';
 
 // PostgreSQL type OIDs.
 pub const OID_INT8: u32 = 20;
@@ -393,7 +397,13 @@ fn check_body_room(added: usize, current_body: usize) -> bool {
 // ---- Frontend Message Encoders (all #[total], zero SQL interpolation) ----
 
 #[total]
-pub fn encode_startup(out: &mut Vec<u8>, user: &[u8], database: &[u8], app_name: &[u8]) -> bool {
+pub fn encode_startup_with_options(
+    out: &mut Vec<u8>,
+    user: &[u8],
+    database: &[u8],
+    app_name: &[u8],
+    options: &[u8],
+) -> bool {
     let rollback = out.len();
     let len_pos = out.len();
     out.extend_from_bytes(&[0, 0, 0, 0]);
@@ -406,8 +416,17 @@ pub fn encode_startup(out: &mut Vec<u8>, user: &[u8], database: &[u8], app_name:
         out.truncate(rollback);
         return false;
     }
+    if !options.is_empty() && !append_kv_cstring(out, b"options", options) {
+        out.truncate(rollback);
+        return false;
+    }
     out.push(0);
     finish_frame(out, len_pos, rollback)
+}
+
+#[total]
+pub fn encode_startup(out: &mut Vec<u8>, user: &[u8], database: &[u8], app_name: &[u8]) -> bool {
+    encode_startup_with_options(out, user, database, app_name, b"")
 }
 
 #[total]
@@ -732,13 +751,54 @@ impl PgErrorFields {
     }
 
     #[total]
-    pub fn is_invalid_statement(&self) -> bool {
+    fn has_sqlstate_eq(&self, code: [u8; 5]) -> bool {
         self.has_sqlstate
-            && self.sqlstate[0] == b'2'
-            && self.sqlstate[1] == b'6'
-            && self.sqlstate[2] == b'0'
-            && self.sqlstate[3] == b'0'
-            && self.sqlstate[4] == b'0'
+            && self.sqlstate[0] == code[0]
+            && self.sqlstate[1] == code[1]
+            && self.sqlstate[2] == code[2]
+            && self.sqlstate[3] == code[3]
+            && self.sqlstate[4] == code[4]
+    }
+
+    #[total]
+    pub fn is_invalid_statement(&self) -> bool {
+        self.has_sqlstate_eq([b'2', b'6', b'0', b'0', b'0'])
+    }
+
+    #[total]
+    pub fn is_duplicate_statement(&self) -> bool {
+        self.has_sqlstate_eq([b'4', b'2', b'P', b'0', b'5'])
+    }
+
+    #[total]
+    pub fn is_read_only_transaction(&self) -> bool {
+        self.has_sqlstate_eq([b'2', b'5', b'0', b'0', b'6'])
+    }
+
+    #[total]
+    pub fn is_cached_plan_change(&self) -> bool {
+        self.has_sqlstate_eq([b'0', b'A', b'0', b'0', b'0'])
+    }
+
+    #[total]
+    pub fn is_serialization_or_deadlock(&self) -> bool {
+        self.has_sqlstate_eq([b'4', b'0', b'0', b'0', b'1'])
+            || self.has_sqlstate_eq([b'4', b'0', b'P', b'0', b'1'])
+    }
+
+    #[total]
+    pub fn is_unique_violation(&self) -> bool {
+        self.has_sqlstate_eq([b'2', b'3', b'5', b'0', b'5'])
+    }
+
+    #[total]
+    pub fn is_query_canceled(&self) -> bool {
+        self.has_sqlstate_eq([b'5', b'7', b'0', b'1', b'4'])
+    }
+
+    #[total]
+    pub fn is_too_many_connections(&self) -> bool {
+        self.has_sqlstate_eq([b'5', b'3', b'3', b'0', b'0'])
     }
 
     #[total]
@@ -753,6 +813,17 @@ impl PgErrorFields {
         (c0 == b'0' && c1 == b'8')
             || (c0 == b'5' && c1 == b'7' && c2 == b'P')
             || (c0 == b'X' && c1 == b'X')
+    }
+
+    /// True when the connection MUST be discarded instead of returned to the pool
+    /// (fatal transport/backend error, demoted read-only replica `25006`, cached plan
+    /// change `0A000`, or duplicate prepared statement `42P05`).
+    #[total]
+    pub fn invalidates_connection(&self) -> bool {
+        self.is_fatal_connection()
+            || self.is_read_only_transaction()
+            || self.is_cached_plan_change()
+            || self.is_duplicate_statement()
     }
 }
 

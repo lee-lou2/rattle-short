@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Strict, iterative (stack-safe, `#[total]`) RFC 8259 JSON parser for `POST /v1/urls`
 //! and escaping JSON response serializer.
 //!
@@ -509,19 +511,19 @@ fn set_field(fields: &mut LinkFields, key: &[u8], val: Option<String>) {
     }
 }
 
-fn is_known_field(key: &[u8]) -> bool {
-    matches!(
-        key,
-        b"defaultFallbackUrl"
-            | b"iosDeepLink"
-            | b"iosFallbackUrl"
-            | b"androidDeepLink"
-            | b"androidFallbackUrl"
-            | b"ogTitle"
-            | b"ogDescription"
-            | b"ogImageUrl"
-            | b"webhookUrl"
-    )
+fn known_field_bit(key: &[u8]) -> u16 {
+    match key {
+        b"defaultFallbackUrl" => 1 << 0,
+        b"iosDeepLink" => 1 << 1,
+        b"iosFallbackUrl" => 1 << 2,
+        b"androidDeepLink" => 1 << 3,
+        b"androidFallbackUrl" => 1 << 4,
+        b"ogTitle" => 1 << 5,
+        b"ogDescription" => 1 << 6,
+        b"ogImageUrl" => 1 << 7,
+        b"webhookUrl" => 1 << 8,
+        _ => 0,
+    }
 }
 
 /// Strict `ApiJson<LinkFields>` parser for `POST /v1/urls`.
@@ -560,6 +562,7 @@ pub fn parse_create_request(
     cur.pos += 1;
     cur.skip_ws();
     let mut fields = empty_link_fields();
+    let mut seen_mask: u16 = 0;
     let mut saw_type_error = false;
 
     if cur.peek() == Some(b'}') {
@@ -578,7 +581,13 @@ pub fn parse_create_request(
             cur.skip_ws();
 
             let key_bytes = key_str.as_bytes();
-            if is_known_field(key_bytes) {
+            let bit = known_field_bit(key_bytes);
+            if bit != 0 {
+                // Reject duplicate known keys to eliminate WAF/proxy first-key vs app last-key differentials.
+                if (seen_mask & bit) != 0 {
+                    return Err(JsonErrorKind::BadRequest);
+                }
+                seen_mask |= bit;
                 match cur.peek() {
                     Some(b'"') => {
                         let Some(val) = cur.parse_string() else {

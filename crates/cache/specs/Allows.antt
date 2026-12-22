@@ -1,0 +1,22 @@
+-- Least-privilege capability policy for `crates/cache`.
+-- `key` is strictly `no_more` (zero allocations, zero syscalls, zero panics).
+-- `wire` may only allocate (zero syscalls, zero panics).
+-- `shard`, `local`, `clock` manage `CoarseClock` (`clock_gettime`, `pipe`, `poll`, ticker thread)
+-- and `getrandom` HashDoS seeding through `Arc<CoarseClock>` / `Arc<LinkCache>`.
+-- `tests` is allowed `assert!` / `assert_eq!` and thread spawning.
+
+mod Allows {𝓁} where
+from Prim.Native.String use String
+from RattleDescriptions.Mode {𝓁} use Allowance, allocations, no_more, unrestricted
+from std.List use List, [], ◌∷◌
+
+abbrev pub allowances : List (String × Allowance)
+allowances = [
+  ("", allocations),
+  ("key", no_more),
+  ("wire", allocations),
+  ("local", unrestricted),
+  ("shard", unrestricted),
+  ("clock", unrestricted),
+  ("tests", unrestricted),
+]

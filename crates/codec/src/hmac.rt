@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Pure-Rattle RFC 2104 HMAC-SHA-256, streaming `HmacSha256`, `xor_32`, and constant-time equality.
 
 use crate::sha256::{sha256, Sha256};

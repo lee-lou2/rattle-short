@@ -1,0 +1,27 @@
+# Prometheus Operator ServiceMonitor scraping `rattle-short` `/metrics`.
+# Ensure `METRICS_ENABLED=true` (and optionally populate `METRICS_TOKEN` in the Secret).
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: rattle-short
+  namespace: url-shortener
+  labels:
+    app: rattle-short
+spec:
+  selector:
+    matchLabels:
+      app: rattle-short
+  namespaceSelector:
+    matchNames:
+      - url-shortener
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: 15s
+      scrapeTimeout: 5s
+      # Uncomment if METRICS_TOKEN is configured:
+      # authorization:
+      #   type: Bearer
+      #   credentials:
+      #     name: rattle-short-secret
+      #     key: METRICS_TOKEN

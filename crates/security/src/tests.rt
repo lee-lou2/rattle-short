@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Parity and security-hardening unit tests for `crates/security`.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -6,12 +8,15 @@ use std::str::FromStr;
 use codec::sha256::dedupe_hash_v2_hex;
 use common::model::LinkFields;
 
-use crate::gcra::{GcraDecision, RateKey, RateLimiter, extract_client_key, gcra_step, limit_key};
-use crate::origin_guard::{OriginGuard, is_trusted_peer};
+use crate::gcra::{
+    GcraDecision, RateKey, RateLimiter, extract_client_key, extract_client_key_with_xff,
+    gcra_step, limit_key,
+};
+use crate::origin_guard::{OriginGuard, is_exact_origin_bytes, is_trusted_peer};
 use crate::ssrf::{all_global_addrs, is_allowed_domain, is_global_ip};
 use crate::url_validate::{
-    as_dedupe_fields, validate_deep_link, validate_link_fields, validate_text, validate_web_url,
-    validate_webhook_url,
+    as_dedupe_fields, validate_deep_link, validate_link_fields,
+    validate_link_fields_with_self_hosts, validate_text, validate_web_url, validate_webhook_url,
 };
 
 #[partial]
@@ -75,6 +80,11 @@ fn url_and_deep_link_validation_parity_and_ssrf_bypass_defense()
         i += 1;
     }
     assert!(validate_web_url("ftp://example.com").is_none());
+    assert!(validate_web_url("https://user@example.com/").is_none());
+    assert!(validate_web_url("http://example.com:0/").is_none());
+    assert!(validate_web_url("http://127.0.0.1../").is_none());
+    assert!(validate_web_url("http://.example.com/").is_none());
+    assert!(validate_web_url("http://%31%32%37.0.0.1/").is_none());
     assert!(validate_deep_link("myapp:open").is_some());
     assert!(validate_deep_link("myapp://open").is_some());
 
@@ -144,6 +154,22 @@ fn url_and_deep_link_validation_parity_and_ssrf_bypass_defense()
         b"23816ffeebf1a435bbd72fd2323da9724c70cd4f7837d81cf3a9de93f8fe185a"
     );
 
+    // Self-shortening loop protection blocks matching defaultFallbackUrl & webhookUrl.
+    let self_hosts = [String::from("u.lou2.kr")];
+    let self_raw = LinkFields {
+        default_fallback_url: Some(String::from("https://u.lou2.kr/abc")),
+        ios_deep_link: None,
+        ios_fallback_url: None,
+        android_deep_link: None,
+        android_fallback_url: None,
+        og_title: None,
+        og_description: None,
+        og_image_url: None,
+        webhook_url: None,
+    };
+    assert!(validate_link_fields_with_self_hosts(&self_raw, &self_hosts).is_err());
+    assert!(validate_link_fields_with_self_hosts(&raw, &self_hosts).is_ok());
+
     // OG text NUL rejection & Unicode scalar counting (Korean 3-byte char = 1 scalar).
     assert!(validate_text("a\0b", 200).is_none());
     assert!(validate_text("한글", 2).is_some());
@@ -179,6 +205,15 @@ fn origin_guard_and_gcra_parity()
         false, Some(b"null"), false, None, false,
         Some(b"u.lou2.kr"), false, None, false, false
     ));
+    // Strict RFC 6454 origin check rejects userinfo, path, query, fragment, trailing slash.
+    assert!(is_exact_origin_bytes(b"https://u.lou2.kr"));
+    assert!(!is_exact_origin_bytes(b"https://user@u.lou2.kr"));
+    assert!(!is_exact_origin_bytes(b"https://u.lou2.kr/path"));
+    assert!(!is_exact_origin_bytes(b"https://u.lou2.kr/"));
+    assert!(!strict.check(
+        false, Some(b"https://attacker@u.lou2.kr/x"), false, None, false,
+        Some(b"u.lou2.kr"), false, None, false, false
+    ));
 
     // Trusted peer & IPv6 /64 bucketing & IPv4-mapped canonicalization.
     let v6a = IpAddr::from_str("2001:db8:abcd:0012::1").unwrap();
@@ -199,6 +234,16 @@ fn origin_guard_and_gcra_parity()
     assert_eq!(
         extract_client_key(Some(public_peer), Some(b"203.0.113.10"), false),
         limit_key(public_peer)
+    );
+    assert_eq!(
+        extract_client_key_with_xff(
+            Some(trusted_peer),
+            None,
+            false,
+            Some(b"1.1.1.1, 203.0.113.20, 198.51.100.9"),
+            2
+        ),
+        limit_key(IpAddr::from_str("203.0.113.20").unwrap())
     );
 
     // GCRA burst=2, emission=1s.
@@ -227,6 +272,23 @@ fn origin_guard_and_gcra_parity()
     assert!(limiter.check_key(key, 0).is_ok());
     assert_eq!(limiter.check_key(key, 0), Err(1));
     assert!(limiter.check_key(key, 1_000_000_000).is_ok());
+    let st = limiter.stats();
+    assert!(st.tracked_keys == 1 && st.shed_or_evicted == 0);
     limiter.prune_all(70_000_000_000);
+    assert!(limiter.stats().tracked_keys == 0);
+
+    // Bounded capacity shedding: 16 shards * 1 entry/shard = 16 total.
+    let bounded = RateLimiter::new_seeded_bounded(1, 2, 16, 1, 2).unwrap();
+    let mut shed_seen = false;
+    let mut ip_idx: u32 = 1;
+    while ip_idx <= 100 {
+        let k = RateKey::V4(Ipv4Addr::new(198, 51, 100, ip_idx as u8).to_bits());
+        if bounded.check_key(k, 1000).is_err() {
+            shed_seen = true;
+        }
+        ip_idx += 1;
+    }
+    assert!(shed_seen);
+    assert!(bounded.stats().shed_or_evicted > 0);
     let _ = Ipv6Addr::LOCALHOST;
 }

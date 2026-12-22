@@ -1,0 +1,38 @@
+; stunnel TLS Sidecar Configuration Template for `rattle-short`
+;
+; Purpose:
+;   Simpler 1:1 transparent TLS alternative to PgBouncer when `rattle-short`'s own
+;   `PgPool` handles connection pooling and you want zero pooling-mode semantics changes
+;   (works identically with both `DB_PREPARED_MODE=named` and `DB_PREPARED_MODE=unnamed`).
+;
+; Note on `protocol = pgsql`:
+;   PostgreSQL negotiates TLS via an initial SSLRequest packet on port 5432 before
+;   starting the TLS handshake. `protocol = pgsql` performs that negotiation automatically
+;   for RDS, Cloud SQL, Aurora, and standard PostgreSQL 16 servers.
+
+foreground = yes
+pid = /tmp/stunnel.pid
+debug = warning
+output = /dev/stderr
+
+; Harden TLS parameters (TLS 1.2+ only, full certificate chain + hostname verification).
+sslVersionMin = TLSv1.2
+options = NO_SSLv2
+options = NO_SSLv3
+options = NO_TLSv1
+options = NO_TLSv1.1
+
+[postgres-tls]
+client = yes
+protocol = pgsql
+; Bind strictly to loopback so no external client can reach plaintext PG v3.
+accept = 127.0.0.1:5432
+connect = ${PG_HOST}:${PG_PORT}
+verifyChain = yes
+checkHost = ${PG_HOST}
+CAfile = ${PG_CA_FILE}
+TIMEOUTconnect = 3
+TIMEOUTbusy = 10
+TIMEOUTidle = 300
+socket = l:TCP_NODELAY=1
+socket = r:TCP_NODELAY=1

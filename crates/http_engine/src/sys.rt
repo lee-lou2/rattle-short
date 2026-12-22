@@ -1,5 +1,5 @@
 // Copyright 2026 url-shortener-rattle
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 
 //! Thin wrappers around verified `std::os::linux` syscalls and
 //! `std::io::send_message` (zero libc/FFI, `MSG_NOSIGNAL` everywhere).
@@ -14,10 +14,20 @@ pub const SOCK_NB_CLOEXEC: u32 = 0x8_0800;        // SOCK_NONBLOCK | SOCK_CLOEXE
 
 pub const SOL_SOCKET: u32 = 1;
 pub const SO_REUSEADDR: u32 = 2;
+pub const SO_KEEPALIVE: u32 = 9;
 pub const SO_REUSEPORT: u32 = 15;
 pub const SOL_TCP: u32 = 6;
 pub const TCP_NODELAY: u32 = 1;
+pub const TCP_KEEPIDLE: u32 = 4;
+pub const TCP_KEEPINTVL: u32 = 5;
+pub const TCP_KEEPCNT: u32 = 6;
 pub const TCP_QUICKACK: u32 = 12;
+pub const TCP_USER_TIMEOUT: u32 = 18;
+
+const DEFAULT_KEEPIDLE_SECS: u32 = 60;
+const DEFAULT_KEEPINTVL_SECS: u32 = 10;
+const DEFAULT_KEEPCNT: u32 = 3;
+const DEFAULT_USER_TIMEOUT_MS: u32 = 30_000;
 
 pub const EPOLL_CLOEXEC: u32 = 0x8_0000;
 pub const EPOLL_CTL_ADD: u32 = 1;
@@ -37,6 +47,8 @@ pub const CLOCK_MONOTONIC_COARSE: u32 = 6;
 
 pub const ERR_EINTR: isize = -4;
 pub const ERR_EAGAIN: isize = -11;
+pub const ERR_ENFILE: isize = -23;
+pub const ERR_EMFILE: isize = -24;
 pub const ERR_EPIPE: isize = -32;
 pub const ERR_ECONNRESET: isize = -104;
 
@@ -70,7 +82,9 @@ pub fn encode_sockaddr_v4(ip: [u8; 4], port: u16) -> [u8; 16] {
     [2, 0, p[0], p[1], ip[0], ip[1], ip[2], ip[3], 0, 0, 0, 0, 0, 0, 0, 0]
 }
 
-/// Creates a non-blocking `SO_REUSEADDR` + `SO_REUSEPORT` + `TCP_NODELAY` IPv4 listener.
+/// Creates a non-blocking `SO_REUSEADDR` + `SO_REUSEPORT` + `TCP_NODELAY` +
+/// `SO_KEEPALIVE` + `TCP_KEEP*` + `TCP_USER_TIMEOUT` IPv4 listener.
+/// On Linux these options are inherited by `accept4` sockets (zero per-accept overhead).
 #[partial]
 #[never_panics]
 #[unconfined]
@@ -92,12 +106,22 @@ pub fn create_reuseport_listener(bind_ip: [u8; 4], port: u16, backlog: u32) -> R
         unsafe { linux::close(fd) };
         return Err(r2);
     }
-    // Inherited by accepted sockets on Linux (zero per-accept setsockopt overhead).
     let r3 = linux::setsockopt_nodelay(fd, SOL_TCP, TCP_NODELAY, Some(&one), 4);
     if r3 < 0 {
         unsafe { linux::close(fd) };
         return Err(r3);
     }
+    // Best-effort keepalive & user timeout tuning (ignored if unsupported by container kernel).
+    let _ = linux::setsockopt_keepalive(fd, SOL_SOCKET, SO_KEEPALIVE, Some(&one), 4);
+    let kidle = DEFAULT_KEEPIDLE_SECS.to_le_bytes();
+    let _ = linux::setsockopt_keepidle(fd, SOL_TCP, TCP_KEEPIDLE, Some(&kidle), 4);
+    let kintvl = DEFAULT_KEEPINTVL_SECS.to_le_bytes();
+    let _ = linux::setsockopt_keepintvl(fd, SOL_TCP, TCP_KEEPINTVL, Some(&kintvl), 4);
+    let kcnt = DEFAULT_KEEPCNT.to_le_bytes();
+    let _ = linux::setsockopt_keepcnt(fd, SOL_TCP, TCP_KEEPCNT, Some(&kcnt), 4);
+    let uto = DEFAULT_USER_TIMEOUT_MS.to_le_bytes();
+    let _ = linux::setsockopt_user_timeout(fd, SOL_TCP, TCP_USER_TIMEOUT, Some(&uto), 4);
+
     let addr = encode_sockaddr_v4(bind_ip, port);
     let r4 = linux::bind(fd, Some(&addr), 16);
     if r4 < 0 {
@@ -263,11 +287,43 @@ pub fn monotonic_coarse_ns() -> u64 {
     (secs as u64).saturating_mul(1_000_000_000).saturating_add(nsecs as u64)
 }
 
+/// Writes a byte slice to `stderr` (`fd = 2`) with best-effort delivery.
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn write_stderr_raw(bytes: &[u8]) {
+    let mut off = 0usize;
+    let mut tries = 0usize;
+    while off < bytes.len() && tries < 4 {
+        let slice = bytes.split_at(off).1;
+        let n = linux::write(2, slice);
+        if n > 0 {
+            off = off.saturating_add(n as usize);
+        } else if n == ERR_EINTR {
+            tries += 1;
+        } else {
+            break;
+        }
+    }
+}
+
+/// Cleanly half-closes write side, performs a bounded non-blocking drain read
+/// (<= 4 KiB) to avoid Linux TCP RST wiping in-flight error responses (RFC 9112 §9.6),
+/// then closes `fd`.
 #[partial]
 #[never_panics]
 #[unconfined]
 pub unsafe fn shutdown_and_close_fd(fd: u32) {
     let _ = linux::shutdown(fd, SHUT_WR);
+    let mut discard = [0u8; 1024];
+    let mut i = 0;
+    while i < 4 {
+        let n = linux::read(fd, discard.as_mut_slice());
+        if n <= 0 {
+            break;
+        }
+        i += 1;
+    }
     let _ = unsafe { linux::close(fd) };
 }
 

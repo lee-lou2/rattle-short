@@ -1,16 +1,18 @@
 {
   "engine": "rattle",
   "audit_status": "PASS",
-  "proven_functions": 391,
-  "total_functions": 540,
-  "partial_functions": 150,
-  "unconfined_functions": 120,
-  "antt_theorems": 358,
+  "proven_functions": 465,
+  "total_functions": 656,
+  "partial_functions": 189,
+  "unconfined_functions": 148,
+  "unsafe_count": 12,
+  "max_unsafe": 30,
+  "antt_theorems": 365,
   "axioms_count": 0,
   "ffi_axioms": 0,
   "unproved_items": 0,
   "error_count": 0,
-  "warning_count": 30,
+  "warning_count": 12,
   "crates": [
     {
       "crate": "cache",
@@ -24,6 +26,7 @@
         "crates/cache/src/wire.rt"
       ],
       "spec_files": [
+        "crates/cache/specs/Allows.antt",
         "crates/cache/specs/Lib.antt"
       ],
       "proof_files": [
@@ -31,9 +34,10 @@
         "crates/cache/proofs/Lib.antt",
         "crates/cache/proofs/Invariants/ForTests.antt"
       ],
+      "has_allows_antt": true,
       "total_fns": 66,
-      "partial_fns": 33,
-      "unconfined_fns": 12,
+      "partial_fns": 34,
+      "unconfined_fns": 14,
       "antt_theorems": 28,
       "proved_false": 0,
       "unproved": 0,
@@ -74,6 +78,7 @@
         "crates/codec/proofs/Sha256.antt",
         "crates/codec/proofs/ShortKey.antt"
       ],
+      "has_allows_antt": true,
       "total_fns": 46,
       "partial_fns": 3,
       "unconfined_fns": 3,
@@ -91,7 +96,8 @@
         "crates/common/src/constants.rt",
         "crates/common/src/error.rt",
         "crates/common/src/lib.rt",
-        "crates/common/src/model.rt"
+        "crates/common/src/model.rt",
+        "crates/common/src/tests.rt"
       ],
       "spec_files": [
         "crates/common/specs/Allows.antt",
@@ -101,7 +107,8 @@
         "crates/common/proofs/Invariants.antt",
         "crates/common/proofs/Lib.antt"
       ],
-      "total_fns": 23,
+      "has_allows_antt": true,
+      "total_fns": 27,
       "partial_fns": 4,
       "unconfined_fns": 0,
       "antt_theorems": 0,
@@ -118,24 +125,28 @@
         "crates/http_engine/src/date.rt",
         "crates/http_engine/src/db_pool.rt",
         "crates/http_engine/src/lib.rt",
+        "crates/http_engine/src/metrics.rt",
         "crates/http_engine/src/parser.rt",
         "crates/http_engine/src/response.rt",
         "crates/http_engine/src/router.rt",
         "crates/http_engine/src/server.rt",
         "crates/http_engine/src/sys.rt",
+        "crates/http_engine/src/tests.rt",
         "crates/http_engine/src/worker.rt"
       ],
       "spec_files": [
+        "crates/http_engine/specs/Allows.antt",
         "crates/http_engine/specs/Lib.antt"
       ],
       "proof_files": [
         "crates/http_engine/proofs/Invariants.antt",
         "crates/http_engine/proofs/Lib.antt"
       ],
-      "total_fns": 60,
-      "partial_fns": 57,
-      "unconfined_fns": 57,
-      "antt_theorems": 15,
+      "has_allows_antt": true,
+      "total_fns": 90,
+      "partial_fns": 78,
+      "unconfined_fns": 69,
+      "antt_theorems": 21,
       "proved_false": 0,
       "unproved": 0,
       "axioms": 0,
@@ -161,10 +172,11 @@
         "crates/pg_wire/proofs/Invariants.antt",
         "crates/pg_wire/proofs/Lib.antt"
       ],
-      "total_fns": 80,
-      "partial_fns": 39,
-      "unconfined_fns": 38,
-      "antt_theorems": 24,
+      "has_allows_antt": true,
+      "total_fns": 106,
+      "partial_fns": 54,
+      "unconfined_fns": 51,
+      "antt_theorems": 25,
       "proved_false": 0,
       "unproved": 0,
       "axioms": 0,
@@ -175,13 +187,17 @@
       "rt_files": [
         "src/main.rt"
       ],
-      "spec_files": [],
+      "spec_files": [
+        "specs/Allows.antt",
+        "specs/Lib.antt"
+      ],
       "proof_files": [
         "proofs/Lib.antt"
       ],
+      "has_allows_antt": true,
       "total_fns": 0,
-      "partial_fns": 4,
-      "unconfined_fns": 4,
+      "partial_fns": 3,
+      "unconfined_fns": 3,
       "antt_theorems": 0,
       "proved_false": 0,
       "unproved": 0,
@@ -215,9 +231,10 @@
         "crates/security/proofs/Ssrf.antt",
         "crates/security/proofs/UrlValidate.antt"
       ],
-      "total_fns": 75,
-      "partial_fns": 10,
-      "unconfined_fns": 6,
+      "has_allows_antt": true,
+      "total_fns": 89,
+      "partial_fns": 13,
+      "unconfined_fns": 8,
       "antt_theorems": 112,
       "proved_false": 0,
       "unproved": 0,
@@ -248,6 +265,7 @@
         "crates/views/proofs/Json.antt",
         "crates/views/proofs/Lib.antt"
       ],
+      "has_allows_antt": true,
       "total_fns": 41,
       "partial_fns": 0,
       "unconfined_fns": 0,
@@ -264,210 +282,84 @@
       "severity": "WARN",
       "rule": "unsafe-rust",
       "path": "crates/http_engine/src/server.rt",
-      "line": 125,
+      "line": 40,
       "message": "Manual unsafe code requires by-hand proof review: 'unsafe {'"
     },
     {
       "severity": "WARN",
       "rule": "unsafe-rust",
-      "path": "crates/http_engine/src/server.rt",
+      "path": "crates/http_engine/src/sys.rt",
+      "line": 101,
+      "message": "Manual unsafe code requires by-hand proof review: 'unsafe {'"
+    },
+    {
+      "severity": "WARN",
+      "rule": "unsafe-rust",
+      "path": "crates/http_engine/src/sys.rt",
+      "line": 106,
+      "message": "Manual unsafe code requires by-hand proof review: 'unsafe {'"
+    },
+    {
+      "severity": "WARN",
+      "rule": "unsafe-rust",
+      "path": "crates/http_engine/src/sys.rt",
+      "line": 111,
+      "message": "Manual unsafe code requires by-hand proof review: 'unsafe {'"
+    },
+    {
+      "severity": "WARN",
+      "rule": "unsafe-rust",
+      "path": "crates/http_engine/src/sys.rt",
       "line": 128,
       "message": "Manual unsafe code requires by-hand proof review: 'unsafe {'"
     },
     {
       "severity": "WARN",
       "rule": "unsafe-rust",
-      "path": "crates/http_engine/src/server.rt",
-      "line": 189,
-      "message": "Manual unsafe code requires by-hand proof review: 'unsafe {'"
-    },
-    {
-      "severity": "WARN",
-      "rule": "unsafe-rust",
-      "path": "crates/http_engine/src/server.rt",
-      "line": 192,
-      "message": "Manual unsafe code requires by-hand proof review: 'unsafe {'"
-    },
-    {
-      "severity": "WARN",
-      "rule": "unsafe-rust",
-      "path": "crates/http_engine/src/server.rt",
-      "line": 212,
-      "message": "Manual unsafe code requires by-hand proof review: 'unsafe {'"
-    },
-    {
-      "severity": "WARN",
-      "rule": "unsafe-rust",
-      "path": "crates/http_engine/src/server.rt",
-      "line": 215,
+      "path": "crates/http_engine/src/sys.rt",
+      "line": 133,
       "message": "Manual unsafe code requires by-hand proof review: 'unsafe {'"
     },
     {
       "severity": "WARN",
       "rule": "unsafe-rust",
       "path": "crates/http_engine/src/sys.rt",
-      "line": 87,
-      "message": "Manual unsafe code requires by-hand proof review: 'unsafe {'"
-    },
-    {
-      "severity": "WARN",
-      "rule": "unsafe-rust",
-      "path": "crates/http_engine/src/sys.rt",
-      "line": 92,
-      "message": "Manual unsafe code requires by-hand proof review: 'unsafe {'"
-    },
-    {
-      "severity": "WARN",
-      "rule": "unsafe-rust",
-      "path": "crates/http_engine/src/sys.rt",
-      "line": 98,
-      "message": "Manual unsafe code requires by-hand proof review: 'unsafe {'"
-    },
-    {
-      "severity": "WARN",
-      "rule": "unsafe-rust",
-      "path": "crates/http_engine/src/sys.rt",
-      "line": 104,
-      "message": "Manual unsafe code requires by-hand proof review: 'unsafe {'"
-    },
-    {
-      "severity": "WARN",
-      "rule": "unsafe-rust",
-      "path": "crates/http_engine/src/sys.rt",
-      "line": 109,
-      "message": "Manual unsafe code requires by-hand proof review: 'unsafe {'"
-    },
-    {
-      "severity": "WARN",
-      "rule": "unsafe-rust",
-      "path": "crates/http_engine/src/sys.rt",
-      "line": 269,
+      "line": 316,
       "message": "Manual unsafe code requires by-hand proof review: 'unsafe fn'"
     },
     {
       "severity": "WARN",
       "rule": "unsafe-rust",
       "path": "crates/http_engine/src/sys.rt",
-      "line": 271,
+      "line": 327,
       "message": "Manual unsafe code requires by-hand proof review: 'unsafe {'"
     },
     {
       "severity": "WARN",
       "rule": "unsafe-rust",
       "path": "crates/http_engine/src/sys.rt",
-      "line": 277,
+      "line": 333,
       "message": "Manual unsafe code requires by-hand proof review: 'unsafe fn'"
     },
     {
       "severity": "WARN",
       "rule": "unsafe-rust",
       "path": "crates/http_engine/src/sys.rt",
-      "line": 278,
+      "line": 334,
       "message": "Manual unsafe code requires by-hand proof review: 'unsafe {'"
     },
     {
       "severity": "WARN",
       "rule": "unsafe-rust",
       "path": "crates/http_engine/src/worker.rt",
-      "line": 140,
+      "line": 161,
       "message": "Manual unsafe code requires by-hand proof review: 'unsafe {'"
     },
     {
       "severity": "WARN",
       "rule": "unsafe-rust",
       "path": "crates/http_engine/src/worker.rt",
-      "line": 145,
-      "message": "Manual unsafe code requires by-hand proof review: 'unsafe {'"
-    },
-    {
-      "severity": "WARN",
-      "rule": "unsafe-rust",
-      "path": "crates/http_engine/src/worker.rt",
-      "line": 146,
-      "message": "Manual unsafe code requires by-hand proof review: 'unsafe {'"
-    },
-    {
-      "severity": "WARN",
-      "rule": "unsafe-rust",
-      "path": "crates/http_engine/src/worker.rt",
-      "line": 150,
-      "message": "Manual unsafe code requires by-hand proof review: 'unsafe {'"
-    },
-    {
-      "severity": "WARN",
-      "rule": "unsafe-rust",
-      "path": "crates/http_engine/src/worker.rt",
-      "line": 151,
-      "message": "Manual unsafe code requires by-hand proof review: 'unsafe {'"
-    },
-    {
-      "severity": "WARN",
-      "rule": "unsafe-rust",
-      "path": "crates/http_engine/src/worker.rt",
-      "line": 155,
-      "message": "Manual unsafe code requires by-hand proof review: 'unsafe {'"
-    },
-    {
-      "severity": "WARN",
-      "rule": "unsafe-rust",
-      "path": "crates/http_engine/src/worker.rt",
-      "line": 156,
-      "message": "Manual unsafe code requires by-hand proof review: 'unsafe {'"
-    },
-    {
-      "severity": "WARN",
-      "rule": "unsafe-rust",
-      "path": "crates/http_engine/src/worker.rt",
-      "line": 339,
-      "message": "Manual unsafe code requires by-hand proof review: 'unsafe {'"
-    },
-    {
-      "severity": "WARN",
-      "rule": "unsafe-rust",
-      "path": "crates/http_engine/src/worker.rt",
-      "line": 374,
-      "message": "Manual unsafe code requires by-hand proof review: 'unsafe {'"
-    },
-    {
-      "severity": "WARN",
-      "rule": "unsafe-rust",
-      "path": "crates/http_engine/src/worker.rt",
-      "line": 378,
-      "message": "Manual unsafe code requires by-hand proof review: 'unsafe {'"
-    },
-    {
-      "severity": "WARN",
-      "rule": "unsafe-rust",
-      "path": "crates/http_engine/src/worker.rt",
-      "line": 382,
-      "message": "Manual unsafe code requires by-hand proof review: 'unsafe {'"
-    },
-    {
-      "severity": "WARN",
-      "rule": "unsafe-rust",
-      "path": "crates/http_engine/src/worker.rt",
-      "line": 387,
-      "message": "Manual unsafe code requires by-hand proof review: 'unsafe {'"
-    },
-    {
-      "severity": "WARN",
-      "rule": "unsafe-rust",
-      "path": "crates/http_engine/src/worker.rt",
-      "line": 508,
-      "message": "Manual unsafe code requires by-hand proof review: 'unsafe {'"
-    },
-    {
-      "severity": "WARN",
-      "rule": "unsafe-rust",
-      "path": "crates/http_engine/src/worker.rt",
-      "line": 555,
-      "message": "Manual unsafe code requires by-hand proof review: 'unsafe {'"
-    },
-    {
-      "severity": "WARN",
-      "rule": "unsafe-rust",
-      "path": "crates/http_engine/src/worker.rt",
-      "line": 558,
+      "line": 168,
       "message": "Manual unsafe code requires by-hand proof review: 'unsafe {'"
     }
   ],
@@ -1084,16 +976,6 @@
     },
     {
       "crate": "cache",
-      "name": "notify",
-      "kind": "total_fn",
-      "rt_path": "crates/cache/src/shard.rt",
-      "spec_path": "",
-      "proof_path": "",
-      "axioms": 0,
-      "proved": true
-    },
-    {
-      "crate": "cache",
       "name": "id",
       "kind": "total_fn",
       "rt_path": "crates/cache/src/shard.rt",
@@ -1234,7 +1116,17 @@
     },
     {
       "crate": "cache",
-      "name": "peek",
+      "name": "found_ttl_ns",
+      "kind": "total_fn",
+      "rt_path": "crates/cache/src/shard.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "cache",
+      "name": "missing_ttl_ns",
       "kind": "total_fn",
       "rt_path": "crates/cache/src/shard.rt",
       "spec_path": "",
@@ -3354,6 +3246,16 @@
     },
     {
       "crate": "common",
+      "name": "expected_hint",
+      "kind": "total_fn",
+      "rt_path": "crates/common/src/config.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "common",
       "name": "get",
       "kind": "total_fn",
       "rt_path": "crates/common/src/config.rt",
@@ -3364,27 +3266,27 @@
     },
     {
       "crate": "common",
+      "name": "parse_ipv4_octets",
+      "kind": "total_fn",
+      "rt_path": "crates/common/src/config.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "common",
+      "name": "is_valid_ipv6_bytes",
+      "kind": "total_fn",
+      "rt_path": "crates/common/src/config.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "common",
       "name": "bytes_to_string",
-      "kind": "total_fn",
-      "rt_path": "crates/common/src/config.rt",
-      "spec_path": "",
-      "proof_path": "",
-      "axioms": 0,
-      "proved": true
-    },
-    {
-      "crate": "common",
-      "name": "string_or_default",
-      "kind": "total_fn",
-      "rt_path": "crates/common/src/config.rt",
-      "spec_path": "",
-      "proof_path": "",
-      "axioms": 0,
-      "proved": true
-    },
-    {
-      "crate": "common",
-      "name": "raw_string_or_default",
       "kind": "total_fn",
       "rt_path": "crates/common/src/config.rt",
       "spec_path": "",
@@ -3474,6 +3376,26 @@
     },
     {
       "crate": "common",
+      "name": "has_empty_domain_label",
+      "kind": "total_fn",
+      "rt_path": "crates/common/src/config.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "common",
+      "name": "parse_self_hosts",
+      "kind": "total_fn",
+      "rt_path": "crates/common/src/config.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "common",
       "name": "starts_with_bytes",
       "kind": "total_fn",
       "rt_path": "crates/common/src/config.rt",
@@ -3553,6 +3475,16 @@
       "proved": true
     },
     {
+      "crate": "common",
+      "name": "with_defaults",
+      "kind": "total_fn",
+      "rt_path": "crates/common/src/model.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
       "crate": "http_engine",
       "name": "safe_header_append",
       "kind": "theorem",
@@ -3565,6 +3497,16 @@
     {
       "crate": "http_engine",
       "name": "all_digits_append",
+      "kind": "theorem",
+      "rt_path": "",
+      "spec_path": "crates/http_engine/specs/Lib.antt",
+      "proof_path": "crates/http_engine/proofs/Lib.antt",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "http_engine",
+      "name": "all_request_id_append",
       "kind": "theorem",
       "rt_path": "",
       "spec_path": "crates/http_engine/specs/Lib.antt",
@@ -3644,6 +3586,16 @@
     },
     {
       "crate": "http_engine",
+      "name": "request_id_take_step",
+      "kind": "theorem",
+      "rt_path": "",
+      "spec_path": "crates/http_engine/specs/Lib.antt",
+      "proof_path": "crates/http_engine/proofs/Lib.antt",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "http_engine",
       "name": "safe_header_take_step",
       "kind": "theorem",
       "rt_path": "",
@@ -3704,9 +3656,59 @@
     },
     {
       "crate": "http_engine",
+      "name": "safe_header_take_step_bool",
+      "kind": "theorem",
+      "rt_path": "",
+      "spec_path": "crates/http_engine/specs/Lib.antt",
+      "proof_path": "crates/http_engine/proofs/Lib.antt",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "http_engine",
+      "name": "safe_header_at_bad_false",
+      "kind": "theorem",
+      "rt_path": "",
+      "spec_path": "crates/http_engine/specs/Lib.antt",
+      "proof_path": "crates/http_engine/proofs/Lib.antt",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "http_engine",
+      "name": "all_request_id_at_bad_false",
+      "kind": "theorem",
+      "rt_path": "",
+      "spec_path": "crates/http_engine/specs/Lib.antt",
+      "proof_path": "crates/http_engine/proofs/Lib.antt",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "http_engine",
+      "name": "is_valid_request_id_at_bad_false",
+      "kind": "theorem",
+      "rt_path": "",
+      "spec_path": "crates/http_engine/specs/Lib.antt",
+      "proof_path": "crates/http_engine/proofs/Lib.antt",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "http_engine",
       "name": "decode_peer_ip",
       "kind": "total_fn",
       "rt_path": "crates/http_engine/src/addr.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "http_engine",
+      "name": "defaults",
+      "kind": "total_fn",
+      "rt_path": "crates/http_engine/src/conn.rt",
       "spec_path": "",
       "proof_path": "",
       "axioms": 0,
@@ -3744,6 +3746,16 @@
     },
     {
       "crate": "http_engine",
+      "name": "timeout_kind",
+      "kind": "total_fn",
+      "rt_path": "crates/http_engine/src/conn.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "http_engine",
       "name": "is_timed_out",
       "kind": "total_fn",
       "rt_path": "crates/http_engine/src/conn.rt",
@@ -3754,7 +3766,47 @@
     },
     {
       "crate": "http_engine",
-      "name": "refresh_deadline",
+      "name": "enter_idle",
+      "kind": "total_fn",
+      "rt_path": "crates/http_engine/src/conn.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "http_engine",
+      "name": "begin_header_read_if_idle",
+      "kind": "total_fn",
+      "rt_path": "crates/http_engine/src/conn.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "http_engine",
+      "name": "enter_body_read",
+      "kind": "total_fn",
+      "rt_path": "crates/http_engine/src/conn.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "http_engine",
+      "name": "enter_pending_db",
+      "kind": "total_fn",
+      "rt_path": "crates/http_engine/src/conn.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "http_engine",
+      "name": "enter_writing",
       "kind": "total_fn",
       "rt_path": "crates/http_engine/src/conn.rt",
       "spec_path": "",
@@ -3934,9 +3986,179 @@
     },
     {
       "crate": "http_engine",
-      "name": "stop_and_join",
+      "name": "classify_pg_error",
       "kind": "total_fn",
       "rt_path": "crates/http_engine/src/db_pool.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "http_engine",
+      "name": "expired_job_result",
+      "kind": "total_fn",
+      "rt_path": "crates/http_engine/src/db_pool.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "http_engine",
+      "name": "status_bucket",
+      "kind": "total_fn",
+      "rt_path": "crates/http_engine/src/metrics.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "http_engine",
+      "name": "route_name",
+      "kind": "total_fn",
+      "rt_path": "crates/http_engine/src/metrics.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "http_engine",
+      "name": "status_label",
+      "kind": "total_fn",
+      "rt_path": "crates/http_engine/src/metrics.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "http_engine",
+      "name": "new",
+      "kind": "total_fn",
+      "rt_path": "crates/http_engine/src/metrics.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "http_engine",
+      "name": "inc_req",
+      "kind": "total_fn",
+      "rt_path": "crates/http_engine/src/metrics.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "http_engine",
+      "name": "inc_req_bucket",
+      "kind": "total_fn",
+      "rt_path": "crates/http_engine/src/metrics.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "http_engine",
+      "name": "inc_cache",
+      "kind": "total_fn",
+      "rt_path": "crates/http_engine/src/metrics.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "http_engine",
+      "name": "inc_db",
+      "kind": "total_fn",
+      "rt_path": "crates/http_engine/src/metrics.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "http_engine",
+      "name": "inc_accept_drop_max",
+      "kind": "total_fn",
+      "rt_path": "crates/http_engine/src/metrics.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "http_engine",
+      "name": "inc_accept_drop_emfile",
+      "kind": "total_fn",
+      "rt_path": "crates/http_engine/src/metrics.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "http_engine",
+      "name": "inc_rate_limited",
+      "kind": "total_fn",
+      "rt_path": "crates/http_engine/src/metrics.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "http_engine",
+      "name": "inc_large_pool_exhausted",
+      "kind": "total_fn",
+      "rt_path": "crates/http_engine/src/metrics.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "http_engine",
+      "name": "set_active_conns",
+      "kind": "total_fn",
+      "rt_path": "crates/http_engine/src/metrics.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "http_engine",
+      "name": "db_kind_name",
+      "kind": "total_fn",
+      "rt_path": "crates/http_engine/src/metrics.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "http_engine",
+      "name": "db_outcome_name",
+      "kind": "total_fn",
+      "rt_path": "crates/http_engine/src/metrics.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "http_engine",
+      "name": "push_labeled_metric",
+      "kind": "total_fn",
+      "rt_path": "crates/http_engine/src/metrics.rt",
       "spec_path": "",
       "proof_path": "",
       "axioms": 0,
@@ -3975,6 +4197,26 @@
     {
       "crate": "http_engine",
       "name": "is_hdr_value_ctl",
+      "kind": "total_fn",
+      "rt_path": "crates/http_engine/src/parser.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "http_engine",
+      "name": "is_request_id_byte_fn",
+      "kind": "total_fn",
+      "rt_path": "crates/http_engine/src/parser.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "http_engine",
+      "name": "is_valid_request_id",
       "kind": "total_fn",
       "rt_path": "crates/http_engine/src/parser.rt",
       "spec_path": "",
@@ -4064,7 +4306,27 @@
     },
     {
       "crate": "http_engine",
+      "name": "static_405_resp",
+      "kind": "total_fn",
+      "rt_path": "crates/http_engine/src/response.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "http_engine",
       "name": "static_error_resp",
+      "kind": "total_fn",
+      "rt_path": "crates/http_engine/src/response.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "http_engine",
+      "name": "is_header_byte_safe_fn",
       "kind": "total_fn",
       "rt_path": "crates/http_engine/src/response.rt",
       "spec_path": "",
@@ -4105,6 +4367,16 @@
     {
       "crate": "http_engine",
       "name": "write_http_json_response",
+      "kind": "total_fn",
+      "rt_path": "crates/http_engine/src/response.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "http_engine",
+      "name": "write_prometheus_response",
       "kind": "total_fn",
       "rt_path": "crates/http_engine/src/response.rt",
       "spec_path": "",
@@ -4237,6 +4509,26 @@
       "name": "encode_sockaddr_v4",
       "kind": "total_fn",
       "rt_path": "crates/http_engine/src/sys.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "http_engine",
+      "name": "ct_eq_bytes",
+      "kind": "total_fn",
+      "rt_path": "crates/http_engine/src/worker.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "http_engine",
+      "name": "route_metric_id",
+      "kind": "total_fn",
+      "rt_path": "crates/http_engine/src/worker.rt",
       "spec_path": "",
       "proof_path": "",
       "axioms": 0,
@@ -4534,7 +4826,17 @@
     },
     {
       "crate": "pg_wire",
-      "name": "pool-impl-PgPool-acquire_with_timeout-poll-ret-requires-clause-buffer_1_form",
+      "name": "pool-impl-PgPool-acquire_with_deadline_meta-poll-ret-requires-clause-buffer_1_form",
+      "kind": "theorem",
+      "rt_path": "",
+      "spec_path": "crates/pg_wire/specs/Lib.antt",
+      "proof_path": "crates/pg_wire/proofs/Lib.antt",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "pg_wire",
+      "name": "pool-is_fd_idle_alive-poll-ret-requires-clause-buffer_1_form",
       "kind": "theorem",
       "rt_path": "",
       "spec_path": "crates/pg_wire/specs/Lib.antt",
@@ -4664,6 +4966,16 @@
     },
     {
       "crate": "pg_wire",
+      "name": "duration_to_ms_nonzero",
+      "kind": "total_fn",
+      "rt_path": "crates/pg_wire/src/conn.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "pg_wire",
       "name": "message",
       "kind": "total_fn",
       "rt_path": "crates/pg_wire/src/conn.rt",
@@ -4684,7 +4996,57 @@
     },
     {
       "crate": "pg_wire",
+      "name": "is_transient_overload",
+      "kind": "total_fn",
+      "rt_path": "crates/pg_wire/src/conn.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "pg_wire",
       "name": "from_db_config",
+      "kind": "total_fn",
+      "rt_path": "crates/pg_wire/src/conn.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "pg_wire",
+      "name": "connect_timeout",
+      "kind": "total_fn",
+      "rt_path": "crates/pg_wire/src/conn.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "pg_wire",
+      "name": "io_timeout",
+      "kind": "total_fn",
+      "rt_path": "crates/pg_wire/src/conn.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "pg_wire",
+      "name": "ready_timeout",
+      "kind": "total_fn",
+      "rt_path": "crates/pg_wire/src/conn.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "pg_wire",
+      "name": "acquire_timeout",
       "kind": "total_fn",
       "rt_path": "crates/pg_wire/src/conn.rt",
       "spec_path": "",
@@ -4705,6 +5067,76 @@
     {
       "crate": "pg_wire",
       "name": "mark_unhealthy",
+      "kind": "total_fn",
+      "rt_path": "crates/pg_wire/src/conn.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "pg_wire",
+      "name": "created_at",
+      "kind": "total_fn",
+      "rt_path": "crates/pg_wire/src/conn.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "pg_wire",
+      "name": "last_used_at",
+      "kind": "total_fn",
+      "rt_path": "crates/pg_wire/src/conn.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "pg_wire",
+      "name": "mark_used",
+      "kind": "total_fn",
+      "rt_path": "crates/pg_wire/src/conn.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "pg_wire",
+      "name": "default_io_timeout",
+      "kind": "total_fn",
+      "rt_path": "crates/pg_wire/src/conn.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "pg_wire",
+      "name": "prepared_mode",
+      "kind": "total_fn",
+      "rt_path": "crates/pg_wire/src/conn.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "pg_wire",
+      "name": "take_notifications_ignored",
+      "kind": "total_fn",
+      "rt_path": "crates/pg_wire/src/conn.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "pg_wire",
+      "name": "take_read_buf_shrinks",
       "kind": "total_fn",
       "rt_path": "crates/pg_wire/src/conn.rt",
       "spec_path": "",
@@ -4744,7 +5176,7 @@
     },
     {
       "crate": "pg_wire",
-      "name": "set_io_timeout",
+      "name": "set_io_deadline",
       "kind": "total_fn",
       "rt_path": "crates/pg_wire/src/conn.rt",
       "spec_path": "",
@@ -4764,7 +5196,7 @@
     },
     {
       "crate": "pg_wire",
-      "name": "config",
+      "name": "is_idle_conn_expired",
       "kind": "total_fn",
       "rt_path": "crates/pg_wire/src/pool.rt",
       "spec_path": "",
@@ -4774,7 +5206,7 @@
     },
     {
       "crate": "pg_wire",
-      "name": "acquire",
+      "name": "config",
       "kind": "total_fn",
       "rt_path": "crates/pg_wire/src/pool.rt",
       "spec_path": "",
@@ -5004,6 +5436,16 @@
     },
     {
       "crate": "pg_wire",
+      "name": "encode_startup_with_options",
+      "kind": "total_fn",
+      "rt_path": "crates/pg_wire/src/protocol.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "pg_wire",
       "name": "encode_startup",
       "kind": "total_fn",
       "rt_path": "crates/pg_wire/src/protocol.rt",
@@ -5184,6 +5626,16 @@
     },
     {
       "crate": "pg_wire",
+      "name": "has_sqlstate_eq",
+      "kind": "total_fn",
+      "rt_path": "crates/pg_wire/src/protocol.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "pg_wire",
       "name": "is_invalid_statement",
       "kind": "total_fn",
       "rt_path": "crates/pg_wire/src/protocol.rt",
@@ -5194,7 +5646,87 @@
     },
     {
       "crate": "pg_wire",
+      "name": "is_duplicate_statement",
+      "kind": "total_fn",
+      "rt_path": "crates/pg_wire/src/protocol.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "pg_wire",
+      "name": "is_read_only_transaction",
+      "kind": "total_fn",
+      "rt_path": "crates/pg_wire/src/protocol.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "pg_wire",
+      "name": "is_cached_plan_change",
+      "kind": "total_fn",
+      "rt_path": "crates/pg_wire/src/protocol.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "pg_wire",
+      "name": "is_serialization_or_deadlock",
+      "kind": "total_fn",
+      "rt_path": "crates/pg_wire/src/protocol.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "pg_wire",
+      "name": "is_unique_violation",
+      "kind": "total_fn",
+      "rt_path": "crates/pg_wire/src/protocol.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "pg_wire",
+      "name": "is_query_canceled",
+      "kind": "total_fn",
+      "rt_path": "crates/pg_wire/src/protocol.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "pg_wire",
+      "name": "is_too_many_connections",
+      "kind": "total_fn",
+      "rt_path": "crates/pg_wire/src/protocol.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "pg_wire",
       "name": "is_fatal_connection",
+      "kind": "total_fn",
+      "rt_path": "crates/pg_wire/src/protocol.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "pg_wire",
+      "name": "invalidates_connection",
       "kind": "total_fn",
       "rt_path": "crates/pg_wire/src/protocol.rt",
       "spec_path": "",
@@ -5334,7 +5866,37 @@
     },
     {
       "crate": "pg_wire",
+      "name": "stmt_name_for",
+      "kind": "total_fn",
+      "rt_path": "crates/pg_wire/src/queries.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "pg_wire",
       "name": "is_invalid_stmt_err",
+      "kind": "total_fn",
+      "rt_path": "crates/pg_wire/src/queries.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "pg_wire",
+      "name": "is_duplicate_stmt_err",
+      "kind": "total_fn",
+      "rt_path": "crates/pg_wire/src/queries.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "pg_wire",
+      "name": "is_serialization_or_deadlock_err",
       "kind": "total_fn",
       "rt_path": "crates/pg_wire/src/queries.rt",
       "spec_path": "",
@@ -6464,6 +7026,16 @@
     },
     {
       "crate": "security",
+      "name": "shard_index_seeded",
+      "kind": "total_fn",
+      "rt_path": "crates/security/src/gcra.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "security",
       "name": "shard_index",
       "kind": "total_fn",
       "rt_path": "crates/security/src/gcra.rt",
@@ -6485,6 +7057,36 @@
     {
       "crate": "security",
       "name": "limit_key_ip",
+      "kind": "total_fn",
+      "rt_path": "crates/security/src/gcra.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "security",
+      "name": "trim_ows",
+      "kind": "total_fn",
+      "rt_path": "crates/security/src/gcra.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "security",
+      "name": "parse_xff_from_right",
+      "kind": "total_fn",
+      "rt_path": "crates/security/src/gcra.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "security",
+      "name": "extract_client_key_with_xff",
       "kind": "total_fn",
       "rt_path": "crates/security/src/gcra.rt",
       "spec_path": "",
@@ -6554,6 +7156,26 @@
     },
     {
       "crate": "security",
+      "name": "prune_and_shrink",
+      "kind": "total_fn",
+      "rt_path": "crates/security/src/gcra.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "security",
+      "name": "new_seeded_bounded",
+      "kind": "total_fn",
+      "rt_path": "crates/security/src/gcra.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "security",
       "name": "new_seeded",
       "kind": "total_fn",
       "rt_path": "crates/security/src/gcra.rt",
@@ -6605,6 +7227,16 @@
     {
       "crate": "security",
       "name": "parse_port",
+      "kind": "total_fn",
+      "rt_path": "crates/security/src/origin_guard.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "security",
+      "name": "is_exact_origin_bytes",
       "kind": "total_fn",
       "rt_path": "crates/security/src/origin_guard.rt",
       "spec_path": "",
@@ -7004,6 +7636,16 @@
     },
     {
       "crate": "security",
+      "name": "has_empty_domain_label",
+      "kind": "total_fn",
+      "rt_path": "crates/security/src/url_validate.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "security",
       "name": "parse_port",
       "kind": "total_fn",
       "rt_path": "crates/security/src/url_validate.rt",
@@ -7074,7 +7716,27 @@
     },
     {
       "crate": "security",
-      "name": "normalize_opt_web_url",
+      "name": "is_self_host",
+      "kind": "total_fn",
+      "rt_path": "crates/security/src/url_validate.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "security",
+      "name": "is_self_host_url",
+      "kind": "total_fn",
+      "rt_path": "crates/security/src/url_validate.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "security",
+      "name": "normalize_opt_web_url_with_self",
       "kind": "total_fn",
       "rt_path": "crates/security/src/url_validate.rt",
       "spec_path": "",
@@ -7095,6 +7757,16 @@
     {
       "crate": "security",
       "name": "normalize_opt_text",
+      "kind": "total_fn",
+      "rt_path": "crates/security/src/url_validate.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "security",
+      "name": "validate_link_fields_with_self_hosts",
       "kind": "total_fn",
       "rt_path": "crates/security/src/url_validate.rt",
       "spec_path": "",
@@ -7135,6 +7807,16 @@
     {
       "crate": "security",
       "name": "drop",
+      "kind": "total_fn",
+      "rt_path": "crates/security/src/webhook.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "security",
+      "name": "new_enterprise",
       "kind": "total_fn",
       "rt_path": "crates/security/src/webhook.rt",
       "spec_path": "",
@@ -7195,6 +7877,26 @@
     {
       "crate": "security",
       "name": "push_usize_decimal",
+      "kind": "total_fn",
+      "rt_path": "crates/security/src/webhook.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "security",
+      "name": "push_u64_decimal",
+      "kind": "total_fn",
+      "rt_path": "crates/security/src/webhook.rt",
+      "spec_path": "",
+      "proof_path": "",
+      "axioms": 0,
+      "proved": true
+    },
+    {
+      "crate": "security",
+      "name": "format_ip_addr",
       "kind": "total_fn",
       "rt_path": "crates/security/src/webhook.rt",
       "spec_path": "",
@@ -7844,7 +8546,7 @@
     },
     {
       "crate": "views",
-      "name": "is_known_field",
+      "name": "known_field_bit",
       "kind": "total_fn",
       "rt_path": "crates/views/src/json.rt",
       "spec_path": "",

@@ -5,13 +5,13 @@
 <h1 align="center">rattle-short</h1>
 
 <p align="center">
-  <strong>A production PostgreSQL-backed URL shortener rebuilt from Rust in <a href="https://github.com/anthropics/rattle">Anthropic's Rattle</a> — formally verified in AnTT down to x86-64 machine code bytes, 2.0×–2.6× faster than Rust Axum in a 637 KiB static binary.</strong>
+  <strong>A production PostgreSQL-backed URL shortener rebuilt from Rust in <a href="https://github.com/anthropics/rattle">Anthropic's Rattle</a> — formally verified in AnTT down to x86-64 machine code bytes, 2.0×–2.8× faster than Rust Axum in a 741 KiB static binary.</strong>
 </p>
 
 <p align="center">
-  <a href="docs/VERIFICATION_AUDIT.md"><img src="https://img.shields.io/badge/AnTT%20theorems-358%20proved-16a34a?style=flat" alt="358 AnTT theorems proved" /></a>
+  <a href="docs/VERIFICATION_AUDIT.md"><img src="https://img.shields.io/badge/AnTT%20theorems-365%20proved-16a34a?style=flat" alt="365 AnTT theorems proved" /></a>
   <a href="docs/VERIFICATION_AUDIT.md"><img src="https://img.shields.io/badge/axioms%20%2F%20FFI-0%20%2F%200-16a34a?style=flat" alt="0 axioms / 0 FFI" /></a>
-  <img src="https://img.shields.io/badge/binary-637%20KiB%20static%20ELF-4a5deb?style=flat" alt="637 KiB static ELF" />
+  <img src="https://img.shields.io/badge/binary-741%20KiB%20static%20ELF-4a5deb?style=flat" alt="741 KiB static ELF" />
   <img src="https://img.shields.io/badge/8c%20hot__302-628k%20RPS%20(2.25%C3%97)-4a5deb?style=flat" alt="628k RPS" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue?style=flat" alt="MIT License" /></a>
   <a href="https://u.lou2.kr"><img src="https://img.shields.io/badge/live-u.lou2.kr-4a5deb?style=flat" alt="Live u.lou2.kr" /></a>
@@ -27,7 +27,17 @@
 
 > **Experimental showcase — not independently security-audited.** Rattle is an unmaintained research preview with known verification gaps ([honest limitations](#honest-limitations--rattle-trade-offs)). This repository ports our production Rust shortener ([`lee-lou2/url-shortener`](https://github.com/lee-lou2/url-shortener), live at [`u.lou2.kr`](https://u.lou2.kr)) to test Rattle on a **real, networked, PostgreSQL-backed web service** — with **0 axioms, 0 FFI, 0 glibc, 18/18 E2E parity (0 diffs)**, and reproducible apples-to-apples benchmarks.
 
-## Headline Results (AMD EPYC 7B13, 24 vCPU, PostgreSQL 16.16)
+## What's New in `v0.2.0` (Enterprise Hardening)
+
+While preserving **0 axioms, 0 FFI, and 0 hot-path locks/atomics**, `v0.2.0` is **100% machine-verified on x86-64 Linux** (`50/50` Bazel AnTT verdict targets, **`7/7` unit tests**, **`18/18` Rust parity (0 diffs)**, **`9/9` enterprise chaos scenarios**, `1.63 MiB` idle RSS, `unsafe` cut `30 → 12` — see [`docs/VERIFICATION_AUDIT.md`](docs/VERIFICATION_AUDIT.md)):
+
+- **HTTP & Lifecycle Resilience:** Separate Slowloris deadlines (`IDLE_TIMEOUT_SECS`, `HEADER_TIMEOUT_SECS`, `BODY_TIMEOUT_SECS`, `REQ_TIMEOUT_SECS`), `414`/`417`/`504` status handling, `503 + Retry-After: 1` overload shedding, and graceful `SIGTERM` drain (`SHUTDOWN_GRACE_SECS`, `SHUTDOWN_READINESS_DELAY_MS`, K8s 1.30+ native `preStop.sleep`).
+- **PostgreSQL Production Resilience:** Configurable timeouts (`DB_CONNECT_TIMEOUT_MS`, `DB_IO_TIMEOUT_MS`, `DB_STATEMENT_TIMEOUT_MS`, `DB_CONN_MAX_LIFETIME_SECS`), bounded offload queue (`DB_QUEUE_MAX_LEN`), PG restart recovery, **PgBouncer `unnamed` prepared mode** (with `42P05` auto-recovery), and **advisory-locked migrations**.
+- **Security & Abuse Controls:** Bounded GCRA (`RATE_LIMIT_MAX_ENTRIES`), `TRUSTED_PROXY_DEPTH` right-to-left `X-Forwarded-For` support, `SELF_HOSTS` self-shortening guard, production fail-fast credential/CORS validation, `Referrer-Policy` / `X-Frame-Options` / `Permissions-Policy` headers, optional `ENABLE_HSTS`.
+- **Wired Zero-FFI Webhooks & Observability:** Loopback `WEBHOOK_EGRESS_PROXY` wired to Envoy/Caddy TLS egress proxy with **HMAC-SHA256 signing** (`WEBHOOK_SIGNING_SECRET`), zero-atomic per-worker Prometheus `/metrics` (`METRICS_ENABLED`, `METRICS_TOKEN`), and structured `LOG_LEVEL`/`LOG_FORMAT` lifecycle logs.
+- **Turnkey Zero-FFI Sidecar Blueprints (`deploy/enterprise/`):** Docker Compose + hardened Kubernetes manifests (`HPA`, `PDB`, `NetworkPolicy`, `ServiceMonitor`, `ExternalSecret`, `PgBouncer`/`stunnel` TLS sidecar, `Envoy` HTTPS egress proxy), [`SECURITY.md`](SECURITY.md), [`docs/PRODUCTION_GUIDE.md`](docs/PRODUCTION_GUIDE.md), [`CONTRIBUTING.md`](CONTRIBUTING.md), and GitHub Actions CI.
+
+## Headline Results (`v0.1.0` Measured — AMD EPYC 7B13, 24 vCPU, PostgreSQL 16.16)
 
 - **2.00×–2.62× faster than Rust (`Axum 0.8 + SQLx + moka + mimalloc`) across every non-WAL-bound workload:**
   - **1-core `hot_302`:** `46,943` → **`93,690 RPS`** (**`2.00×`**) · p99 `1.63 ms → 0.78 ms`
@@ -51,9 +61,9 @@
   <img alt="rattle-short end-to-end architecture and formal verification pipeline" src="docs/diagrams/architecture-light.png" width="100%">
 </picture>
 
-- **Compile time:** 7 Rattle library crates + `src/main.rt` + `specs/*.antt` + `proofs/*.antt` (`391` proven `#[total]` functions, `358` AnTT theorems, `0` axioms, `0` FFI) are checked by **AnTT** and compiled by **Rattle's verified self-hosted O3 backend** (`o3 = True, whole_program = True`, NOT LLVM) into a single `637 KiB` static x86-64 Linux ELF binary packaged in `FROM scratch`.
+- **Compile time:** 7 Rattle library crates + `src/main.rt` + `specs/*.antt` + `proofs/*.antt` (`465` proven `#[total]` functions, `365` AnTT theorems, `0` axioms, `0` FFI, `12` audited `unsafe` blocks) are checked by **AnTT** and compiled by **Rattle's verified self-hosted O3 backend** (`o3 = True, whole_program = True`, NOT LLVM) into a single `741 KiB` static x86-64 Linux ELF binary packaged in `FROM scratch`.
 - **Runtime:** Each pinned `SO_REUSEPORT` + `epoll` core owns its connection slab and a lock-free 1,024-slot L0 `WorkerCache` backed by 128 cache-line-aligned (`#[repr(align(128))]`) L1 shards storing pre-baked HTTP/1.1 wire slices. Cached redirects finish in a **single `send_message(MSG_NOSIGNAL)`** syscall (pre-baked wire + 1s-cached RFC 7231 `Date:` header) with **zero heap allocations** and zero `Arc` refcount bouncing.
-- **Persistence:** Cache misses, `POST /v1/urls`, and `GET /ready` offload from `epoll` workers to a bounded synchronous DB worker pool (`min(db_max_connections, 32)`) returning via `eventfd2` + `conn_gen` ABA guard. Pure-Rattle `pg_wire` speaks PostgreSQL v3 (Cleartext / MD5 / `SCRAM-SHA-256`) with parameterized `Bind` only (zero SQL interpolation) and `SELECT`-before-`INSERT ON CONFLICT DO NOTHING` (zero `urls_id_seq` burn on duplicates).
+- **Persistence:** Cache misses, `POST /v1/urls`, and `GET /ready` offload from `epoll` workers to a bounded synchronous DB worker pool (`min(db_max_connections, 64)`) returning via `eventfd2` + `conn_gen` ABA guard. Pure-Rattle `pg_wire` speaks PostgreSQL v3 (Cleartext / MD5 / `SCRAM-SHA-256`) with parameterized `Bind` only (zero SQL interpolation) and `SELECT`-before-`INSERT ON CONFLICT DO NOTHING` (zero `urls_id_seq` burn on duplicates).
 
 ## Hot Path: Rust (`Axum 0.8`) vs. Rattle (Direct `epoll`)
 
@@ -65,7 +75,7 @@
 
 On a cached `GET /{short_key}` redirect, `rattle-short` collapses 7 async Rust middleware/reactor stages down to 4 direct, bounded, allocation-free layers while emitting byte-identical HTTP/1.1 wire responses (`184 B` for `302`, including the 37-byte `Date:` header for strict Hyper parity).
 
-## Benchmarks (Real Measured Data)
+## Benchmarks (Real Measured Data — `v0.1.0`)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/diagrams/benchmarks-dark.png">
@@ -102,14 +112,17 @@ Environment: AMD EPYC 7B13 (`avx2, bmi2, popcnt, aes, sha_ni`), 24 vCPUs, 47 GiB
 
 | Systems & Verification Metric | Rust (`Axum 0.8 + moka`) | Rattle (`o3 + whole_program`) | Ratio |
 |---|---:|---:|---:|
-| Binary size | 9.06 MiB (dynamic glibc) | **637.0 KiB** (static zero-glibc) | **14.5× smaller** |
-| Idle RSS | 16.02 MiB | **1.14 MiB** | **14.1× smaller** |
-| Peak Load RSS (8 cores @ 639k RPS) | 37.26 MiB | **8.36 MiB** | **4.5× smaller** |
+| Binary size (`v0.2.0`) | 9.05 MiB (dynamic glibc) | **740.8 KiB** (static zero-glibc) | **12.5× smaller** |
+| Idle RSS (`v0.2.0` / `v0.1.0`) | 16.28 MiB / 16.02 MiB | **1.63 MiB** / **1.14 MiB** | **10.0×–14.1× smaller** |
+| Peak Load RSS (8c `v0.1.0` / 4c `v0.2.0`) | 37.26 / 27.91 MiB | **8.36 / 9.02 MiB** | **3.1×–4.5× smaller** |
 | Cold start to `/health` 200 | 19.04 ms | **19.12 ms** | 1.00× |
 | 1-line incremental release rebuild | 47.98 s (`lto="thin"`) | **2.19 s** (with proof checking) | **21.9× faster** |
-| Proven `#[total]` fns / AnTT theorems | 0 / 0 | **391 / 358** | — |
+| Proven `#[total]` fns / AnTT theorems (`v0.2.0`) | 0 / 0 | **465 / 365** | — |
 | Axioms / FFI axioms / `proved = False` | unverified | **0 / 0 / 0** | — |
-| Unit tests / E2E parity vs Rust + PG16 | 17/17 E2E | **5/5 unit · 18/18 E2E (0 diffs)** | 100% parity |
+| `unsafe-rust` audit warnings (`v0.2.0`) | — | **12** (down from 30; capped `--max-unsafe 30`) | — |
+| Unit / E2E Parity / Enterprise Chaos (`v0.2.0`) | 17/17 E2E | **7/7 unit · 18/18 E2E (0 diffs) · 9/9 chaos** | 100% pass |
+
+**`v0.2.0` Verified Regression Check (8 vCPU Intel Xeon @ 2.20 GHz, PG16, `0` errors):** `1c hot_302` **70,279 vs 28,418 RPS (`2.47×`)**, `1c 16× pipeline` **633,996 vs 24,764 RPS (`25.60×`)**, `1c create_dup` **18,189 vs 6,537 RPS (`2.78×`)**, `4c cold_miss` **115,888 vs 57,372 RPS (`2.02×`)**, `4c create_dup` **45,292 vs 17,511 RPS (`2.59×`)**.
 
 ## Formal Verification Chain & Theorem Catalog
 
@@ -119,17 +132,17 @@ Environment: AMD EPYC 7B13 (`avx2, bmi2, popcnt, aes, sha_ni`), 24 vCPUs, 47 GiB
   <img alt="Formal verification chain and honest TCB boundary" src="docs/diagrams/verification-chain-light.png" width="100%">
 </picture>
 
-Verified verdict SHA-256: `44dbc71e7e1d7e145c9752fe171c1c317791c9283ec9c49ffb8534b762bf2785` · Full audit: [`docs/VERIFICATION_AUDIT.md`](docs/VERIFICATION_AUDIT.md).
+Verified `v0.2.0` verdict SHA-256: `c59c1424bada806bf8d39c0cf8a75f83d5ca23bdcd74c4c1a430afdf771e2df3` · Full audit: [`docs/VERIFICATION_AUDIT.md`](docs/VERIFICATION_AUDIT.md).
 
 | Crate | Implementation (`.rt`) | Specs / Proofs (`.antt`) | Core Property | `Allows.antt` / Scope |
 |---|---|---|---|---|
-| **`common`** | [`config.rt`](crates/common/src/config.rt), [`error.rt`](crates/common/src/error.rt), [`model.rt`](crates/common/src/model.rt), [`constants.rt`](crates/common/src/constants.rt) | [`specs/Lib.antt`](crates/common/specs/Lib.antt), [`proofs/Lib.antt`](crates/common/proofs/Lib.antt), [`proofs/Invariants.antt`](crates/common/proofs/Invariants.antt) | Validated port/pool/rate bounds; `400 ≤ status < 600` & generic 5xx | Pure `allocations` |
+| **`common`** | [`config.rt`](crates/common/src/config.rt), [`error.rt`](crates/common/src/error.rt), [`model.rt`](crates/common/src/model.rt), [`constants.rt`](crates/common/src/constants.rt) | [`specs/Lib.antt`](crates/common/specs/Lib.antt), [`proofs/Lib.antt`](crates/common/proofs/Lib.antt), [`proofs/Invariants.antt`](crates/common/proofs/Invariants.antt) | Validated port/pool/rate/timeout bounds; `400 ≤ status < 600` & generic 5xx | Pure `allocations` |
 | **`codec`** | [`short_key.rt`](crates/codec/src/short_key.rt), [`base64.rt`](crates/codec/src/base64.rt), [`hex.rt`](crates/codec/src/hex.rt), [`sha256.rt`](crates/codec/src/sha256.rt), [`hmac.rt`](crates/codec/src/hmac.rt), [`pbkdf2.rt`](crates/codec/src/pbkdf2.rt), [`md5.rt`](crates/codec/src/md5.rt), [`csprng.rt`](crates/codec/src/csprng.rt) | [`ShortKey.antt`](crates/codec/proofs/ShortKey.antt), [`Base64.antt`](crates/codec/proofs/Base64.antt), [`Sha256.antt`](crates/codec/proofs/Sha256.antt), [`Hmac.antt`](crates/codec/proofs/Hmac.antt), [`Md5.antt`](crates/codec/proofs/Md5.antt), [`Hex.antt`](crates/codec/proofs/Hex.antt) | Base62 unconditional bijection (`id ≤ 3843` fix); strict RFC 4648 Base64; FIPS 180-4 SHA-256 & `v2` dedupe injectivity; HMAC/PBKDF2/MD5 | Pure `no_more`; `csprng` → `getrandom` only |
-| **`security`** | [`ssrf.rt`](crates/security/src/ssrf.rt), [`url_validate.rt`](crates/security/src/url_validate.rt), [`origin_guard.rt`](crates/security/src/origin_guard.rt), [`gcra.rt`](crates/security/src/gcra.rt), [`webhook.rt`](crates/security/src/webhook.rt) | [`Ssrf.antt`](crates/security/proofs/Ssrf.antt), [`UrlValidate.antt`](crates/security/proofs/UrlValidate.antt), [`OriginGuard.antt`](crates/security/proofs/OriginGuard.antt), [`Gcra.antt`](crates/security/proofs/Gcra.antt) | 21+ IPv4/IPv6 SSRF ranges blocked; `http(s)` allow-list; W3C Fetch Metadata exact table; overflow-free GCRA + IPv6 `/64` | Pure `allocations`; `webhook_io` 17 syscalls |
+| **`security`** | [`ssrf.rt`](crates/security/src/ssrf.rt), [`url_validate.rt`](crates/security/src/url_validate.rt), [`origin_guard.rt`](crates/security/src/origin_guard.rt), [`gcra.rt`](crates/security/src/gcra.rt), [`webhook.rt`](crates/security/src/webhook.rt) | [`Ssrf.antt`](crates/security/proofs/Ssrf.antt), [`UrlValidate.antt`](crates/security/proofs/UrlValidate.antt), [`OriginGuard.antt`](crates/security/proofs/OriginGuard.antt), [`Gcra.antt`](crates/security/proofs/Gcra.antt) | 21+ IPv4/IPv6 SSRF ranges blocked; `SELF_HOSTS`; W3C Fetch Metadata exact table; bounded GCRA + IPv6 `/64` + `TRUSTED_PROXY_DEPTH`; loopback egress proxy + HMAC-SHA256 | Pure `allocations`; `webhook_io` 17 syscalls |
 | **`views`** | [`html.rt`](crates/views/src/html.rt), [`csp.rt`](crates/views/src/csp.rt), [`json.rt`](crates/views/src/json.rt), [`redirect.rt`](crates/views/src/redirect.rt) | [`Html.antt`](crates/views/proofs/Html.antt), [`Csp.antt`](crates/views/proofs/Csp.antt), [`Json.antt`](crates/views/proofs/Json.antt), [`Invariants.antt`](crates/views/proofs/Invariants.antt) | Total HTML escaping (`<`, `>`, `"`, `'`, `&`), CRLF→LF SHA-256 CSP, strict JSON/status mapping, cache re-validation | Pure `allocations` |
-| **`http_engine`** | [`parser.rt`](crates/http_engine/src/parser.rt), [`router.rt`](crates/http_engine/src/router.rt), [`response.rt`](crates/http_engine/src/response.rt), [`conn.rt`](crates/http_engine/src/conn.rt), [`worker.rt`](crates/http_engine/src/worker.rt), [`server.rt`](crates/http_engine/src/server.rt) | [`specs/Lib.antt`](crates/http_engine/specs/Lib.antt), [`proofs/Lib.antt`](crates/http_engine/proofs/Lib.antt), [`proofs/Invariants.antt`](crates/http_engine/proofs/Invariants.antt) | Bounded zero-copy parser; `CL+TE` smuggling rejection; `nosniff` + zero-CRLF invariants; single `send_message` + 1 s `Date:` splice | Pure parser/router/response + thin `epoll`/DB runtime |
-| **`cache`** | [`key.rt`](crates/cache/src/key.rt), [`wire.rt`](crates/cache/src/wire.rt), [`shard.rt`](crates/cache/src/shard.rt), [`local.rt`](crates/cache/src/local.rt), [`clock.rt`](crates/cache/src/clock.rt) | [`specs/Lib.antt`](crates/cache/specs/Lib.antt), [`proofs/Lib.antt`](crates/cache/proofs/Lib.antt), [`proofs/Invariants.antt`](crates/cache/proofs/Invariants.antt) | `shard_of < 128`, `local_slot < 1024`, overflow-free byte cap, `random_key` check before `Arc`, TTL ≤ 60 s, LFU-CLOCK termination | Pure core + coarse clock + 128-shard `Mutex` |
-| **`pg_wire`** | [`protocol.rt`](crates/pg_wire/src/protocol.rt), [`auth.rt`](crates/pg_wire/src/auth.rt), [`conn.rt`](crates/pg_wire/src/conn.rt), [`pool.rt`](crates/pg_wire/src/pool.rt), [`queries.rt`](crates/pg_wire/src/queries.rt) | [`specs/Lib.antt`](crates/pg_wire/specs/Lib.antt), [`proofs/Lib.antt`](crates/pg_wire/proofs/Lib.antt), [`proofs/Invariants.antt`](crates/pg_wire/proofs/Invariants.antt) | Checked PG v3 framing, parameterized `Bind` only (zero SQLi), `SCRAM-SHA-256`, 0-seq-burn dedupe | Pure framing/auth + thin TCP pool |
+| **`http_engine`** | [`parser.rt`](crates/http_engine/src/parser.rt), [`router.rt`](crates/http_engine/src/router.rt), [`response.rt`](crates/http_engine/src/response.rt), [`conn.rt`](crates/http_engine/src/conn.rt), [`worker.rt`](crates/http_engine/src/worker.rt), [`server.rt`](crates/http_engine/src/server.rt) | [`specs/Lib.antt`](crates/http_engine/specs/Lib.antt), [`proofs/Lib.antt`](crates/http_engine/proofs/Lib.antt), [`proofs/Invariants.antt`](crates/http_engine/proofs/Invariants.antt) | Bounded zero-copy parser; `CL+TE` smuggling rejection; `nosniff` + zero-CRLF + security headers; single `send_message` + 1 s `Date:` splice; zero-atomic `/metrics`; graceful drain | Pure parser/router/response + thin `epoll`/DB runtime |
+| **`cache`** | [`key.rt`](crates/cache/src/key.rt), [`wire.rt`](crates/cache/src/wire.rt), [`shard.rt`](crates/cache/src/shard.rt), [`local.rt`](crates/cache/src/local.rt), [`clock.rt`](crates/cache/src/clock.rt) | [`specs/Lib.antt`](crates/cache/specs/Lib.antt), [`proofs/Lib.antt`](crates/cache/proofs/Lib.antt), [`proofs/Invariants.antt`](crates/cache/proofs/Invariants.antt) | `shard_of < 128`, `local_slot < 1024`, overflow-free byte cap, `random_key` check before `Arc`, configurable TTL, LFU-CLOCK termination | Pure core + coarse clock + 128-shard `Mutex` |
+| **`pg_wire`** | [`protocol.rt`](crates/pg_wire/src/protocol.rt), [`auth.rt`](crates/pg_wire/src/auth.rt), [`conn.rt`](crates/pg_wire/src/conn.rt), [`pool.rt`](crates/pg_wire/src/pool.rt), [`queries.rt`](crates/pg_wire/src/queries.rt) | [`specs/Lib.antt`](crates/pg_wire/specs/Lib.antt), [`proofs/Lib.antt`](crates/pg_wire/proofs/Lib.antt), [`proofs/Invariants.antt`](crates/pg_wire/proofs/Invariants.antt) | Checked PG v3 framing, parameterized `Bind` only (zero SQLi), `SCRAM-SHA-256`, 0-seq-burn dedupe, advisory-locked migrations & unnamed recovery | Pure framing/auth + thin TCP pool |
 
 ## Quick Start
 
@@ -144,7 +157,7 @@ bazel test //crates/...
 
 ### 2. Run in `FROM scratch` Container
 
-[`Dockerfile`](Dockerfile) ships **only** the `637 KiB` static ELF binary (`USER 65532:65532`, zero shell, zero libc):
+[`Dockerfile`](Dockerfile) ships **only** the `741 KiB` static ELF binary (`USER 65532:65532`, zero shell, zero libc):
 
 ```bash
 mkdir -p dist && cp bazel-bin/url_shortener dist/url-shortener-rattle && chmod 0555 dist/url-shortener-rattle
@@ -155,9 +168,13 @@ docker run --rm -p 3000:3000 \
   rattle-short:local
 ```
 
-### 3. Kubernetes / Traefik v3.7 Zero-Downtime Failover
+### 3. Production Enterprise Deployment (Zero-FFI TLS Sidecars)
 
-See [`deploy/k3s/ROLLOUT.md`](deploy/k3s/ROLLOUT.md) and [`deploy/k3s/url-shortener.yaml`](deploy/k3s/url-shortener.yaml) for the Traefik v3.7 `TraefikService` failover topology (x86-64 `rattle-short` primary with optional ARM64 Rust standby fallback).
+For encrypted managed PostgreSQL (RDS / Cloud SQL / CNPG) and verified `https://` webhooks without adding FFI axioms:
+
+- **Turnkey Docker Compose & Hardened K8s (`HPA`, `PDB`, `NetworkPolicy`, `ServiceMonitor`, PgBouncer/`stunnel` + Envoy egress):** [`deploy/enterprise/`](deploy/enterprise/)
+- **Day-1 SRE Runbook & Unified Env Var Matrix:** [`docs/PRODUCTION_GUIDE.md`](docs/PRODUCTION_GUIDE.md)
+- **k3s / Traefik v3.7 Zero-Downtime Failover:** [`deploy/k3s/ROLLOUT.md`](deploy/k3s/ROLLOUT.md) and [`deploy/k3s/url-shortener.yaml`](deploy/k3s/url-shortener.yaml)
 
 ## API Contract
 
@@ -166,10 +183,11 @@ Drop-in compatible with [`lee-lou2/url-shortener`](https://github.com/lee-lou2/u
 | Method | Path | Behavior |
 |---|---|---|
 | `GET` | `/` | Dark glassmorphism web UI (stateless, zero CDN, startup SHA-256 CSP) |
-| `POST` | `/v1/urls` | Create or reuse short link (`201` new / `200` dup, `OriginGuard` + GCRA) |
+| `POST` | `/v1/urls` | Create or reuse short link (`201` new / `200` dup, `OriginGuard` + bounded GCRA) |
 | `GET` / `HEAD` | `/{short_key}` | `302 Found` (plain) or `200 OK` HTML (deep-link / OG); `HEAD` skips webhooks |
-| `GET` | `/health` | `{"status":"ok","version":"0.1.0","engine":"rattle"}` |
-| `GET` | `/ready` | PostgreSQL `SELECT 1` probe (2 s timeout, `200` / `503`) |
+| `GET` | `/health` | `{"status":"ok","version":"0.2.0","engine":"rattle"}` |
+| `GET` | `/ready` | PostgreSQL `SELECT 1` probe (`200` / `503 + Retry-After: 1`; immediate `503` while draining) |
+| `GET` / `HEAD` | `/metrics` | Prometheus metrics (`METRICS_ENABLED`, optional `METRICS_TOKEN` or trusted peer in prod) |
 | `GET` | `/.well-known/rattle-proofs.json` | Embedded theorem manifest & TCB boundary (avoids `/proofs` Base62 collision) |
 
 ## Honest Limitations & Rattle Trade-offs
@@ -178,14 +196,15 @@ Formal verification proves code satisfies its specification — it does **not** 
 
 1. **Rattle is an unaudited research preview:** Known verification holes exist, and upstream warns against relying on it for critical production security.
 2. **Trusted `.rt → MIR` frontend & AnTT kernel:** Formal semantics cover lowered MIR, not surface `.rt` syntax; the bootstrapped `rattle` compiler itself is unverified.
-3. **Model vs. silicon & OS:** Proofs terminate at `x86-model` and the Linux syscall model; match against real hardware/kernel is tested, not proved.
-4. **Not proven:** Constant-time execution (timing/side channels), stack/heap OOM abort-freedom, liveness, PostgreSQL engine correctness, and edge TLS termination.
-5. **Plaintext PG v3 & `https://` webhooks (zero-FFI trade-off):** To stay at **0 FFI axioms**, `pg_wire` runs plaintext inside trusted private/loopback networks, and webhooks deliver `http://` natively with DNS pinning (accepting `https://` at create for dedupe parity and declining TLS dispatch cleanly unless an external egress proxy sidecar is configured).
-6. **Target architecture:** **x86-64-v3 Linux only** (AVX2/BMI2, no macOS or ARM64 backend yet).
+3. **Model vs. silicon & OS:** Proofs terminate at `x86-model` and the **Linux 6.18** syscall model; live benchmarks/E2E ran on **Linux 6.6.159+** and hardware match is tested, not proved.
+4. **Manual `unsafe` blocks:** The `v0.2.0` audit cuts `unsafe-rust` warnings from `30` down to **`12`** inside `crates/http_engine/src/{server,sys,worker}.rt` (capped via `--max-unsafe 30` in CI).
+5. **Not proven:** Constant-time execution (timing/side channels), stack/heap OOM abort-freedom, liveness, PostgreSQL engine correctness, and edge/sidecar TLS termination.
+6. **Zero-FFI TLS via sidecars:** To stay at **0 FFI axioms**, `pg_wire` speaks plaintext on `127.0.0.1` and `https://` webhooks delegate through a loopback `WEBHOOK_EGRESS_PROXY` sidecar (declined cleanly without plaintext downgrade when unset). Use [`deploy/enterprise/`](deploy/enterprise/) in production.
+7. **Target architecture:** **x86-64-v3 Linux only** (AVX2/BMI2, no macOS or ARM64 backend yet).
 
 ## Docs & Links
 
-[Verification Audit](docs/VERIFICATION_AUDIT.md) · [Benchmark Report](bench/REPORT.md) · [Kubernetes Rollout](deploy/k3s/ROLLOUT.md) · [Reference Rust Repo](https://github.com/lee-lou2/url-shortener) · [Live Service (`u.lou2.kr`)](https://u.lou2.kr)
+[Production Guide](docs/PRODUCTION_GUIDE.md) · [Security Policy](SECURITY.md) · [Verification Audit](docs/VERIFICATION_AUDIT.md) · [Benchmark Report](bench/REPORT.md) · [Enterprise Sidecars](deploy/enterprise/docker-compose.yaml) · [Kubernetes Rollout](deploy/k3s/ROLLOUT.md) · [Contributing](CONTRIBUTING.md) · [Reference Rust Repo](https://github.com/lee-lou2/url-shortener) · [Live Service (`u.lou2.kr`)](https://u.lou2.kr)
 
 ## License & Acknowledgments
 

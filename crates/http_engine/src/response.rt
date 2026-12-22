@@ -1,5 +1,5 @@
 // Copyright 2026 url-shortener-rattle
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 
 //! Pre-baked static HTTP/1.1 wire responses and formally verified framing writers.
 //!
@@ -7,11 +7,12 @@
 //! - Literal `X-Content-Type-Options: nosniff\r\n` header present before `\r\n\r\n`.
 //! - Exact `Content-Length` decimal byte count matching the emitted body.
 //! - Zero `\r`, `\n`, or `\0` bytes inside any interpolated header value.
-//!
-//! Static responses omit `Date:` and expose `head_len` (index right after
-//! `\r\n\r\n`) so workers can either emit the slice directly in a single
-//! `sendto(MSG_NOSIGNAL)` syscall OR splice a 1s-cached 37-byte RFC 7231 `Date:`
-//! header at `head_len - 2` via a single `std::io::send_message` call.
+//! - RFC 9110 §15.5.6 `Allow:` header on every `405 Method Not Allowed`.
+//! - `Retry-After: 1\r\n` on `429` and `503` responses.
+//! - `Referrer-Policy`, `X-Frame-Options`, `Permissions-Policy` on HTML responses,
+//!   and optional `Strict-Transport-Security` when `ENABLE_HSTS=true`.
+
+use crate::router::AllowKind;
 
 pub static RESP_100_CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
 
@@ -19,76 +20,103 @@ pub static RESP_100_CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
 pub static RESP_404: &[u8] = b"HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nX-Content-Type-Options: nosniff\r\nContent-Length: 25\r\n\r\n{\"error\":\"URL not found\"}";
 pub const RESP_404_HEAD_LEN: usize = 111;
 
-/// `405 Method Not Allowed` (header = 120 B, body = 30 B, total = 150 B)
-pub static RESP_405: &[u8] = b"HTTP/1.1 405 Method Not Allowed\r\nContent-Type: application/json\r\nX-Content-Type-Options: nosniff\r\nContent-Length: 30\r\n\r\n{\"error\":\"Method not allowed\"}";
-pub const RESP_405_HEAD_LEN: usize = 120;
+/// `405 Method Not Allowed` (`Allow: GET, HEAD`) (header = 138 B, body = 30 B)
+pub static RESP_405_READ: &[u8] = b"HTTP/1.1 405 Method Not Allowed\r\nContent-Type: application/json\r\nAllow: GET, HEAD\r\nX-Content-Type-Options: nosniff\r\nContent-Length: 30\r\n\r\n{\"error\":\"Method not allowed\"}";
+pub const RESP_405_READ_HEAD_LEN: usize = 138;
 
-/// `408 Request Timeout` (header = 117 B, body = 27 B, total = 144 B)
+/// `405 Method Not Allowed` (`Allow: POST`) (header = 133 B, body = 30 B)
+pub static RESP_405_POST: &[u8] = b"HTTP/1.1 405 Method Not Allowed\r\nContent-Type: application/json\r\nAllow: POST\r\nX-Content-Type-Options: nosniff\r\nContent-Length: 30\r\n\r\n{\"error\":\"Method not allowed\"}";
+pub const RESP_405_POST_HEAD_LEN: usize = 133;
+
+/// `405 Method Not Allowed` (`Allow: GET, HEAD, POST, OPTIONS`) (header = 153 B, body = 30 B)
+pub static RESP_405: &[u8] = b"HTTP/1.1 405 Method Not Allowed\r\nContent-Type: application/json\r\nAllow: GET, HEAD, POST, OPTIONS\r\nX-Content-Type-Options: nosniff\r\nContent-Length: 30\r\n\r\n{\"error\":\"Method not allowed\"}";
+pub const RESP_405_HEAD_LEN: usize = 153;
+
+/// `408 Request Timeout` (header = 117 B, body = 27 B)
 pub static RESP_408: &[u8] = b"HTTP/1.1 408 Request Timeout\r\nContent-Type: application/json\r\nX-Content-Type-Options: nosniff\r\nContent-Length: 27\r\n\r\n{\"error\":\"Request timeout\"}";
 pub const RESP_408_HEAD_LEN: usize = 117;
 
-/// `403 Forbidden` (header = 111 B, body = 41 B, total = 152 B)
+/// `403 Forbidden` (header = 111 B, body = 41 B)
 pub static RESP_403: &[u8] = b"HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nX-Content-Type-Options: nosniff\r\nContent-Length: 41\r\n\r\n{\"error\":\"Cross-origin request rejected\"}";
 pub const RESP_403_HEAD_LEN: usize = 111;
 
-/// `400 Bad Request` (generic framing/smuggling) (header = 113 B, body = 27 B, total = 140 B)
+/// `400 Bad Request` (header = 113 B, body = 27 B)
 pub static RESP_400_REQ: &[u8] = b"HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nX-Content-Type-Options: nosniff\r\nContent-Length: 27\r\n\r\n{\"error\":\"Invalid request\"}";
 pub const RESP_400_REQ_HEAD_LEN: usize = 113;
 
-/// `400 Bad Request` (JSON syntax) (header = 113 B, body = 32 B, total = 145 B)
-pub static RESP_400_JSON: &[u8] = b"HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nX-Content-Type-Options: nosniff\r\nContent-Length: 32\r\n\r\n{\"error\":\"Invalid JSON request\"}";
-pub const RESP_400_JSON_HEAD_LEN: usize = 113;
-
-/// `413 Payload Too Large` (header = 119 B, body = 34 B, total = 153 B)
+/// `413 Payload Too Large` (header = 119 B, body = 34 B)
 pub static RESP_413: &[u8] = b"HTTP/1.1 413 Payload Too Large\r\nContent-Type: application/json\r\nX-Content-Type-Options: nosniff\r\nContent-Length: 34\r\n\r\n{\"error\":\"Request body too large\"}";
 pub const RESP_413_HEAD_LEN: usize = 119;
 
-/// `415 Unsupported Media Type` (header = 124 B, body = 37 B, total = 161 B)
+/// `414 URI Too Long` (header = 114 B, body = 32 B)
+pub static RESP_414: &[u8] = b"HTTP/1.1 414 URI Too Long\r\nContent-Type: application/json\r\nX-Content-Type-Options: nosniff\r\nContent-Length: 32\r\n\r\n{\"error\":\"Request URI too long\"}";
+pub const RESP_414_HEAD_LEN: usize = 114;
+
+/// `415 Unsupported Media Type` (header = 124 B, body = 37 B)
 pub static RESP_415: &[u8] = b"HTTP/1.1 415 Unsupported Media Type\r\nContent-Type: application/json\r\nX-Content-Type-Options: nosniff\r\nContent-Length: 37\r\n\r\n{\"error\":\"Expected application/json\"}";
 pub const RESP_415_HEAD_LEN: usize = 124;
 
-/// `422 Unprocessable Entity` (header = 122 B, body = 31 B, total = 153 B)
+/// `417 Expectation Failed` (header = 120 B, body = 30 B)
+pub static RESP_417: &[u8] = b"HTTP/1.1 417 Expectation Failed\r\nContent-Type: application/json\r\nX-Content-Type-Options: nosniff\r\nContent-Length: 30\r\n\r\n{\"error\":\"Expectation failed\"}";
+pub const RESP_417_HEAD_LEN: usize = 120;
+
+/// `422 Unprocessable Entity` (header = 122 B, body = 31 B)
 pub static RESP_422: &[u8] = b"HTTP/1.1 422 Unprocessable Entity\r\nContent-Type: application/json\r\nX-Content-Type-Options: nosniff\r\nContent-Length: 31\r\n\r\n{\"error\":\"Invalid JSON fields\"}";
 pub const RESP_422_HEAD_LEN: usize = 122;
 
-/// `431 Request Header Fields Too Large` (header = 133 B, body = 37 B, total = 170 B)
+/// `429 Too Many Requests` (header = 135 B, body = 29 B)
+pub static RESP_429: &[u8] = b"HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nRetry-After: 1\r\nX-Content-Type-Options: nosniff\r\nContent-Length: 29\r\n\r\n{\"error\":\"Too many requests\"}";
+pub const RESP_429_HEAD_LEN: usize = 135;
+
+/// `431 Request Header Fields Too Large` (header = 133 B, body = 37 B)
 pub static RESP_431: &[u8] = b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Type: application/json\r\nX-Content-Type-Options: nosniff\r\nContent-Length: 37\r\n\r\n{\"error\":\"Request headers too large\"}";
 pub const RESP_431_HEAD_LEN: usize = 133;
 
-/// `500 Internal Server Error` (header = 123 B, body = 33 B, total = 156 B)
+/// `500 Internal Server Error` (header = 123 B, body = 33 B)
 pub static RESP_500: &[u8] = b"HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nX-Content-Type-Options: nosniff\r\nContent-Length: 33\r\n\r\n{\"error\":\"Internal server error\"}";
 pub const RESP_500_HEAD_LEN: usize = 123;
 
-/// `503 Service Unavailable` (`/ready` DB disconnected) (header = 121 B, body = 44 B, total = 165 B)
-pub static RESP_503_READY: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nX-Content-Type-Options: nosniff\r\nContent-Length: 44\r\n\r\n{\"status\":\"error\",\"database\":\"disconnected\"}";
-pub const RESP_503_READY_HEAD_LEN: usize = 121;
+/// `503 Service Unavailable` (`/ready` DB disconnected / draining) (header = 137 B, body = 44 B)
+pub static RESP_503_READY: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nRetry-After: 1\r\nX-Content-Type-Options: nosniff\r\nContent-Length: 44\r\n\r\n{\"status\":\"error\",\"database\":\"disconnected\"}";
+pub const RESP_503_READY_HEAD_LEN: usize = 137;
 
-/// `200 OK` (`/ready` DB connected) (header = 104 B, body = 38 B, total = 142 B)
+/// `503 Service Unavailable` (overload / queue full / large_pool exhausted) (header = 137 B, body = 43 B)
+pub static RESP_503_OVERLOADED: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nRetry-After: 1\r\nX-Content-Type-Options: nosniff\r\nContent-Length: 43\r\n\r\n{\"error\":\"Service temporarily unavailable\"}";
+pub const RESP_503_OVERLOADED_HEAD_LEN: usize = 137;
+
+/// `504 Gateway Timeout` (header = 117 B, body = 27 B)
+pub static RESP_504: &[u8] = b"HTTP/1.1 504 Gateway Timeout\r\nContent-Type: application/json\r\nX-Content-Type-Options: nosniff\r\nContent-Length: 27\r\n\r\n{\"error\":\"Gateway timeout\"}";
+pub const RESP_504_HEAD_LEN: usize = 117;
+
+/// `200 OK` (`/ready` DB connected) (header = 104 B, body = 38 B)
 pub static RESP_200_READY: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Content-Type-Options: nosniff\r\nContent-Length: 38\r\n\r\n{\"status\":\"ok\",\"database\":\"connected\"}";
 pub const RESP_200_READY_HEAD_LEN: usize = 104;
 
-/// `200 OK` (`/health` parity) (header = 104 B, body = 33 B, total = 137 B)
-pub static RESP_200_HEALTH: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Content-Type-Options: nosniff\r\nContent-Length: 33\r\n\r\n{\"status\":\"ok\",\"version\":\"0.1.0\"}";
-pub const RESP_200_HEALTH_HEAD_LEN: usize = 104;
-
-/// `200 OK` (`/health` with `"engine":"rattle"`) (header = 104 B, body = 51 B, total = 155 B)
-pub static RESP_200_HEALTH_ENGINE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Content-Type-Options: nosniff\r\nContent-Length: 51\r\n\r\n{\"status\":\"ok\",\"version\":\"0.1.0\",\"engine\":\"rattle\"}";
+/// `200 OK` (`/health` with `"engine":"rattle"`) (header = 104 B, body = 51 B)
+pub static RESP_200_HEALTH_ENGINE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Content-Type-Options: nosniff\r\nContent-Length: 51\r\n\r\n{\"status\":\"ok\",\"version\":\"0.2.0\",\"engine\":\"rattle\"}";
 pub const RESP_200_HEALTH_ENGINE_HEAD_LEN: usize = 104;
 
 /// Static verification manifest served by `GET /.well-known/rattle-proofs.json` and `--verify-summary`.
-/// Never reads `/proc/self/exe` and never fabricates benchmark or theorem counts.
-pub static RATTLE_PROOFS_JSON: &str = "{\"service\":\"url-shortener-rattle\",\"version\":\"0.1.0\",\"target\":\"x86_64-linux\",\"compiler\":\"rattle-self-hosted-o3\",\"verdict\":\"zero-ffi-static-elf\",\"ffi_axioms\":0,\"proved_false_crates\":0,\"theorems\":\"see .collab/VERIFICATION_AUDIT.md\",\"https_webhooks\":\"declined-without-proxy\",\"transfer_encoding\":\"rejected-400\",\"tcb_not_verified\":[\"rattle-frontend-elaboration\",\"antt-kernel-and-cache\",\"x86-64-and-linux-6.18-models\",\"hardware-and-os-resources\"]}";
+/// References public `docs/VERIFICATION_AUDIT.md` (no internal paths!).
+pub static RATTLE_PROOFS_JSON: &str = "{\"service\":\"url-shortener-rattle\",\"version\":\"0.2.0\",\"target\":\"x86_64-linux\",\"compiler\":\"rattle-self-hosted-o3\",\"verdict\":\"zero-ffi-static-elf\",\"ffi_axioms\":0,\"proved_false_crates\":0,\"theorems\":\"see docs/VERIFICATION_AUDIT.md\",\"https_webhooks\":\"declined-without-proxy\",\"transfer_encoding\":\"rejected-400\",\"tcb_not_verified\":[\"rattle-frontend-elaboration\",\"antt-kernel-and-cache\",\"x86-64-and-linux-6.18-models\",\"hardware-and-os-resources\"]}";
 
-/// `200 OK` (`/.well-known/rattle-proofs.json`) (header = 141 B, body = 440 B, total = 581 B)
-pub static RESP_PROOFS_JSON: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: public, max-age=300\r\nX-Content-Type-Options: nosniff\r\nContent-Length: 440\r\n\r\n{\"service\":\"url-shortener-rattle\",\"version\":\"0.1.0\",\"target\":\"x86_64-linux\",\"compiler\":\"rattle-self-hosted-o3\",\"verdict\":\"zero-ffi-static-elf\",\"ffi_axioms\":0,\"proved_false_crates\":0,\"theorems\":\"see .collab/VERIFICATION_AUDIT.md\",\"https_webhooks\":\"declined-without-proxy\",\"transfer_encoding\":\"rejected-400\",\"tcb_not_verified\":[\"rattle-frontend-elaboration\",\"antt-kernel-and-cache\",\"x86-64-and-linux-6.18-models\",\"hardware-and-os-resources\"]}";
+/// `200 OK` (`/.well-known/rattle-proofs.json`) (header = 141 B, body = 437 B, total = 578 B)
+pub static RESP_PROOFS_JSON: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: public, max-age=300\r\nX-Content-Type-Options: nosniff\r\nContent-Length: 437\r\n\r\n{\"service\":\"url-shortener-rattle\",\"version\":\"0.2.0\",\"target\":\"x86_64-linux\",\"compiler\":\"rattle-self-hosted-o3\",\"verdict\":\"zero-ffi-static-elf\",\"ffi_axioms\":0,\"proved_false_crates\":0,\"theorems\":\"see docs/VERIFICATION_AUDIT.md\",\"https_webhooks\":\"declined-without-proxy\",\"transfer_encoding\":\"rejected-400\",\"tcb_not_verified\":[\"rattle-frontend-elaboration\",\"antt-kernel-and-cache\",\"x86-64-and-linux-6.18-models\",\"hardware-and-os-resources\"]}";
 pub const RESP_PROOFS_JSON_HEAD_LEN: usize = 141;
 
 pub static HDR_NOSNIFF: &[u8] = b"X-Content-Type-Options: nosniff\r\n";
+pub static HDR_REFERRER_POLICY: &[u8] = b"Referrer-Policy: no-referrer\r\n";
+pub static HDR_X_FRAME_DENY: &[u8] = b"X-Frame-Options: DENY\r\n";
+pub static HDR_PERMISSIONS_POLICY: &[u8] = b"Permissions-Policy: camera=(), microphone=(), geolocation=()\r\n";
+pub static HDR_HSTS: &[u8] = b"Strict-Transport-Security: max-age=31536000; includeSubDomains\r\n";
+pub static HDR_REQUEST_ID_PREFIX: &[u8] = b"X-Request-Id: ";
 pub static HDR_CONN_CLOSE: &[u8] = b"Connection: close\r\n";
 pub static HDR_CONTENT_LENGTH: &[u8] = b"Content-Length: ";
 pub static HDR_CONTENT_TYPE_JSON: &[u8] = b"Content-Type: application/json\r\n";
+pub static HDR_CONTENT_TYPE_PROMETHEUS: &[u8] = b"Content-Type: text/plain; version=0.0.4; charset=utf-8\r\n";
 pub static HDR_CONTENT_TYPE_HTML: &[u8] = b"Content-Type: text/html; charset=utf-8\r\n";
 pub static HDR_CACHE_INDEX: &[u8] = b"Cache-Control: no-cache\r\n";
+pub static HDR_CACHE_NO_STORE: &[u8] = b"Cache-Control: no-store\r\n";
 pub static HDR_CACHE_REDIRECT: &[u8] = b"Cache-Control: private, no-cache\r\n";
 pub static HDR_LOCATION_PREFIX: &[u8] = b"Location: ";
 pub static HDR_CSP_PREFIX: &[u8] = b"Content-Security-Policy: ";
@@ -96,6 +124,7 @@ pub static HDR_RETRY_AFTER_PREFIX: &[u8] = b"Retry-After: ";
 pub static HDR_ACAO_PREFIX: &[u8] = b"Access-Control-Allow-Origin: ";
 pub static HDR_ACAM: &[u8] = b"Access-Control-Allow-Methods: GET,POST,OPTIONS\r\n";
 pub static HDR_ACAH: &[u8] = b"Access-Control-Allow-Headers: content-type\r\n";
+pub static HDR_ACMA: &[u8] = b"Access-Control-Max-Age: 86400\r\n";
 pub static HDR_ACEH_RETRY_AFTER: &[u8] = b"Access-Control-Expose-Headers: retry-after\r\n";
 pub static HDR_VARY_ORIGIN: &[u8] = b"Vary: origin\r\n";
 pub static HDR_VARY_PREFLIGHT: &[u8] = b"Vary: origin, access-control-request-method, access-control-request-headers\r\n";
@@ -106,6 +135,17 @@ pub static CRLF: &[u8] = b"\r\n";
 pub struct StaticResp {
     pub wire: &'static [u8],
     pub head_len: usize,
+}
+
+#[total]
+pub fn static_405_resp(allow: AllowKind) -> StaticResp
+    ensures { 2 ≤ result.head_len × result.head_len ≤ length result.wire.now }
+{
+    match allow {
+        AllowKind::ReadOnly => StaticResp { wire: RESP_405_READ, head_len: RESP_405_READ_HEAD_LEN },
+        AllowKind::PostOnly => StaticResp { wire: RESP_405_POST, head_len: RESP_405_POST_HEAD_LEN },
+        AllowKind::Generic => StaticResp { wire: RESP_405, head_len: RESP_405_HEAD_LEN },
+    }
 }
 
 #[total]
@@ -122,12 +162,22 @@ pub fn static_error_resp(status: u16) -> StaticResp
         StaticResp { wire: RESP_408, head_len: RESP_408_HEAD_LEN }
     } else if status == 413 {
         StaticResp { wire: RESP_413, head_len: RESP_413_HEAD_LEN }
+    } else if status == 414 {
+        StaticResp { wire: RESP_414, head_len: RESP_414_HEAD_LEN }
     } else if status == 415 {
         StaticResp { wire: RESP_415, head_len: RESP_415_HEAD_LEN }
+    } else if status == 417 {
+        StaticResp { wire: RESP_417, head_len: RESP_417_HEAD_LEN }
     } else if status == 422 {
         StaticResp { wire: RESP_422, head_len: RESP_422_HEAD_LEN }
+    } else if status == 429 {
+        StaticResp { wire: RESP_429, head_len: RESP_429_HEAD_LEN }
     } else if status == 431 {
         StaticResp { wire: RESP_431, head_len: RESP_431_HEAD_LEN }
+    } else if status == 503 {
+        StaticResp { wire: RESP_503_OVERLOADED, head_len: RESP_503_OVERLOADED_HEAD_LEN }
+    } else if status == 504 {
+        StaticResp { wire: RESP_504, head_len: RESP_504_HEAD_LEN }
     } else if status == 400 {
         StaticResp { wire: RESP_400_REQ, head_len: RESP_400_REQ_HEAD_LEN }
     } else {
@@ -135,13 +185,21 @@ pub fn static_error_resp(status: u16) -> StaticResp
     }
 }
 
+#[total]
+fn is_header_byte_safe_fn(b: u8) -> bool
+    ensures { result ≡ specs.is_header_byte_safe b }
+{
+    b != b'\r' && b != b'\n' && b != 0
+}
+
 /// Returns `true` iff `value` contains no `\r`, `\n`, or `\0` (blocks CRLF injection).
 #[total]
-pub fn is_header_value_safe(value: &[u8]) -> bool {
+pub fn is_header_value_safe(value: &[u8]) -> bool
+    ensures { result ≡ specs.is_header_value_safe value.now }
+{
     let mut i = 0;
     while i < value.len() {
-        let b = value[i];
-        if b == b'\r' || b == b'\n' || b == 0 {
+        if !is_header_byte_safe_fn(value[i]) {
             return false;
         }
         i += 1;
@@ -266,6 +324,39 @@ pub fn write_http_json_response(
     true
 }
 
+/// Formats a complete HTTP/1.1 Prometheus metrics response (`text/plain; version=0.0.4`).
+#[total]
+pub fn write_prometheus_response(
+    out: &mut Vec<u8>,
+    body: &[u8],
+    keep_alive: bool,
+    is_head: bool,
+    date_hdr: Option<&[u8; 37]>,
+    enable_hsts: bool,
+) {
+    out.truncate(0);
+    out.extend_from_bytes(b"HTTP/1.1 200 OK\r\n");
+    out.extend_from_bytes(HDR_CONTENT_TYPE_PROMETHEUS);
+    out.extend_from_bytes(HDR_CACHE_NO_STORE);
+    out.extend_from_bytes(HDR_NOSNIFF);
+    if enable_hsts {
+        out.extend_from_bytes(HDR_HSTS);
+    }
+    if let Some(d) = date_hdr {
+        out.extend_from_bytes(d.as_slice());
+    }
+    if !keep_alive {
+        out.extend_from_bytes(HDR_CONN_CLOSE);
+    }
+    out.extend_from_bytes(HDR_CONTENT_LENGTH);
+    push_u64_dec(out, body.len() as u64);
+    out.extend_from_bytes(CRLF);
+    out.extend_from_bytes(CRLF);
+    if !is_head {
+        out.extend_from_bytes(body);
+    }
+}
+
 /// Formats `201 Created` or `200 OK` JSON response for `POST /v1/urls`.
 #[total]
 pub fn write_created_body(body_out: &mut Vec<u8>, short_key: &[u8], created: bool) {
@@ -290,7 +381,7 @@ pub fn write_error_body(body_out: &mut Vec<u8>, msg: &[u8]) {
     body_out.push(b'}');
 }
 
-/// Formats a `200 OK` CORS preflight `OPTIONS` response.
+/// Formats a `200 OK` CORS preflight `OPTIONS` response (with `Access-Control-Max-Age: 86400`).
 #[total]
 pub fn write_cors_preflight(
     out: &mut Vec<u8>,
@@ -309,6 +400,7 @@ pub fn write_cors_preflight(
     out.extend_from_bytes(CRLF);
     out.extend_from_bytes(HDR_ACAM);
     out.extend_from_bytes(HDR_ACAH);
+    out.extend_from_bytes(HDR_ACMA);
     if vary_origin {
         out.extend_from_bytes(HDR_VARY_PREFLIGHT);
     }
@@ -323,8 +415,8 @@ pub fn write_cors_preflight(
     true
 }
 
-/// Formats a pre-baked `200 OK` HTML response (used once at startup for `GET /`
-/// and on cache compile for rich redirect pages). Returns `(wire, head_len)`.
+/// Formats a pre-baked `200 OK` HTML response with security headers.
+/// Returns `(wire, head_len)`.
 #[total]
 pub fn build_prebaked_html(
     csp: &[u8],
@@ -338,8 +430,17 @@ pub fn build_prebaked_html(
         ]
     }
 {
-    if !is_header_value_safe(csp) || !is_header_value_safe(cache_control_hdr) {
+    if !is_header_value_safe(csp) {
         return None;
+    }
+    let cc_len = cache_control_hdr.len();
+    if cc_len > 0 {
+        if cc_len < 2 || cache_control_hdr[cc_len - 2] != b'\r' || cache_control_hdr[cc_len - 1] != b'\n' {
+            return None;
+        }
+        if !is_header_value_safe(cache_control_hdr.split_at(cc_len - 2).0) {
+            return None;
+        }
     }
     let mut out = Vec::new();
     out.extend_from_bytes(b"HTTP/1.1 200 OK\r\n");
@@ -348,6 +449,9 @@ pub fn build_prebaked_html(
     out.extend_from_bytes(csp);
     out.extend_from_bytes(CRLF);
     out.extend_from_bytes(cache_control_hdr);
+    out.extend_from_bytes(HDR_REFERRER_POLICY);
+    out.extend_from_bytes(HDR_X_FRAME_DENY);
+    out.extend_from_bytes(HDR_PERMISSIONS_POLICY);
     out.extend_from_bytes(HDR_NOSNIFF);
     out.extend_from_bytes(HDR_CONTENT_LENGTH);
     push_u64_dec(&mut out, body.len() as u64);
@@ -380,6 +484,9 @@ pub fn build_prebaked_redirect(location: &[u8]) -> Option<(Vec<u8>, usize)>
     out.extend_from_bytes(location);
     out.extend_from_bytes(CRLF);
     out.extend_from_bytes(HDR_CACHE_REDIRECT);
+    out.extend_from_bytes(HDR_REFERRER_POLICY);
+    out.extend_from_bytes(HDR_X_FRAME_DENY);
+    out.extend_from_bytes(HDR_PERMISSIONS_POLICY);
     out.extend_from_bytes(HDR_NOSNIFF);
     out.extend_from_bytes(b"Content-Length: 0\r\n\r\n");
     let head_len = out.len();

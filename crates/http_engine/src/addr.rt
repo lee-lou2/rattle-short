@@ -1,5 +1,5 @@
 // Copyright 2026 url-shortener-rattle
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 
 //! Total, zero-allocation decoder from Linux `sockaddr_in` / `sockaddr_in6`
 //! kernel buffers (filled by `accept4`) into `Option<std::net::IpAddr>`.

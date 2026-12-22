@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Per-worker direct-mapped L0 micro-cache (`LOCAL_SLOTS = 1024`, Found-only).
 //!
 //! Each `SO_REUSEPORT` epoll worker thread owns one `WorkerCache`:
@@ -14,7 +16,7 @@ use std::vec::Vec;
 use codec::short_key::RandomKey;
 
 use crate::key::{
-    FOUND_TTL_NS, LOCAL_SLOTS, SENTINEL_PACKED_KEY, compute_expiry, derive_local_seed,
+    LOCAL_SLOTS, SENTINEL_PACKED_KEY, compute_expiry, derive_local_seed,
     is_expired, local_expires_at, local_slot_of, matches_packed_key, pack_random_key,
 };
 use crate::shard::{CacheLoadError, LinkCache, OwnedLookup, PeekResult};
@@ -168,16 +170,21 @@ impl WorkerCache {
     }
 
     /// Installs a `Found` entry returned by the DB worker pool into this worker's L0
-    /// (capped to `min(now_ns + FOUND_TTL_NS, now_ns + LOCAL_REFRESH_NS)` = `now_ns + 5s`).
+    /// (capped to `min(now_ns + l1.found_ttl_ns, now_ns + LOCAL_REFRESH_NS)`).
+    /// No-op when `CACHE_MAX_CAPACITY_BYTES == 0` (disables both L0 and L1 cleanly).
     #[inline]
     #[total]
     pub fn install_local(&mut self, id: i64, link: Arc<CachedLink>, now_ns: u64) {
+        if self.l1.max_capacity_bytes() == 0 {
+            return;
+        }
         let idx = local_slot_of(self.local_seed, id);
-        let l1_exp = compute_expiry(now_ns, FOUND_TTL_NS);
+        let l1_exp = compute_expiry(now_ns, self.l1.found_ttl_ns());
         self.install_slot(idx, id, link, l1_exp, now_ns);
     }
 
     /// Installs a `Found` entry with an explicit L1 expiry timestamp (preserves exact takedown bound).
+    /// No-op when `CACHE_MAX_CAPACITY_BYTES == 0`.
     #[inline]
     #[total]
     pub fn install_local_with_expiry(
@@ -187,6 +194,9 @@ impl WorkerCache {
         l1_expires_ns: u64,
         now_ns: u64,
     ) {
+        if self.l1.max_capacity_bytes() == 0 {
+            return;
+        }
         let idx = local_slot_of(self.local_seed, id);
         self.install_slot(idx, id, link, l1_expires_ns, now_ns);
     }

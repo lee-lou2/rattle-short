@@ -1,42 +1,81 @@
+// SPDX-License-Identifier: MIT
+
 //! Typed environment configuration with fail-fast validation at startup.
 //!
 //! Reads directly from `std::env::var_bytes` (zero syscalls — loader read-only memory).
 //! Uses integer basis points (`0..=10000`) for `SENTRY_TRACES_SAMPLE_RATE` instead of floating-point
-//! numbers to avoid NaN proof obligations. Matches `.collab/INTERFACE_CONTRACT.md` §3.1 verbatim.
+//! numbers to avoid NaN proof obligations.
 
 use core::str::{self, FromStr};
 use std::env;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use crate::constants::{
-    DEFAULT_CACHE_MAX_CAPACITY_BYTES, DEFAULT_DB_HOST, DEFAULT_DB_MAX_CONNECTIONS, DEFAULT_DB_NAME,
-    DEFAULT_DB_PASSWORD, DEFAULT_DB_PORT, DEFAULT_DB_USER, DEFAULT_MAX_CONNS_PER_WORKER,
-    DEFAULT_RATE_LIMIT_BURST_SIZE, DEFAULT_RATE_LIMIT_PER_SECOND, DEFAULT_SENTRY_TRACES_BPS,
-    DEFAULT_SERVER_PORT, DEFAULT_WORKER_THREADS, MAX_CONNS_PER_WORKER_LIMIT, MAX_DB_CONNECTIONS,
-    MAX_RATE_LIMIT_PER_SECOND, MAX_SENTRY_TRACES_BPS, MIN_CONNS_PER_WORKER_LIMIT,
+    DEFAULT_BODY_TIMEOUT_SECS, DEFAULT_CACHE_MAX_CAPACITY_BYTES, DEFAULT_CACHE_NEGATIVE_TTL_SECS,
+    DEFAULT_CACHE_TTL_SECS, DEFAULT_DB_ACQUIRE_TIMEOUT_MS, DEFAULT_DB_CONN_IDLE_TIMEOUT_SECS,
+    DEFAULT_DB_CONN_MAX_LIFETIME_SECS, DEFAULT_DB_CONNECT_TIMEOUT_MS, DEFAULT_DB_HOST,
+    DEFAULT_DB_IO_TIMEOUT_MS, DEFAULT_DB_MAX_CONNECTIONS, DEFAULT_DB_NAME, DEFAULT_DB_PASSWORD,
+    DEFAULT_DB_PORT, DEFAULT_DB_QUEUE_MAX_LEN, DEFAULT_DB_READY_TIMEOUT_MS,
+    DEFAULT_DB_STATEMENT_TIMEOUT_MS, DEFAULT_DB_USER, DEFAULT_HEADER_TIMEOUT_SECS,
+    DEFAULT_IDLE_TIMEOUT_SECS, DEFAULT_MAX_CONNS_PER_WORKER, DEFAULT_RATE_LIMIT_BURST_SIZE,
+    DEFAULT_RATE_LIMIT_MAX_ENTRIES, DEFAULT_RATE_LIMIT_PER_SECOND, DEFAULT_REQ_TIMEOUT_SECS,
+    DEFAULT_SENTRY_TRACES_BPS, DEFAULT_SERVER_PORT, DEFAULT_SHUTDOWN_GRACE_SECS,
+    DEFAULT_SHUTDOWN_READINESS_DELAY_MS, DEFAULT_WEBHOOK_DRAIN_MS, DEFAULT_WORKER_THREADS,
+    MAX_CONNS_PER_WORKER_LIMIT, MAX_DB_CONNECTIONS, MAX_RATE_LIMIT_PER_SECOND,
+    MAX_SENTRY_TRACES_BPS, MIN_CACHE_CAPACITY_BYTES, MIN_CONNS_PER_WORKER_LIMIT,
 };
-use crate::model::DbConfig;
+use crate::model::{DbConfig, PreparedMode};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConfigError {
     RustEnv,
+    BindAddr,
     ServerPort,
     WorkerThreads,
     MaxConnsPerWorker,
+    IdleTimeoutSecs,
+    HeaderTimeoutSecs,
+    BodyTimeoutSecs,
+    ReqTimeoutSecs,
+    ShutdownGraceSecs,
+    ShutdownReadinessDelayMs,
     DbHost,
     DbPort,
     DbUser,
     DbPassword,
     DbName,
     DbMaxConnections,
+    DbConnectTimeoutMs,
+    DbIoTimeoutMs,
+    DbReadyTimeoutMs,
+    DbAcquireTimeoutMs,
+    DbStatementTimeoutMs,
+    DbConnMaxLifetimeSecs,
+    DbConnIdleTimeoutSecs,
+    DbPreparedMode,
+    DbAllowCleartext,
+    DbQueueMaxLen,
     CacheMaxCapacityBytes,
+    CacheTtlSecs,
+    CacheNegativeTtlSecs,
     RateLimitPerSecond,
     RateLimitBurstSize,
+    RateLimitMaxEntries,
+    TrustedProxyDepth,
     CorsOrigins,
+    SelfHosts,
     RunMigrations,
+    MetricsEnabled,
+    MetricsToken,
+    ExposeProofsEndpoint,
+    LogLevel,
+    LogFormat,
     SentryDsn,
     SentryTracesSampleRate,
     WebhookEgressProxy,
+    WebhookSigningSecret,
+    WebhookDrainTimeoutMs,
+    EnableHsts,
 }
 
 impl ConfigError {
@@ -44,29 +83,115 @@ impl ConfigError {
     pub fn field_name(self) -> &'static str {
         match self {
             ConfigError::RustEnv => "RUST_ENV",
+            ConfigError::BindAddr => "BIND_ADDR",
             ConfigError::ServerPort => "SERVER_PORT",
             ConfigError::WorkerThreads => "WORKER_THREADS",
             ConfigError::MaxConnsPerWorker => "MAX_CONNS_PER_WORKER",
+            ConfigError::IdleTimeoutSecs => "IDLE_TIMEOUT_SECS",
+            ConfigError::HeaderTimeoutSecs => "HEADER_TIMEOUT_SECS",
+            ConfigError::BodyTimeoutSecs => "BODY_TIMEOUT_SECS",
+            ConfigError::ReqTimeoutSecs => "REQ_TIMEOUT_SECS",
+            ConfigError::ShutdownGraceSecs => "SHUTDOWN_GRACE_SECS",
+            ConfigError::ShutdownReadinessDelayMs => "SHUTDOWN_READINESS_DELAY_MS",
             ConfigError::DbHost => "DB_HOST",
             ConfigError::DbPort => "DB_PORT",
             ConfigError::DbUser => "DB_USER",
             ConfigError::DbPassword => "DB_PASSWORD",
             ConfigError::DbName => "DB_NAME",
             ConfigError::DbMaxConnections => "DB_MAX_CONNECTIONS",
+            ConfigError::DbConnectTimeoutMs => "DB_CONNECT_TIMEOUT_MS",
+            ConfigError::DbIoTimeoutMs => "DB_IO_TIMEOUT_MS",
+            ConfigError::DbReadyTimeoutMs => "DB_READY_TIMEOUT_MS",
+            ConfigError::DbAcquireTimeoutMs => "DB_ACQUIRE_TIMEOUT_MS",
+            ConfigError::DbStatementTimeoutMs => "DB_STATEMENT_TIMEOUT_MS",
+            ConfigError::DbConnMaxLifetimeSecs => "DB_CONN_MAX_LIFETIME_SECS",
+            ConfigError::DbConnIdleTimeoutSecs => "DB_CONN_IDLE_TIMEOUT_SECS",
+            ConfigError::DbPreparedMode => "DB_PREPARED_MODE",
+            ConfigError::DbAllowCleartext => "DB_ALLOW_CLEARTEXT",
+            ConfigError::DbQueueMaxLen => "DB_QUEUE_MAX_LEN",
             ConfigError::CacheMaxCapacityBytes => "CACHE_MAX_CAPACITY_BYTES",
+            ConfigError::CacheTtlSecs => "CACHE_TTL_SECS",
+            ConfigError::CacheNegativeTtlSecs => "CACHE_NEGATIVE_TTL_SECS",
             ConfigError::RateLimitPerSecond => "RATE_LIMIT_PER_SECOND",
             ConfigError::RateLimitBurstSize => "RATE_LIMIT_BURST_SIZE",
+            ConfigError::RateLimitMaxEntries => "RATE_LIMIT_MAX_ENTRIES",
+            ConfigError::TrustedProxyDepth => "TRUSTED_PROXY_DEPTH",
             ConfigError::CorsOrigins => "CORS_ORIGINS",
+            ConfigError::SelfHosts => "SELF_HOSTS",
             ConfigError::RunMigrations => "RUN_MIGRATIONS",
+            ConfigError::MetricsEnabled => "METRICS_ENABLED",
+            ConfigError::MetricsToken => "METRICS_TOKEN",
+            ConfigError::ExposeProofsEndpoint => "EXPOSE_PROOFS_ENDPOINT",
+            ConfigError::LogLevel => "LOG_LEVEL",
+            ConfigError::LogFormat => "LOG_FORMAT",
             ConfigError::SentryDsn => "SENTRY_DSN",
             ConfigError::SentryTracesSampleRate => "SENTRY_TRACES_SAMPLE_RATE",
             ConfigError::WebhookEgressProxy => "WEBHOOK_EGRESS_PROXY",
+            ConfigError::WebhookSigningSecret => "WEBHOOK_SIGNING_SECRET",
+            ConfigError::WebhookDrainTimeoutMs => "WEBHOOK_DRAIN_TIMEOUT_MS",
+            ConfigError::EnableHsts => "ENABLE_HSTS",
+        }
+    }
+
+    /// Static human-readable expected range or format (never echoes secret values).
+    #[inline]
+    pub fn expected_hint(self) -> &'static str {
+        match self {
+            ConfigError::RustEnv => "production|prod|development|dev|test",
+            ConfigError::BindAddr => "IPv4 address (e.g. 0.0.0.0 or 127.0.0.1)",
+            ConfigError::ServerPort => "integer in 1..=65535",
+            ConfigError::WorkerThreads => "integer in 1..=1024 (or unset for auto)",
+            ConfigError::MaxConnsPerWorker => "integer in 16..=65536",
+            ConfigError::IdleTimeoutSecs => "integer in 1..=300",
+            ConfigError::HeaderTimeoutSecs => "integer in 1..=60",
+            ConfigError::BodyTimeoutSecs => "integer in 1..=120",
+            ConfigError::ReqTimeoutSecs => "integer in 1..=300",
+            ConfigError::ShutdownGraceSecs => "integer in 1..=120",
+            ConfigError::ShutdownReadinessDelayMs => "integer in 0..=30000",
+            ConfigError::DbHost => "non-empty UTF-8 hostname (required in production)",
+            ConfigError::DbPort => "integer in 1..=65535",
+            ConfigError::DbUser => "non-empty UTF-8 username (required in production)",
+            ConfigError::DbPassword => "valid UTF-8 password (required in production)",
+            ConfigError::DbName => "non-empty UTF-8 database name (required in production)",
+            ConfigError::DbMaxConnections => "integer in 1..=64",
+            ConfigError::DbConnectTimeoutMs => "integer in 100..=60000",
+            ConfigError::DbIoTimeoutMs => "integer in 100..=60000",
+            ConfigError::DbReadyTimeoutMs => "integer in 100..=30000",
+            ConfigError::DbAcquireTimeoutMs => "integer in 100..=60000",
+            ConfigError::DbStatementTimeoutMs => "integer in 100..=60000",
+            ConfigError::DbConnMaxLifetimeSecs => "integer in 0..=86400",
+            ConfigError::DbConnIdleTimeoutSecs => "integer in 0..=86400",
+            ConfigError::DbPreparedMode => "named|unnamed",
+            ConfigError::DbAllowCleartext => "true|false|1|0|yes|no",
+            ConfigError::DbQueueMaxLen => "integer in 16..=65536",
+            ConfigError::CacheMaxCapacityBytes => "0 or integer >= 262144",
+            ConfigError::CacheTtlSecs => "integer in 1..=3600",
+            ConfigError::CacheNegativeTtlSecs => "integer in 0..=300",
+            ConfigError::RateLimitPerSecond => "integer in 1..=1000000000",
+            ConfigError::RateLimitBurstSize => "integer in 1..=4294967295",
+            ConfigError::RateLimitMaxEntries => "integer in 1024..=4194304",
+            ConfigError::TrustedProxyDepth => "integer in 0..=10",
+            ConfigError::CorsOrigins => "CSV of canonical http(s) origins ('*' forbidden in production)",
+            ConfigError::SelfHosts => "CSV of valid ASCII hostnames",
+            ConfigError::RunMigrations => "true|false|1|0|yes|no",
+            ConfigError::MetricsEnabled => "true|false|1|0|yes|no",
+            ConfigError::MetricsToken => "valid UTF-8 bearer token",
+            ConfigError::ExposeProofsEndpoint => "true|false|1|0|yes|no",
+            ConfigError::LogLevel => "trace|debug|info|warn|error",
+            ConfigError::LogFormat => "json|text",
+            ConfigError::SentryDsn => "valid UTF-8 string",
+            ConfigError::SentryTracesSampleRate => "decimal in 0..=1 (e.g. 0.1)",
+            ConfigError::WebhookEgressProxy => "loopback ip:port with port != 0",
+            ConfigError::WebhookSigningSecret => "at least 32 UTF-8/raw bytes in production",
+            ConfigError::WebhookDrainTimeoutMs => "integer in 0..=30000",
+            ConfigError::EnableHsts => "true|false|1|0|yes|no",
         }
     }
 }
 
 #[derive(Drop)]
 pub struct Config {
+    // --- Existing fields (exact names preserved) ---
     pub bind_ip: [u8; 4],
     pub server_port: u16,
     pub production: bool,
@@ -82,6 +207,27 @@ pub struct Config {
     pub max_conns_per_worker: u32,
     pub log_level_debug: bool,
     pub webhook_egress_proxy: Option<SocketAddr>,
+
+    // --- New Enterprise fields ---
+    pub idle_timeout_secs: u64,
+    pub header_timeout_secs: u64,
+    pub body_timeout_secs: u64,
+    pub req_timeout_secs: u64,
+    pub shutdown_grace_secs: u64,
+    pub shutdown_readiness_delay_ms: u64,
+    pub db_queue_max_len: usize,
+    pub cache_ttl_secs: u64,
+    pub cache_negative_ttl_secs: u64,
+    pub rate_limit_max_entries: usize,
+    pub trusted_proxy_depth: u8,
+    pub self_hosts: Vec<String>,
+    pub metrics_enabled: bool,
+    pub metrics_token: Option<String>,
+    pub expose_proofs_endpoint: bool,
+    pub log_json: bool,
+    pub webhook_signing_secret: Option<Vec<u8>>,
+    pub webhook_drain_timeout_ms: u64,
+    pub enable_hsts: bool,
 }
 
 /// Abstract lookup source avoiding closure preconditions across verification boundaries.
@@ -141,6 +287,14 @@ impl Config {
             }
         };
 
+        let bind_ip = match trimmed_non_empty(src.get(b"BIND_ADDR")) {
+            None => [0, 0, 0, 0],
+            Some(v) => match parse_ipv4_octets(v) {
+                Some(octets) => octets,
+                None => return Err(ConfigError::BindAddr),
+            },
+        };
+
         let server_port = parse_u64_env(
             src,
             b"SERVER_PORT",
@@ -168,6 +322,103 @@ impl Config {
             ConfigError::MaxConnsPerWorker,
         )? as u32;
 
+        let idle_timeout_secs = parse_u64_env(
+            src,
+            b"IDLE_TIMEOUT_SECS",
+            DEFAULT_IDLE_TIMEOUT_SECS,
+            1,
+            300,
+            ConfigError::IdleTimeoutSecs,
+        )?;
+        let header_timeout_secs = parse_u64_env(
+            src,
+            b"HEADER_TIMEOUT_SECS",
+            DEFAULT_HEADER_TIMEOUT_SECS,
+            1,
+            60,
+            ConfigError::HeaderTimeoutSecs,
+        )?;
+        let body_timeout_secs = parse_u64_env(
+            src,
+            b"BODY_TIMEOUT_SECS",
+            DEFAULT_BODY_TIMEOUT_SECS,
+            1,
+            120,
+            ConfigError::BodyTimeoutSecs,
+        )?;
+        let req_timeout_secs = parse_u64_env(
+            src,
+            b"REQ_TIMEOUT_SECS",
+            DEFAULT_REQ_TIMEOUT_SECS,
+            1,
+            300,
+            ConfigError::ReqTimeoutSecs,
+        )?;
+        let shutdown_grace_secs = parse_u64_env(
+            src,
+            b"SHUTDOWN_GRACE_SECS",
+            DEFAULT_SHUTDOWN_GRACE_SECS,
+            1,
+            120,
+            ConfigError::ShutdownGraceSecs,
+        )?;
+        let shutdown_readiness_delay_ms = parse_u64_env(
+            src,
+            b"SHUTDOWN_READINESS_DELAY_MS",
+            DEFAULT_SHUTDOWN_READINESS_DELAY_MS,
+            0,
+            30_000,
+            ConfigError::ShutdownReadinessDelayMs,
+        )?;
+
+        let allow_default_db_creds = match trimmed_non_empty(src.get(b"ALLOW_DEFAULT_DB_CREDS")) {
+            None => false,
+            Some(v) => {
+                if eq_ascii_icase(v, b"true") || eq_ascii_icase(v, b"1") || eq_ascii_icase(v, b"yes") {
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+
+        let db_host = match trimmed_non_empty(src.get(b"DB_HOST")) {
+            Some(v) => bytes_to_string(v, ConfigError::DbHost)?,
+            None => {
+                if production && !allow_default_db_creds {
+                    return Err(ConfigError::DbHost);
+                }
+                bytes_to_string(DEFAULT_DB_HOST.as_bytes(), ConfigError::DbHost)?
+            }
+        };
+        let db_user = match trimmed_non_empty(src.get(b"DB_USER")) {
+            Some(v) => bytes_to_string(v, ConfigError::DbUser)?,
+            None => {
+                if production && !allow_default_db_creds {
+                    return Err(ConfigError::DbUser);
+                }
+                bytes_to_string(DEFAULT_DB_USER.as_bytes(), ConfigError::DbUser)?
+            }
+        };
+        let db_password = match src.get(b"DB_PASSWORD") {
+            Some(v) => bytes_to_string(v, ConfigError::DbPassword)?,
+            None => {
+                if production && !allow_default_db_creds {
+                    return Err(ConfigError::DbPassword);
+                }
+                bytes_to_string(DEFAULT_DB_PASSWORD.as_bytes(), ConfigError::DbPassword)?
+            }
+        };
+        let db_name = match trimmed_non_empty(src.get(b"DB_NAME")) {
+            Some(v) => bytes_to_string(v, ConfigError::DbName)?,
+            None => {
+                if production && !allow_default_db_creds {
+                    return Err(ConfigError::DbName);
+                }
+                bytes_to_string(DEFAULT_DB_NAME.as_bytes(), ConfigError::DbName)?
+            }
+        };
+
         let db_port = parse_u64_env(
             src,
             b"DB_PORT",
@@ -184,18 +435,101 @@ impl Config {
             MAX_DB_CONNECTIONS as u64,
             ConfigError::DbMaxConnections,
         )? as u32;
+        let db_connect_timeout_ms = parse_u64_env(
+            src,
+            b"DB_CONNECT_TIMEOUT_MS",
+            DEFAULT_DB_CONNECT_TIMEOUT_MS,
+            100,
+            60_000,
+            ConfigError::DbConnectTimeoutMs,
+        )?;
+        let db_io_timeout_ms = parse_u64_env(
+            src,
+            b"DB_IO_TIMEOUT_MS",
+            DEFAULT_DB_IO_TIMEOUT_MS,
+            100,
+            60_000,
+            ConfigError::DbIoTimeoutMs,
+        )?;
+        let db_ready_timeout_ms = parse_u64_env(
+            src,
+            b"DB_READY_TIMEOUT_MS",
+            DEFAULT_DB_READY_TIMEOUT_MS,
+            100,
+            30_000,
+            ConfigError::DbReadyTimeoutMs,
+        )?;
+        let db_acquire_timeout_ms = parse_u64_env(
+            src,
+            b"DB_ACQUIRE_TIMEOUT_MS",
+            DEFAULT_DB_ACQUIRE_TIMEOUT_MS,
+            100,
+            60_000,
+            ConfigError::DbAcquireTimeoutMs,
+        )?;
+        let db_statement_timeout_ms = parse_u64_env(
+            src,
+            b"DB_STATEMENT_TIMEOUT_MS",
+            DEFAULT_DB_STATEMENT_TIMEOUT_MS,
+            100,
+            60_000,
+            ConfigError::DbStatementTimeoutMs,
+        )?;
+        let db_conn_max_lifetime_secs = parse_u64_env(
+            src,
+            b"DB_CONN_MAX_LIFETIME_SECS",
+            DEFAULT_DB_CONN_MAX_LIFETIME_SECS,
+            0,
+            86_400,
+            ConfigError::DbConnMaxLifetimeSecs,
+        )?;
+        let db_conn_idle_timeout_secs = parse_u64_env(
+            src,
+            b"DB_CONN_IDLE_TIMEOUT_SECS",
+            DEFAULT_DB_CONN_IDLE_TIMEOUT_SECS,
+            0,
+            86_400,
+            ConfigError::DbConnIdleTimeoutSecs,
+        )?;
+        let db_prepared_mode = match trimmed_non_empty(src.get(b"DB_PREPARED_MODE")) {
+            None => PreparedMode::Named,
+            Some(v) => {
+                if eq_ascii_icase(v, b"named") {
+                    PreparedMode::Named
+                } else if eq_ascii_icase(v, b"unnamed") {
+                    PreparedMode::Unnamed
+                } else {
+                    return Err(ConfigError::DbPreparedMode);
+                }
+            }
+        };
+        let db_allow_cleartext =
+            parse_bool_env(src, b"DB_ALLOW_CLEARTEXT", false, ConfigError::DbAllowCleartext)?;
+        let db_queue_max_len = parse_u64_env(
+            src,
+            b"DB_QUEUE_MAX_LEN",
+            DEFAULT_DB_QUEUE_MAX_LEN as u64,
+            16,
+            65_536,
+            ConfigError::DbQueueMaxLen,
+        )? as usize;
 
         let db = DbConfig {
-            host: string_or_default(src.get(b"DB_HOST"), DEFAULT_DB_HOST, ConfigError::DbHost)?,
+            host: db_host,
             port: db_port,
-            user: string_or_default(src.get(b"DB_USER"), DEFAULT_DB_USER, ConfigError::DbUser)?,
-            password: raw_string_or_default(
-                src.get(b"DB_PASSWORD"),
-                DEFAULT_DB_PASSWORD,
-                ConfigError::DbPassword,
-            )?,
-            database: string_or_default(src.get(b"DB_NAME"), DEFAULT_DB_NAME, ConfigError::DbName)?,
+            user: db_user,
+            password: db_password,
+            database: db_name,
             max_connections: db_max_connections,
+            connect_timeout_ms: db_connect_timeout_ms,
+            io_timeout_ms: db_io_timeout_ms,
+            ready_timeout_ms: db_ready_timeout_ms,
+            acquire_timeout_ms: db_acquire_timeout_ms,
+            statement_timeout_ms: db_statement_timeout_ms,
+            conn_max_lifetime_secs: db_conn_max_lifetime_secs,
+            conn_idle_timeout_secs: db_conn_idle_timeout_secs,
+            prepared_mode: db_prepared_mode,
+            allow_cleartext: db_allow_cleartext,
         };
 
         let cache_max_capacity_bytes = parse_u64_env(
@@ -206,6 +540,26 @@ impl Config {
             u64::MAX,
             ConfigError::CacheMaxCapacityBytes,
         )?;
+        if cache_max_capacity_bytes != 0 && cache_max_capacity_bytes < MIN_CACHE_CAPACITY_BYTES {
+            return Err(ConfigError::CacheMaxCapacityBytes);
+        }
+        let cache_ttl_secs = parse_u64_env(
+            src,
+            b"CACHE_TTL_SECS",
+            DEFAULT_CACHE_TTL_SECS,
+            1,
+            3_600,
+            ConfigError::CacheTtlSecs,
+        )?;
+        let cache_negative_ttl_secs = parse_u64_env(
+            src,
+            b"CACHE_NEGATIVE_TTL_SECS",
+            DEFAULT_CACHE_NEGATIVE_TTL_SECS,
+            0,
+            300,
+            ConfigError::CacheNegativeTtlSecs,
+        )?;
+
         let rate_limit_per_second = parse_u64_env(
             src,
             b"RATE_LIMIT_PER_SECOND",
@@ -222,15 +576,75 @@ impl Config {
             u32::MAX as u64,
             ConfigError::RateLimitBurstSize,
         )? as u32;
+        let rate_limit_max_entries = parse_u64_env(
+            src,
+            b"RATE_LIMIT_MAX_ENTRIES",
+            DEFAULT_RATE_LIMIT_MAX_ENTRIES as u64,
+            1_024,
+            4_194_304,
+            ConfigError::RateLimitMaxEntries,
+        )? as usize;
+        let trusted_proxy_depth = parse_u64_env(
+            src,
+            b"TRUSTED_PROXY_DEPTH",
+            0,
+            0,
+            10,
+            ConfigError::TrustedProxyDepth,
+        )? as u8;
 
         let run_migrations =
             parse_bool_env(src, b"RUN_MIGRATIONS", true, ConfigError::RunMigrations)?;
-        let log_level_debug = match trimmed_non_empty(src.get(b"RUST_LOG")) {
-            Some(v) => eq_ascii_icase(v, b"debug") || eq_ascii_icase(v, b"trace"),
+        let metrics_enabled =
+            parse_bool_env(src, b"METRICS_ENABLED", true, ConfigError::MetricsEnabled)?;
+        let metrics_token = match trimmed_non_empty(src.get(b"METRICS_TOKEN")) {
+            None => None,
+            Some(v) => Some(bytes_to_string(v, ConfigError::MetricsToken)?),
+        };
+        let expose_proofs_endpoint = parse_bool_env(
+            src,
+            b"EXPOSE_PROOFS_ENDPOINT",
+            true,
+            ConfigError::ExposeProofsEndpoint,
+        )?;
+        let enable_hsts = parse_bool_env(src, b"ENABLE_HSTS", false, ConfigError::EnableHsts)?;
+
+        // LOG_LEVEL takes priority over RUST_LOG when set.
+        let log_raw = match trimmed_non_empty(src.get(b"LOG_LEVEL")) {
+            Some(v) => Some(v),
+            None => trimmed_non_empty(src.get(b"RUST_LOG")),
+        };
+        let log_level_debug = match log_raw {
             None => false,
+            Some(v) => {
+                if eq_ascii_icase(v, b"debug") || eq_ascii_icase(v, b"trace") {
+                    true
+                } else if eq_ascii_icase(v, b"info")
+                    || eq_ascii_icase(v, b"warn")
+                    || eq_ascii_icase(v, b"warning")
+                    || eq_ascii_icase(v, b"error")
+                {
+                    false
+                } else {
+                    return Err(ConfigError::LogLevel);
+                }
+            }
+        };
+        let log_json = match trimmed_non_empty(src.get(b"LOG_FORMAT")) {
+            None => production,
+            Some(v) => {
+                if eq_ascii_icase(v, b"json") {
+                    true
+                } else if eq_ascii_icase(v, b"text") {
+                    false
+                } else {
+                    return Err(ConfigError::LogFormat);
+                }
+            }
         };
 
         let cors_origins = parse_cors_origins(src.get(b"CORS_ORIGINS"), production)?;
+        let self_hosts = parse_self_hosts(src.get(b"SELF_HOSTS"))?;
 
         let sentry_dsn = match src.get(b"SENTRY_DSN") {
             Some(v) => bytes_to_string(v, ConfigError::SentryDsn)?,
@@ -243,16 +657,55 @@ impl Config {
                 None => return Err(ConfigError::SentryTracesSampleRate),
             },
         };
+
+        let allow_non_loopback_proxy = match trimmed_non_empty(src.get(b"WEBHOOK_EGRESS_PROXY_ALLOW_NON_LOOPBACK")) {
+            None => false,
+            Some(v) => eq_ascii_icase(v, b"true") || eq_ascii_icase(v, b"1") || eq_ascii_icase(v, b"yes"),
+        };
         let webhook_egress_proxy = match trimmed_non_empty(src.get(b"WEBHOOK_EGRESS_PROXY")) {
             None => None,
             Some(v) => match parse_socket_addr(v) {
-                Some(addr) => Some(addr),
+                Some(addr) => {
+                    if addr.port() == 0 {
+                        return Err(ConfigError::WebhookEgressProxy);
+                    }
+                    let is_loopback = match addr.ip().to_canonical() {
+                        IpAddr::V4(v4) => v4.is_loopback(),
+                        IpAddr::V6(v6) => v6.is_loopback(),
+                    };
+                    if !is_loopback && !allow_non_loopback_proxy {
+                        return Err(ConfigError::WebhookEgressProxy);
+                    }
+                    Some(addr)
+                }
                 None => return Err(ConfigError::WebhookEgressProxy),
             },
         };
 
+        let webhook_signing_secret = match src.get(b"WEBHOOK_SIGNING_SECRET") {
+            None => None,
+            Some(v) => {
+                if v.is_empty() {
+                    None
+                } else {
+                    if production && v.len() < 32 {
+                        return Err(ConfigError::WebhookSigningSecret);
+                    }
+                    Some(v.to_vec())
+                }
+            }
+        };
+        let webhook_drain_timeout_ms = parse_u64_env(
+            src,
+            b"WEBHOOK_DRAIN_TIMEOUT_MS",
+            DEFAULT_WEBHOOK_DRAIN_MS,
+            0,
+            30_000,
+            ConfigError::WebhookDrainTimeoutMs,
+        )?;
+
         Ok(Config {
-            bind_ip: [0, 0, 0, 0],
+            bind_ip,
             server_port,
             production,
             db,
@@ -267,6 +720,25 @@ impl Config {
             max_conns_per_worker,
             log_level_debug,
             webhook_egress_proxy,
+            idle_timeout_secs,
+            header_timeout_secs,
+            body_timeout_secs,
+            req_timeout_secs,
+            shutdown_grace_secs,
+            shutdown_readiness_delay_ms,
+            db_queue_max_len,
+            cache_ttl_secs,
+            cache_negative_ttl_secs,
+            rate_limit_max_entries,
+            trusted_proxy_depth,
+            self_hosts,
+            metrics_enabled,
+            metrics_token,
+            expose_proofs_endpoint,
+            log_json,
+            webhook_signing_secret,
+            webhook_drain_timeout_ms,
+            enable_hsts,
         })
     }
 }
@@ -284,32 +756,152 @@ fn parse_socket_addr(bytes: &[u8]) -> Option<SocketAddr> {
     }
 }
 
+/// Strict dotted-quad IPv4 parser (`0..=255`, no leading zeros except `"0"`).
+pub fn parse_ipv4_octets(bytes: &[u8]) -> Option<[u8; 4]> {
+    if bytes.is_empty() || bytes.len() > 15 {
+        return None;
+    }
+    let mut octets: [u8; 4] = [0; 4];
+    let mut idx: usize = 0;
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        if idx >= 4 {
+            return None;
+        }
+        let mut val: u16 = 0;
+        let mut digits: usize = 0;
+        while i < bytes.len() && bytes[i] != b'.' {
+            let b = bytes[i];
+            if b < b'0' || b > b'9' || digits >= 3 {
+                return None;
+            }
+            if digits == 1 && val == 0 {
+                return None;
+            }
+            val = val * 10 + (b - b'0') as u16;
+            if val > 255 {
+                return None;
+            }
+            digits += 1;
+            i += 1;
+        }
+        if digits == 0 {
+            return None;
+        }
+        octets[idx] = val as u8;
+        idx += 1;
+        if i < bytes.len() {
+            if i + 1 >= bytes.len() {
+                return None;
+            }
+            i += 1;
+        }
+    }
+    if idx != 4 {
+        return None;
+    }
+    Some(octets)
+}
+
+/// Validates strict RFC 4291 / RFC 3986 IPv6 literal syntax inside `[...]`.
+fn is_valid_ipv6_bytes(bytes: &[u8]) -> bool {
+    if bytes.len() < 2 || bytes.len() > 45 {
+        return false;
+    }
+    let mut left_len: usize = 0;
+    let mut right_len: usize = 0;
+    let mut seen_dc = false;
+    let mut i: usize = 0;
+
+    if bytes[0] == b':' {
+        if bytes[1] != b':' {
+            return false;
+        }
+        seen_dc = true;
+        i = 2;
+        if i == bytes.len() {
+            return true;
+        }
+    }
+
+    while i < bytes.len() {
+        let seg_start = i;
+        let mut digits: usize = 0;
+        let mut is_v4 = false;
+        while i < bytes.len() && bytes[i] != b':' {
+            let b = bytes[i];
+            if b == b'.' {
+                is_v4 = true;
+                break;
+            }
+            let is_hex = (b >= b'0' && b <= b'9')
+                || (b >= b'a' && b <= b'f')
+                || (b >= b'A' && b <= b'F');
+            if !is_hex || digits >= 4 {
+                return false;
+            }
+            digits += 1;
+            i += 1;
+        }
+        if is_v4 {
+            if parse_ipv4_octets(bytes.split_at(seg_start).1).is_none() {
+                return false;
+            }
+            if seen_dc {
+                if right_len > 6 {
+                    return false;
+                }
+                right_len += 2;
+            } else {
+                if left_len > 6 {
+                    return false;
+                }
+                left_len += 2;
+            }
+            break;
+        }
+        if digits == 0 {
+            return false;
+        }
+        if seen_dc {
+            if right_len >= 8 {
+                return false;
+            }
+            right_len += 1;
+        } else {
+            if left_len >= 8 {
+                return false;
+            }
+            left_len += 1;
+        }
+        if i == bytes.len() {
+            break;
+        }
+        if i + 1 >= bytes.len() {
+            return false;
+        }
+        if bytes[i + 1] == b':' {
+            if seen_dc {
+                return false;
+            }
+            seen_dc = true;
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+
+    if seen_dc {
+        left_len + right_len < 8
+    } else {
+        left_len == 8
+    }
+}
+
 fn bytes_to_string(bytes: &[u8], err: ConfigError) -> Result<String, ConfigError> {
     match String::from_utf8(bytes.to_vec()) {
         Ok(s) => Ok(s),
         Err(_) => Err(err),
-    }
-}
-
-fn string_or_default(
-    opt: Option<&[u8]>,
-    default: &'static str,
-    err: ConfigError,
-) -> Result<String, ConfigError> {
-    match trimmed_non_empty(opt) {
-        Some(v) => bytes_to_string(v, err),
-        None => bytes_to_string(default.as_bytes(), err),
-    }
-}
-
-fn raw_string_or_default(
-    opt: Option<&[u8]>,
-    default: &'static str,
-    err: ConfigError,
-) -> Result<String, ConfigError> {
-    match opt {
-        Some(v) => bytes_to_string(v, err),
-        None => bytes_to_string(default.as_bytes(), err),
     }
 }
 
@@ -479,9 +1071,10 @@ fn parse_cors_origins(opt: Option<&[u8]>, production: bool) -> Result<Vec<String
             let part = trim_ascii_bytes(raw.split_at(i).0.split_at(start).1);
             if part.len() > 0 {
                 if part.len() == 1 && part[0] == b'*' {
-                    if !production {
-                        origins.push(bytes_to_string(part, ConfigError::CorsOrigins)?);
+                    if production {
+                        return Err(ConfigError::CorsOrigins);
                     }
+                    origins.push(bytes_to_string(part, ConfigError::CorsOrigins)?);
                 } else if validate_origin_bytes(part) {
                     origins.push(bytes_to_string(part, ConfigError::CorsOrigins)?);
                 } else {
@@ -496,6 +1089,71 @@ fn parse_cors_origins(opt: Option<&[u8]>, production: bool) -> Result<Vec<String
         i += 1;
     }
     Ok(origins)
+}
+
+fn has_empty_domain_label(host: &[u8]) -> bool {
+    if host.is_empty() {
+        return true;
+    }
+    let mut prev_dot = true;
+    let mut i: usize = 0;
+    while i < host.len() {
+        if host[i] == b'.' {
+            if prev_dot {
+                return true;
+            }
+            prev_dot = true;
+        } else {
+            prev_dot = false;
+        }
+        i += 1;
+    }
+    prev_dot
+}
+
+fn parse_self_hosts(opt: Option<&[u8]>) -> Result<Vec<String>, ConfigError> {
+    let mut hosts: Vec<String> = Vec::new();
+    let Some(raw) = trimmed_non_empty(opt) else {
+        return Ok(hosts);
+    };
+    let mut start: usize = 0;
+    let mut i: usize = 0;
+    while i <= raw.len() {
+        let at_end = i == raw.len();
+        let at_sep = if at_end { true } else { raw[i] == b',' };
+        if at_sep {
+            let mut part = trim_ascii_bytes(raw.split_at(i).0.split_at(start).1);
+            while !part.is_empty() && part[part.len() - 1] == b'.' {
+                part = part.split_at(part.len() - 1).0;
+            }
+            if part.len() > 0 {
+                if has_empty_domain_label(part) {
+                    return Err(ConfigError::SelfHosts);
+                }
+                let mut lower: Vec<u8> = Vec::with_capacity(part.len());
+                let mut j: usize = 0;
+                while j < part.len() {
+                    let b = part[j];
+                    let ok = b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b':' || b == b'[' || b == b']';
+                    if !ok {
+                        return Err(ConfigError::SelfHosts);
+                    }
+                    lower.push(b.to_ascii_lowercase());
+                    j += 1;
+                }
+                match String::from_utf8(lower) {
+                    Ok(s) => hosts.push(s),
+                    Err(_) => return Err(ConfigError::SelfHosts),
+                }
+            }
+            if at_end {
+                break;
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    Ok(hosts)
 }
 
 fn starts_with_bytes(haystack: &[u8], needle: &[u8]) -> bool
@@ -515,7 +1173,8 @@ fn starts_with_bytes(haystack: &[u8], needle: &[u8]) -> bool
 }
 
 /// Validates an exact canonical `http://host[:port]` or `https://host[:port]` ASCII origin:
-/// lowercase scheme/host, no path/query/fragment/trailing-slash/userinfo, and non-default port.
+/// lowercase scheme/host, valid bracketed IPv6 literal if `[...]`, no path/query/fragment/
+/// trailing-slash/userinfo/empty labels, and non-default non-zero port.
 pub fn validate_origin_bytes(origin: &[u8]) -> bool {
     let (is_https, rest) = if starts_with_bytes(origin, b"https://") {
         (true, origin.split_at(8).1)
@@ -528,6 +1187,7 @@ pub fn validate_origin_bytes(origin: &[u8]) -> bool {
         return false;
     }
     let mut colon_pos: Option<usize> = None;
+    let mut bracket_close: Option<usize> = None;
     let mut in_bracket = false;
     let mut i: usize = 0;
     while i < rest.len() {
@@ -539,12 +1199,13 @@ pub fn validate_origin_bytes(origin: &[u8]) -> bool {
             || b == b'#'
             || b == b'@'
             || b == b'\\'
+            || b == b'%'
             || (b >= b'A' && b <= b'Z')
         {
             return false;
         }
         if b == b'[' {
-            if i != 0 || in_bracket {
+            if i != 0 || in_bracket || bracket_close.is_some() {
                 return false;
             }
             in_bracket = true;
@@ -553,6 +1214,7 @@ pub fn validate_origin_bytes(origin: &[u8]) -> bool {
                 return false;
             }
             in_bracket = false;
+            bracket_close = Some(i);
         } else if b == b':' && !in_bracket {
             if colon_pos.is_some() {
                 return false;
@@ -564,23 +1226,48 @@ pub fn validate_origin_bytes(origin: &[u8]) -> bool {
     if in_bracket {
         return false;
     }
-    match colon_pos {
-        None => true,
+    let host_bytes = match colon_pos {
+        None => rest,
         Some(pos) => {
             if pos == 0 {
                 return false;
             }
             let port_bytes = rest.split_at(pos + 1).1;
-            // Reject leading zero on port numbers (non-canonical serialization).
+            // Reject leading zero and port 0 (non-canonical / invalid port).
             if port_bytes.len() == 0 || port_bytes[0] == b'0' {
                 return false;
             }
             match parse_u64_bounded(port_bytes, 1, 65_535) {
-                None => false,
+                None => return false,
                 Some(port) => {
-                    if is_https { port != 443 } else { port != 80 }
+                    if is_https {
+                        if port == 443 {
+                            return false;
+                        }
+                    } else if port == 80 {
+                        return false;
+                    }
                 }
             }
+            rest.split_at(pos).0
         }
+    };
+    if host_bytes.is_empty() {
+        return false;
+    }
+    if host_bytes[0] == b'[' {
+        let Some(close) = bracket_close else {
+            return false;
+        };
+        if close + 1 != host_bytes.len() || close < 3 {
+            return false;
+        }
+        let inner = host_bytes.split_at(close).0.split_at(1).1;
+        is_valid_ipv6_bytes(inner)
+    } else {
+        if bracket_close.is_some() {
+            return false;
+        }
+        !has_empty_domain_label(host_bytes)
     }
 }

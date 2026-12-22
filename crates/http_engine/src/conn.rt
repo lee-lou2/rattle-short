@@ -1,12 +1,17 @@
 // Copyright 2026 url-shortener-rattle
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 
-//! Pure, cache-line-compact connection slab metadata and sizing constants.
+//! Pure, cache-line-compact connection slab metadata, phase deadlines, and sizing constants.
 //!
 //! Default footprint: `1024 * 2048 B = 2 MiB` inline RX arena per worker
 //! (`2 MiB` on 1-core, `8 MiB` on 4-core, `16 MiB` on 8-core).
 //! Large `POST /v1/urls` requests (> 2 KiB) lazily borrow a 48 KiB buffer from
-//! a small per-worker pool (`LARGE_POOL_INIT_SLOTS = 8`, capped at `64`).
+//! a small per-worker pool (`LARGE_POOL_INIT_SLOTS = 16`, capped at `64`).
+//!
+//! Slowloris protection: `phase_deadline_sec` is set ONLY on phase transitions
+//! (idle -> header read -> body read -> pending DB -> writing) and is NEVER
+//! reset on partial trickle reads. `req_start_sec` enforces an absolute cap
+//! across header + body reception.
 
 use std::net::IpAddr;
 
@@ -22,14 +27,27 @@ pub const LARGE_POOL_INIT_SLOTS: usize = 16;
 pub const LARGE_POOL_MAX_SLOTS: usize = 64;
 /// Per-worker coalescing TX buffer for pipelined fast-path responses.
 pub const PIPE_TX_CAP: usize = 16_384;
-/// Request read/processing deadline in seconds (matches `http_policy` 15s).
+/// Upper bound on pooled pending TX slots retained per worker (bounds slow-client RAM).
+pub const TX_POOL_MAX_RETAIN_BYTES: usize = 4096;
+/// Default request timeout constants (overridable via `Config`).
 pub const REQUEST_TIMEOUT_SECS: u64 = 15;
+pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 60;
+pub const DEFAULT_HEADER_TIMEOUT_SECS: u64 = 5;
+pub const DEFAULT_BODY_TIMEOUT_SECS: u64 = 15;
+pub const DEFAULT_REQ_TIMEOUT_SECS: u64 = 30;
 /// Nanoseconds in one second.
 pub const NS_PER_SEC: u64 = 1_000_000_000;
 
 pub const STATE_FREE: u8 = 0;
 pub const STATE_READING: u8 = 1;
 pub const STATE_WRITING: u8 = 2;
+
+/// Connection timeout phase (distinguishes silent idle close vs 408 vs 504).
+pub const PHASE_IDLE: u8 = 0;
+pub const PHASE_HEADERS: u8 = 1;
+pub const PHASE_BODY: u8 = 2;
+pub const PHASE_PENDING_DB: u8 = 3;
+pub const PHASE_WRITING: u8 = 4;
 
 pub const FLAG_CLOSE_AFTER_TX: u8 = 1;
 pub const FLAG_IN_LARGE: u8 = 2;
@@ -40,6 +58,40 @@ pub const FLAG_POST_GUARDS_PASSED: u8 = 16;
 pub const NO_FD: u32 = 0xffff_ffff;
 pub const NO_IDX: u32 = 0xffff_ffff;
 
+/// Runtime timeout policy copied into each `WorkerState`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct TimeoutPolicy {
+    pub idle_secs: u64,
+    pub header_secs: u64,
+    pub body_secs: u64,
+    pub req_secs: u64,
+}
+
+impl TimeoutPolicy {
+    #[total]
+    pub fn defaults() -> TimeoutPolicy {
+        TimeoutPolicy {
+            idle_secs: DEFAULT_IDLE_TIMEOUT_SECS,
+            header_secs: DEFAULT_HEADER_TIMEOUT_SECS,
+            body_secs: DEFAULT_BODY_TIMEOUT_SECS,
+            req_secs: DEFAULT_REQ_TIMEOUT_SECS,
+        }
+    }
+}
+
+/// Action required when a connection slot expires.
+#[total]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TimeoutKind {
+    None,
+    /// Idle keep-alive timeout: close silently (RFC 9112 §9.8 — NO 408!).
+    SilentClose,
+    /// Partial header/body or absolute request timeout: emit 408 and close.
+    Send408,
+    /// Pending DB offload timed out: emit 504 and close.
+    Send504,
+}
+
 /// Hot per-connection state separated from byte buffers so timeout sweeps touch
 /// only dense metadata instead of striding across 2 KiB RX buffers.
 #[derive(Clone, Copy)]
@@ -47,14 +99,16 @@ pub struct ConnMeta {
     pub fd: u32,
     pub state: u8,
     pub flags: u8,
-    pub _pad: u16,
+    pub phase: u8,
+    pub _pad: u8,
     pub conn_gen: u64,
     pub large_idx: u32,
     pub tx_idx: u32,
     pub rx_off: usize,
     pub rx_len: usize,
     pub tx_off: usize,
-    pub deadline_sec: u64,
+    pub phase_deadline_sec: u64,
+    pub req_start_sec: u64,
     pub peer_ip: Option<IpAddr>,
 }
 
@@ -65,6 +119,7 @@ impl ConnMeta {
             fd: NO_FD,
             state: STATE_FREE,
             flags: 0,
+            phase: PHASE_IDLE,
             _pad: 0,
             conn_gen: 0,
             large_idx: NO_IDX,
@@ -72,17 +127,25 @@ impl ConnMeta {
             rx_off: 0,
             rx_len: 0,
             tx_off: 0,
-            deadline_sec: 0,
+            phase_deadline_sec: 0,
+            req_start_sec: 0,
             peer_ip: None,
         }
     }
 
     #[total]
-    pub fn init_active(fd: u32, conn_gen: u64, peer_ip: Option<IpAddr>, now_sec: u64) -> ConnMeta {
+    pub fn init_active(
+        fd: u32,
+        conn_gen: u64,
+        peer_ip: Option<IpAddr>,
+        now_sec: u64,
+        policy: TimeoutPolicy,
+    ) -> ConnMeta {
         ConnMeta {
             fd,
             state: STATE_READING,
             flags: 0,
+            phase: PHASE_IDLE,
             _pad: 0,
             conn_gen,
             large_idx: NO_IDX,
@@ -90,7 +153,8 @@ impl ConnMeta {
             rx_off: 0,
             rx_len: 0,
             tx_off: 0,
-            deadline_sec: now_sec.saturating_add(REQUEST_TIMEOUT_SECS),
+            phase_deadline_sec: now_sec.saturating_add(policy.idle_secs),
+            req_start_sec: 0,
             peer_ip,
         }
     }
@@ -100,14 +164,88 @@ impl ConnMeta {
         self.state != STATE_FREE && self.fd != NO_FD
     }
 
+    /// Evaluates phase deadline AND absolute request deadline (`req_start_sec + req_secs`).
+    /// Idle keep-alive connections (`PHASE_IDLE`) return `SilentClose` (never `408`).
+    /// Pending DB requests (`PHASE_PENDING_DB`) return `Send504`.
     #[total]
-    pub fn is_timed_out(&self, now_sec: u64) -> bool {
-        self.state != STATE_FREE && now_sec >= self.deadline_sec
+    pub fn timeout_kind(&self, now_sec: u64, policy: TimeoutPolicy) -> TimeoutKind {
+        if self.state == STATE_FREE || self.fd == NO_FD {
+            return TimeoutKind::None;
+        }
+        let abs_expired = self.phase != PHASE_IDLE
+            && self.req_start_sec > 0
+            && now_sec >= self.req_start_sec.saturating_add(policy.req_secs);
+        let phase_expired = now_sec >= self.phase_deadline_sec;
+        if !abs_expired && !phase_expired {
+            return TimeoutKind::None;
+        }
+        if self.has_flag(FLAG_PENDING_DB) || self.phase == PHASE_PENDING_DB {
+            TimeoutKind::Send504
+        } else if self.phase == PHASE_IDLE && self.unread_len() == 0 {
+            TimeoutKind::SilentClose
+        } else if self.state == STATE_WRITING {
+            TimeoutKind::SilentClose
+        } else {
+            TimeoutKind::Send408
+        }
     }
 
     #[total]
-    pub fn refresh_deadline(&mut self, now_sec: u64) {
-        self.deadline_sec = now_sec.saturating_add(REQUEST_TIMEOUT_SECS);
+    pub fn is_timed_out(&self, now_sec: u64, policy: TimeoutPolicy) -> bool {
+        match self.timeout_kind(now_sec, policy) {
+            TimeoutKind::None => false,
+            _ => true,
+        }
+    }
+
+    /// Transitions connection into idle keep-alive wait (resets `req_start_sec`).
+    #[total]
+    pub fn enter_idle(&mut self, now_sec: u64, policy: TimeoutPolicy) {
+        self.phase = PHASE_IDLE;
+        self.req_start_sec = 0;
+        self.phase_deadline_sec = now_sec.saturating_add(policy.idle_secs);
+    }
+
+    /// Begins header read phase ONLY if currently idle.
+    /// Does NOT reset deadline on subsequent trickle reads (defeats Slowloris!).
+    #[total]
+    pub fn begin_header_read_if_idle(&mut self, now_sec: u64, policy: TimeoutPolicy) {
+        if self.phase == PHASE_IDLE {
+            self.phase = PHASE_HEADERS;
+            self.req_start_sec = now_sec;
+            self.phase_deadline_sec = now_sec.saturating_add(policy.header_secs);
+        }
+    }
+
+    /// Transitions into body read phase (once headers are complete).
+    #[total]
+    pub fn enter_body_read(&mut self, now_sec: u64, policy: TimeoutPolicy) {
+        if self.phase != PHASE_BODY {
+            self.phase = PHASE_BODY;
+            if self.req_start_sec == 0 {
+                self.req_start_sec = now_sec;
+            }
+            self.phase_deadline_sec = now_sec.saturating_add(policy.body_secs);
+        }
+    }
+
+    /// Transitions into pending DB offload phase.
+    #[total]
+    pub fn enter_pending_db(&mut self, now_sec: u64, policy: TimeoutPolicy) {
+        self.phase = PHASE_PENDING_DB;
+        self.set_flag(FLAG_PENDING_DB);
+        if self.req_start_sec == 0 {
+            self.req_start_sec = now_sec;
+        }
+        self.phase_deadline_sec = now_sec.saturating_add(policy.req_secs);
+    }
+
+    /// Transitions into TX drain phase (uses `body_secs` write deadline).
+    #[total]
+    pub fn enter_writing(&mut self, now_sec: u64, policy: TimeoutPolicy) {
+        self.state = STATE_WRITING;
+        self.phase = PHASE_WRITING;
+        self.phase_deadline_sec = now_sec.saturating_add(policy.body_secs);
     }
 
     #[total]

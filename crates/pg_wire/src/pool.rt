@@ -1,15 +1,20 @@
+// Copyright 2026 url-shortener-rattle
+// SPDX-License-Identifier: MIT
+
 //! Thread-safe bounded PostgreSQL connection pool with zero `unsafe` blocks.
 //!
 //! Uses `Mutex<PoolState>` + `std::io::pipe()` + `std::os::linux::poll` as an exact-timeout
-//! wakeup doorbell (`ACQUIRE_TIMEOUT = 3s`).
+//! wakeup doorbell, plus pre-acquire non-blocking socket liveness probing and
+//! `conn_max_lifetime_secs` / `conn_idle_timeout_secs` eviction.
 //! - Uncontended fast path performs zero pipe syscalls.
 //! - Idle connections are reused LIFO (`Vec::pop()`) to keep the hottest PG backend warm.
-//! - `Mutex` is NEVER held during TCP connect, query execution, `Terminate ('X')`, or drop.
+//! - `Mutex` is NEVER held during TCP connect, liveness poll, query execution, `Terminate ('X')`, or drop.
 
 use core::time::Duration;
 use std::io::{ErrorKind, PipeReader, PipeWriter, Read, Write, pipe};
 use std::os::fd::AsRawFd;
 use std::os::linux;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -19,7 +24,47 @@ use crate::conn::{PgConfig, PgConn, PgError};
 pub const DEFAULT_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_PENDING_WAKES: u32 = 256;
 const POLLIN: u8 = 1;
+const POLLERR: u8 = 8;
+const POLLHUP: u8 = 16;
 const EINTR: isize = -4;
+
+#[derive(Clone, Copy, Debug, Drop, PartialEq, Eq)]
+pub struct PgPoolStats {
+    pub created: u32,
+    pub idle: usize,
+    pub waiters: u32,
+    pub max_connections: u32,
+    pub timeouts_total: u64,
+    pub errors_total: u64,
+    pub retries_total: u64,
+}
+
+#[partial]
+#[never_panics]
+#[unconfined]
+fn is_fd_idle_alive(fd: u32) -> bool {
+    let [a, b, c, d] = fd.to_le_bytes();
+    let mut pfd: [u8; 8] = [a, b, c, d, POLLIN | POLLERR | POLLHUP, 0, 0, 0];
+    let ret = linux::poll(&mut pfd, 1, 0);
+    ret == 0 || ret == EINTR
+}
+
+#[total]
+fn is_idle_conn_expired(conn: &PgConn, cfg: &PgConfig, now: Instant) -> bool {
+    if cfg.conn_max_lifetime_secs > 0 {
+        let max_life = Duration::from_secs(cfg.conn_max_lifetime_secs);
+        if now.saturating_duration_since(conn.created_at()) >= max_life {
+            return true;
+        }
+    }
+    if cfg.conn_idle_timeout_secs > 0 {
+        let max_idle = Duration::from_secs(cfg.conn_idle_timeout_secs);
+        if now.saturating_duration_since(conn.last_used_at()) >= max_idle {
+            return true;
+        }
+    }
+    false
+}
 
 #[derive(Drop)]
 struct PoolState {
@@ -80,6 +125,9 @@ struct PoolInner {
     config: PgConfig,
     read_wake_fd: u32,
     state: Mutex<PoolState>,
+    timeouts_total: AtomicU64,
+    errors_total: AtomicU64,
+    retries_total: AtomicU64,
 }
 
 /// Thread-safe, clonable handle to the bounded PostgreSQL connection pool.
@@ -141,6 +189,9 @@ impl PgPool {
                 wake_r,
                 wake_w,
             }),
+            timeouts_total: AtomicU64::new(0),
+            errors_total: AtomicU64::new(0),
+            retries_total: AtomicU64::new(0),
         };
         Ok(PgPool {
             inner: Arc::new(inner),
@@ -152,12 +203,52 @@ impl PgPool {
         &self.inner.config
     }
 
-    /// Acquires a connection (idle LIFO or fresh up to `max_connections`) within 3s.
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn record_timeout(&self) {
+        self.inner.timeouts_total.fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn record_error(&self) {
+        self.inner.errors_total.fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn record_retry(&self) {
+        self.inner.retries_total.fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn stats(&self) -> PgPoolStats {
+        let (created, idle, waiters, max_connections) = {
+            let st = self.inner.state.lock();
+            (st.created, st.idle.len(), st.waiters, st.max_connections)
+        };
+        PgPoolStats {
+            created,
+            idle,
+            waiters,
+            max_connections,
+            timeouts_total: self.inner.timeouts_total.load(Ordering::Acquire),
+            errors_total: self.inner.errors_total.load(Ordering::Acquire),
+            retries_total: self.inner.retries_total.load(Ordering::Acquire),
+        }
+    }
+
+    /// Acquires a connection (idle LIFO or fresh up to `max_connections`) within configured timeout.
     #[partial]
     #[never_panics]
     #[unconfined]
     pub fn acquire(&self) -> Result<PgConn, PgError> {
-        self.acquire_with_timeout(DEFAULT_ACQUIRE_TIMEOUT)
+        self.acquire_with_timeout(self.inner.config.acquire_timeout())
     }
 
     /// Acquires a connection within an explicit caller-supplied timeout budget.
@@ -165,13 +256,44 @@ impl PgPool {
     #[never_panics]
     #[unconfined]
     pub fn acquire_with_timeout(&self, timeout: Duration) -> Result<PgConn, PgError> {
-        if timeout.is_zero() {
-            return Err(PgError::Timeout);
-        }
         let start = match Instant::try_now() {
             Ok(t) => t,
-            Err(_) => return Err(PgError::Io),
+            Err(_) => {
+                self.record_error();
+                return Err(PgError::Io);
+            }
         };
+        let deadline = match start.checked_add(timeout) {
+            Some(d) => d,
+            None => {
+                self.record_error();
+                return Err(PgError::Io);
+            }
+        };
+        let (conn, _was_idle) = self.acquire_with_deadline_meta(deadline)?;
+        Ok(conn)
+    }
+
+    /// Acquires a live connection within `deadline`, returning `(conn, was_idle)` so
+    /// callers can drain multiple stale idle sockets after a PostgreSQL restart.
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub(crate) fn acquire_with_deadline_meta(
+        &self,
+        deadline: Instant,
+    ) -> Result<(PgConn, bool), PgError> {
+        let now_init = match Instant::try_now() {
+            Ok(t) => t,
+            Err(_) => {
+                self.record_error();
+                return Err(PgError::Io);
+            }
+        };
+        if deadline.checked_duration_since(now_init).is_none() {
+            self.record_timeout();
+            return Err(PgError::Timeout);
+        }
         let mut waiting = false;
 
         loop {
@@ -228,27 +350,63 @@ impl PgPool {
 
             match decision {
                 AcquireDecision::Closed => return Err(PgError::PoolClosed),
-                AcquireDecision::Overloaded => return Err(PgError::Timeout),
-                AcquireDecision::GotIdle(conn) => return Ok(conn),
-                AcquireDecision::CreateNew => match PgConn::connect(&self.inner.config) {
-                    Ok(conn) => return Ok(conn),
+                AcquireDecision::Overloaded => {
+                    self.record_timeout();
+                    return Err(PgError::Timeout);
+                }
+                AcquireDecision::GotIdle(mut conn) => {
+                    let now = match Instant::try_now() {
+                        Ok(t) => t,
+                        Err(_) => {
+                            drop(conn);
+                            self.release_broken_slot();
+                            self.record_error();
+                            return Err(PgError::Io);
+                        }
+                    };
+                    let alive = match conn.raw_fd() {
+                        Some(fd) => is_fd_idle_alive(fd),
+                        None => false,
+                    };
+                    if !alive {
+                        drop(conn);
+                        self.release_broken_slot();
+                        continue;
+                    }
+                    if is_idle_conn_expired(&conn, &self.inner.config, now) {
+                        conn.terminate();
+                        drop(conn);
+                        self.release_broken_slot();
+                        continue;
+                    }
+                    conn.mark_used(now);
+                    return Ok((conn, true));
+                }
+                AcquireDecision::CreateNew => match PgConn::connect_with_deadline(&self.inner.config, deadline) {
+                    Ok(conn) => return Ok((conn, false)),
                     Err(e) => {
                         self.release_broken_slot();
+                        match e {
+                            PgError::Timeout => self.record_timeout(),
+                            _ => self.record_error(),
+                        }
                         return Err(e);
                     }
                 },
                 AcquireDecision::Wait => {
-                    let elapsed = match Instant::try_now() {
-                        Ok(now) => now.saturating_duration_since(start),
+                    let now = match Instant::try_now() {
+                        Ok(t) => t,
                         Err(_) => {
                             self.cancel_waiter();
+                            self.record_error();
                             return Err(PgError::Io);
                         }
                     };
-                    let remaining = match timeout.checked_sub(elapsed) {
+                    let remaining = match deadline.checked_duration_since(now) {
                         Some(d) if !d.is_zero() => d,
                         _ => {
                             self.cancel_waiter();
+                            self.record_timeout();
                             return Err(PgError::Timeout);
                         }
                     };
@@ -265,10 +423,12 @@ impl PgPool {
                     let ret = linux::poll(&mut pfd, 1, timeout_ms);
                     if ret == 0 {
                         self.cancel_waiter();
+                        self.record_timeout();
                         return Err(PgError::Timeout);
                     }
                     if ret < 0 && ret != EINTR {
                         self.cancel_waiter();
+                        self.record_error();
                         return Err(PgError::Io);
                     }
                 }
@@ -305,11 +465,16 @@ impl PgPool {
     #[partial]
     #[never_panics]
     #[unconfined]
-    pub fn release(&self, conn: PgConn) {
+    pub fn release(&self, mut conn: PgConn) {
+        conn.set_io_deadline(None);
+        conn.maybe_shrink_read_buf();
         if !conn.is_healthy() {
             drop(conn);
             self.release_broken_slot();
             return;
+        }
+        if let Ok(now) = Instant::try_now() {
+            conn.mark_used(now);
         }
         let mut reject: Option<PgConn> = None;
         {

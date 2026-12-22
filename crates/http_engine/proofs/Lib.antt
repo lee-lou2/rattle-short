@@ -11,8 +11,9 @@ from Rattle.core.specs.Lemmas.Unsafe.Elements use
     at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
     swap_permutes, take_next
 from Rattle.http_engine.specs use
-    all_decimal_digits, contains_sublist, has_nosniff, is_decimal_digit, is_header_byte_safe,
-    is_header_value_safe, is_single_segment, no_slash, starts_with_bytes
+    all_decimal_digits, all_request_id_bytes, contains_sublist, has_nosniff, is_decimal_digit,
+    is_header_byte_safe, is_header_value_safe, is_request_id_byte, is_single_segment,
+    is_valid_request_id, no_slash, starts_with_bytes
 from native.List use
     elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, length-set, lengths,
     replicate, set
@@ -32,6 +33,12 @@ pub all_digits_append : (xs ys : List ℕ) →
 unfolding all_decimal_digits
 all_digits_append [] ys = refl
 all_digits_append (x ∷ xs) ys = grind (all_digits_append xs ys)
+
+pub all_request_id_append : (xs ys : List ℕ) →
+    all_request_id_bytes (xs ++ ys) ≡ (all_request_id_bytes xs && all_request_id_bytes ys)
+unfolding all_request_id_bytes
+all_request_id_append [] ys = refl
+all_request_id_append (x ∷ xs) ys = grind (all_request_id_append xs ys)
 
 pub no_slash_append : (xs ys : List ℕ) →
     no_slash (xs ++ ys) ≡ (no_slash xs && no_slash ys)
@@ -84,6 +91,17 @@ all_digits_take_step xs i x found lo hi prev =
     let tail_ok : all_decimal_digits [ x ] ≡ true = grind only (lo, hi) in
     subst (λ ys. all_decimal_digits ys ≡ true) (sym step)
       (grind (all_digits_append (take i xs) [ x ], prev, tail_ok))
+
+pub request_id_take_step : (xs : List ℕ) (i x : ℕ) →
+    get_elem? xs i ≡ Some x → is_request_id_byte x ≡ true →
+    all_request_id_bytes (take i xs) ≡ true →
+    all_request_id_bytes (take (i + 1) xs) ≡ true
+unfolding all_request_id_bytes
+request_id_take_step xs i x found ok prev =
+    let step : take (i + 1) xs ≡ take i xs ++ [ x ] = take_next xs i {x = x} found in
+    let tail_ok : all_request_id_bytes [ x ] ≡ true = grind only ok in
+    subst (λ ys. all_request_id_bytes ys ≡ true) (sym step)
+      (grind (all_request_id_append (take i xs) [ x ], prev, tail_ok))
 
 pub safe_header_take_step : (xs : List ℕ) (i x : ℕ) →
     get_elem? xs i ≡ Some x → x ≢ 13 → x ≢ 10 → x ≢ 0 →
@@ -156,11 +174,53 @@ is_single_segment_done (h ∷ x ∷ rest) i _ hge h0 hns =
         subst (λ ys. no_slash (drop 1 ys) ≡ true) tf hns in
     grind only (eq0, ns_xr)
 
+pub safe_header_take_step_bool : (xs : List ℕ) (i x : ℕ) →
+    get_elem? xs i ≡ Some x → is_header_byte_safe x ≡ true →
+    is_header_value_safe (take i xs) ≡ true →
+    is_header_value_safe (take (i + 1) xs) ≡ true
+unfolding is_header_value_safe
+safe_header_take_step_bool xs i x found ok prev =
+    let step : take (i + 1) xs ≡ take i xs ++ [ x ] = take_next xs i {x = x} found in
+    let tail_ok : is_header_value_safe [ x ] ≡ true = grind only ok in
+    subst (λ ys. is_header_value_safe ys ≡ true) (sym step)
+      (grind (safe_header_append (take i xs) [ x ], prev, tail_ok))
+
+pub safe_header_at_bad_false : (xs : List ℕ) (i x : ℕ) →
+    get_elem? xs i ≡ Some x → is_header_byte_safe x ≡ false →
+    is_header_value_safe xs ≡ false
+unfolding is_header_value_safe
+safe_header_at_bad_false [] _ _ found _ = absurd (grind only found)
+safe_header_at_bad_false (y ∷ _) zero x found bad =
+    let eq : y ≡ x = grind only found in
+    grind only (eq, bad)
+safe_header_at_bad_false (_ ∷ rest) (suc i) x found bad =
+    grind (safe_header_at_bad_false rest i x found bad)
+
+pub all_request_id_at_bad_false : (xs : List ℕ) (i x : ℕ) →
+    get_elem? xs i ≡ Some x → is_request_id_byte x ≡ false →
+    all_request_id_bytes xs ≡ false
+unfolding all_request_id_bytes
+all_request_id_at_bad_false [] _ _ found _ = absurd (grind only found)
+all_request_id_at_bad_false (y ∷ _) zero x found bad =
+    let eq : y ≡ x = grind only found in
+    grind only (eq, bad)
+all_request_id_at_bad_false (_ ∷ rest) (suc i) x found bad =
+    grind (all_request_id_at_bad_false rest i x found bad)
+
+pub is_valid_request_id_at_bad_false : (xs : List ℕ) (i x : ℕ) →
+    get_elem? xs i ≡ Some x → is_request_id_byte x ≡ false →
+    is_valid_request_id xs ≡ false
+unfolding is_valid_request_id
+is_valid_request_id_at_bad_false xs i x found bad =
+    grind (all_request_id_at_bad_false xs i x found bad)
+
 pub ruleset default_tactic = (
     auto, append-nil, append_assoc, length-set, take_next,
-    safe_header_append, all_digits_append, no_slash_append,
+    safe_header_append, all_digits_append, all_request_id_append, no_slash_append,
     starts_with_append_right, contains_sublist_append_left, contains_sublist_append_right,
-    take_full, drop1_append_take, all_digits_take_step, safe_header_take_step,
+    take_full, drop1_append_take, all_digits_take_step, request_id_take_step, safe_header_take_step,
+    safe_header_take_step_bool, safe_header_at_bad_false,
+    all_request_id_at_bad_false, is_valid_request_id_at_bad_false,
     take_eq_step, no_slash_take_step, no_slash_at_slash_false,
     is_single_segment_slash_false, is_single_segment_done
 )

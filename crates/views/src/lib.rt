@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Pure, total, zero-FFI HTML/CSP rendering, strict JSON codec, and redirect wire compiler.
 //!
 //! Zero syscalls, zero threads, zero panics, terminating (`"" -> allocations`).

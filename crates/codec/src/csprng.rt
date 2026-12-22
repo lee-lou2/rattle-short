@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Linux `getrandom(2)` CSPRNG wrapper — the ONLY unconfined module in `crates/codec`.
 //!
 //! `specs/Allows.antt` restricts this module strictly to `calls_named [ "getrandom" ]`.

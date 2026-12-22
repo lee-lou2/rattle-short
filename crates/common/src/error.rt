@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Zero-allocation application errors with verified HTTP status and safe 5xx messaging.
 //!
 //! 4xx variants emit explicit client-facing text.

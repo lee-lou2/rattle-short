@@ -1,0 +1,329 @@
+# Enterprise Hardened Kubernetes Deployment for `rattle-short` v0.2.0
+#
+# Zero-FFI TLS Sidecar Topology:
+#   - `rattle-short`  : FROM scratch (637 KiB, UID 65532, readOnlyRootFilesystem, drop ALL)
+#   - `pgbouncer`     : TLS verify-full sidecar to managed RDS / Cloud SQL / CNPG (127.0.0.1:5432)
+#   - `envoy-egress`  : Loopback HTTPS webhook egress proxy with SSRF deny-list (127.0.0.1:8081)
+#
+# Replace placeholder `@sha256:...` digests and `<pg-host>` / `<domain>` before applying.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rattle-short
+  namespace: url-shortener
+  labels:
+    app: rattle-short
+spec:
+  replicas: 3
+  revisionHistoryLimit: 5
+  selector:
+    matchLabels:
+      app: rattle-short
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        app: rattle-short
+    spec:
+      automountServiceAccountToken: false
+      nodeSelector:
+        kubernetes.io/arch: amd64
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: rattle-short
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: rattle-short
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      # Budget: preStop.sleep (5s) + SHUTDOWN_GRACE_SECS (15s) + DB I/O (3s)
+      #         + WEBHOOK_DRAIN_TIMEOUT_MS (5s) + SIGTERM buffer (17s) = 45s.
+      terminationGracePeriodSeconds: 45
+      containers:
+        - name: rattle-short
+          # Pin immutable digest from signed CI release (never use `:latest` in production).
+          image: ghcr.io/lee-lou2/rattle-short@sha256:0000000000000000000000000000000000000000000000000000000000000000
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 3000
+              protocol: TCP
+          env:
+            - name: RUST_ENV
+              value: production
+            - name: BIND_ADDR
+              value: "0.0.0.0"
+            - name: SERVER_PORT
+              value: "3000"
+            - name: LOG_LEVEL
+              value: info
+            - name: LOG_FORMAT
+              value: json
+            - name: METRICS_ENABLED
+              value: "true"
+            - name: EXPOSE_PROOFS_ENDPOINT
+              value: "true"
+            - name: ENABLE_HSTS
+              value: "true"
+            - name: WORKER_THREADS
+              value: "2"
+            - name: MAX_CONNS_PER_WORKER
+              value: "1024"
+            # Slowloris & request deadlines
+            - name: IDLE_TIMEOUT_SECS
+              value: "60"
+            - name: HEADER_TIMEOUT_SECS
+              value: "5"
+            - name: BODY_TIMEOUT_SECS
+              value: "15"
+            - name: REQ_TIMEOUT_SECS
+              value: "30"
+            # Graceful drain
+            - name: SHUTDOWN_GRACE_SECS
+              value: "15"
+            - name: SHUTDOWN_READINESS_DELAY_MS
+              value: "5000"
+            # Loopback PG TLS sidecar (PgBouncer)
+            - name: DB_HOST
+              value: "127.0.0.1"
+            - name: DB_PORT
+              value: "5432"
+            - name: DB_MAX_CONNECTIONS
+              value: "16"
+            - name: DB_CONNECT_TIMEOUT_MS
+              value: "3000"
+            - name: DB_IO_TIMEOUT_MS
+              value: "3000"
+            - name: DB_READY_TIMEOUT_MS
+              value: "2000"
+            - name: DB_ACQUIRE_TIMEOUT_MS
+              value: "3000"
+            - name: DB_STATEMENT_TIMEOUT_MS
+              value: "2500"
+            - name: DB_CONN_MAX_LIFETIME_SECS
+              value: "1800"
+            - name: DB_CONN_IDLE_TIMEOUT_SECS
+              value: "300"
+            - name: DB_PREPARED_MODE
+              value: named
+            - name: DB_QUEUE_MAX_LEN
+              value: "1024"
+            # Schema migrations run exclusively in migration-job.yaml (PreSync hook).
+            - name: RUN_MIGRATIONS
+              value: "false"
+            # Cache & GCRA rate limiting
+            - name: CACHE_MAX_CAPACITY_BYTES
+              value: "33554432"
+            - name: CACHE_TTL_SECS
+              value: "60"
+            - name: CACHE_NEGATIVE_TTL_SECS
+              value: "15"
+            - name: RATE_LIMIT_PER_SECOND
+              value: "10"
+            - name: RATE_LIMIT_BURST_SIZE
+              value: "20"
+            - name: RATE_LIMIT_MAX_ENTRIES
+              value: "262144"
+            # Reverse proxy & origin protection
+            - name: TRUSTED_PROXY_DEPTH
+              value: "1"
+            - name: SELF_HOSTS
+              value: "short.example.com"
+            # Loopback HTTPS webhook egress sidecar (Envoy)
+            - name: WEBHOOK_EGRESS_PROXY
+              value: "127.0.0.1:8081"
+            - name: WEBHOOK_DRAIN_TIMEOUT_MS
+              value: "5000"
+          envFrom:
+            - secretRef:
+                name: rattle-short-secret
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          lifecycle:
+            # Kubernetes v1.30+ native sleep — no shell or `sleep` binary exists in `FROM scratch`.
+            preStop:
+              sleep:
+                seconds: 5
+          startupProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 1
+            timeoutSeconds: 1
+            failureThreshold: 15
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 2
+            successThreshold: 1
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 100m
+              memory: 32Mi
+            limits:
+              cpu: "2"
+              memory: 256Mi
+
+        # Sidecar 1: PgBouncer TLS verify-full proxy to managed PostgreSQL (127.0.0.1:5432).
+        # For zero-pooling transparent TLS, replace with `stunnel` using `deploy/enterprise/stunnel/stunnel.conf.tmpl`.
+        - name: pgbouncer
+          image: edoburu/pgbouncer@sha256:0000000000000000000000000000000000000000000000000000000000000000
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          env:
+            - name: PG_HOST
+              value: "<your-rds-or-cloudsql-host>"
+            - name: PG_PORT
+              value: "5432"
+            - name: PG_CA_FILE
+              value: "/etc/ssl/certs/ca-certificates.crt"
+            - name: PG_DB
+              valueFrom:
+                secretKeyRef:
+                  name: rattle-short-secret
+                  key: DB_NAME
+            - name: PG_USER
+              valueFrom:
+                secretKeyRef:
+                  name: rattle-short-secret
+                  key: DB_USER
+            - name: PG_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: rattle-short-secret
+                  key: DB_PASSWORD
+          command:
+            - /bin/sh
+            - -ec
+            - |
+              printf '"%s" "%s"\n' "$PG_USER" "$PG_PASSWORD" > /tmp/userlist.txt
+              chmod 0600 /tmp/userlist.txt
+              sed \
+                -e "s|\${PG_HOST}|${PG_HOST}|g" \
+                -e "s|\${PG_PORT}|${PG_PORT}|g" \
+                -e "s|\${PG_DB}|${PG_DB}|g" \
+                -e "s|\${PG_USER}|${PG_USER}|g" \
+                -e "s|\${PG_CA_FILE}|${PG_CA_FILE}|g" \
+                /etc/pgbouncer/pgbouncer.ini.tmpl > /tmp/pgbouncer.ini
+              exec pgbouncer /tmp/pgbouncer.ini
+          volumeMounts:
+            - name: sidecar-configs
+              mountPath: /etc/pgbouncer
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+            - name: pg-ca
+              mountPath: /etc/ssl/certs/ca-certificates.crt
+              subPath: ca-certificates.crt
+              readOnly: true
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 20
+          readinessProbe:
+            tcpSocket:
+              port: 5432
+            periodSeconds: 5
+            timeoutSeconds: 2
+          resources:
+            requests:
+              cpu: 25m
+              memory: 32Mi
+            limits:
+              cpu: 250m
+              memory: 128Mi
+
+        # Sidecar 2: Envoy loopback HTTPS webhook egress proxy (127.0.0.1:8081).
+        - name: envoy-egress
+          image: envoyproxy/envoy@sha256:0000000000000000000000000000000000000000000000000000000000000000
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          args:
+            - -c
+            - /etc/envoy/envoy.yaml
+            - --concurrency
+            - "1"
+          volumeMounts:
+            - name: sidecar-configs
+              mountPath: /etc/envoy
+              readOnly: true
+            - name: tmp-envoy
+              mountPath: /tmp
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 20
+          readinessProbe:
+            tcpSocket:
+              port: 8081
+            periodSeconds: 5
+            timeoutSeconds: 2
+          resources:
+            requests:
+              cpu: 25m
+              memory: 48Mi
+            limits:
+              cpu: 250m
+              memory: 128Mi
+
+      volumes:
+        - name: sidecar-configs
+          configMap:
+            name: rattle-short-sidecar-configs
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Mi
+        - name: tmp-envoy
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Mi
+        - name: pg-ca
+          configMap:
+            name: managed-pg-ca-bundle

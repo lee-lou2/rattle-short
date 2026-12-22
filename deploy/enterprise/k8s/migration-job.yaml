@@ -1,0 +1,126 @@
+# Pre-deploy schema migration Job template (ArgoCD PreSync hook compatible).
+# Keeps all serving `rattle-short` replicas at `RUN_MIGRATIONS=false`.
+# Uses a PostgreSQL advisory lock inside `pg_wire::migrations` so concurrent runs are race-free.
+#
+# NOTE: As of v0.2.0, `rattle-short` has no `--migrate-only` CLI flag — after running
+# `pg.run_migrations()`, the binary proceeds to start the HTTP server. Use this Job with a
+# dedicated SQL runner (`psql`) for one-shot exit-0 CI/CD migrations, OR let one primary pod
+# boot with `RUN_MIGRATIONS=true` (safe across replicas thanks to the PG advisory lock).
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: rattle-short-migrate
+  namespace: url-shortener
+  annotations:
+    argocd.argoproj.io/hook: PreSync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+spec:
+  backoffLimit: 3
+  activeDeadlineSeconds: 180
+  template:
+    metadata:
+      labels:
+        app: rattle-short-migrate
+    spec:
+      automountServiceAccountToken: false
+      restartPolicy: OnFailure
+      nodeSelector:
+        kubernetes.io/arch: amd64
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: migrate
+          image: ghcr.io/lee-lou2/rattle-short@sha256:0000000000000000000000000000000000000000000000000000000000000000
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: RUST_ENV
+              value: production
+            - name: LOG_LEVEL
+              value: info
+            - name: LOG_FORMAT
+              value: json
+            - name: RUN_MIGRATIONS
+              value: "true"
+            - name: DB_HOST
+              value: "127.0.0.1"
+            - name: DB_PORT
+              value: "5432"
+            - name: DB_MAX_CONNECTIONS
+              value: "2"
+            - name: DB_PREPARED_MODE
+              value: named
+          envFrom:
+            - secretRef:
+                name: rattle-short-secret
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            requests:
+              cpu: 50m
+              memory: 32Mi
+            limits:
+              cpu: 250m
+              memory: 64Mi
+        # Pair with stunnel/pgbouncer sidecar for TLS-only managed PostgreSQL
+        # (remember to terminate sidecar cleanly once Job completes when using K8s 1.29+ native sidecar `restartPolicy: Always`).
+      initContainers:
+        - name: stunnel-tls
+          restartPolicy: Always
+          image: dweomer/stunnel@sha256:0000000000000000000000000000000000000000000000000000000000000000
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          env:
+            - name: PG_HOST
+              value: "<your-rds-or-cloudsql-host>"
+            - name: PG_PORT
+              value: "5432"
+            - name: PG_CA_FILE
+              value: "/etc/ssl/certs/ca-certificates.crt"
+          command:
+            - /bin/sh
+            - -ec
+            - |
+              cat > /tmp/stunnel.conf <<EOF
+              foreground = yes
+              pid = /tmp/stunnel.pid
+              sslVersionMin = TLSv1.2
+              [postgres-tls]
+              client = yes
+              protocol = pgsql
+              accept = 127.0.0.1:5432
+              connect = ${PG_HOST}:${PG_PORT}
+              verifyChain = yes
+              checkHost = ${PG_HOST}
+              CAfile = ${PG_CA_FILE}
+              EOF
+              exec stunnel /tmp/stunnel.conf
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: pg-ca
+              mountPath: /etc/ssl/certs/ca-certificates.crt
+              subPath: ca-certificates.crt
+              readOnly: true
+      volumes:
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 8Mi
+        - name: pg-ca
+          configMap:
+            name: managed-pg-ca-bundle

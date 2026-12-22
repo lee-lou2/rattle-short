@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Monotonic coarse clock (`CLOCK_MONOTONIC_COARSE = 6`) plus 1s-cached RFC 7231
 //! `Date: Day, DD Mon YYYY HH:MM:SS GMT\r\n` header buffer (37 bytes) computed via
 //! pure `#[total]` Gregorian civil-date math from `CLOCK_REALTIME = 0`.

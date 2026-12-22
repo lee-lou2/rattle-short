@@ -1,0 +1,73 @@
+# Defense-in-depth NetworkPolicy for `rattle-short`:
+#   - Ingress: ONLY from the Ingress controller and Prometheus scraper on port 3000.
+#   - Egress:
+#       * CoreDNS UDP/TCP 53
+#       * Managed PostgreSQL TCP 5432 (replace with exact VPC/RDS CIDR in production)
+#       * Public HTTP/HTTPS webhook targets TCP 80/443 EXCEPT private, loopback,
+#         link-local, cloud IMDS (169.254.169.254/32), CGNAT, and reserved CIDRs.
+#
+# Note: Adjust namespace/pod labels to match your ingress controller & monitoring stack.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: rattle-short
+  namespace: url-shortener
+spec:
+  podSelector:
+    matchLabels:
+      app: rattle-short
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ingress-system
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - protocol: TCP
+          port: 3000
+  egress:
+    # CoreDNS lookup
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # Managed PostgreSQL TLS endpoint (narrow cidr to your RDS/CloudSQL subnet /32 in prod!)
+    - to:
+        - ipBlock:
+            cidr: 10.0.0.0/8
+      ports:
+        - protocol: TCP
+          port: 5432
+    # Public webhook egress ONLY (anti-SSRF L3/L4 barrier blocking RFC1918, IMDS, CGNAT, loopback)
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 100.64.0.0/10
+              - 127.0.0.0/8
+              - 169.254.0.0/16
+              - 172.16.0.0/12
+              - 192.0.0.0/24
+              - 192.0.2.0/24
+              - 192.168.0.0/16
+              - 198.18.0.0/15
+              - 198.51.100.0/24
+              - 203.0.113.0/24
+              - 224.0.0.0/4
+              - 240.0.0.0/4
+      ports:
+        - protocol: TCP
+          port: 80
+        - protocol: TCP
+          port: 443

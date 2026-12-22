@@ -2,10 +2,11 @@
 -- Uses `allocations` (NOT `no_more`) because Config/DbConfig construct Vec/String.
 
 from Prim.Native.String use String
-from RattleDescriptions.Mode use Allowance, allocations
+from RattleDescriptions.Mode use Allowance, allocations, unrestricted
 from std.List use List, [], ◌∷◌
 
 abbrev pub allowances {𝓁} : List (String × Allowance {𝓁})
 allowances = [
   ("", allocations),
+  ("tests", unrestricted),
 ]

@@ -2,12 +2,16 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.security.crate.given use
-    gcra-impl-RateLimiter-new_seeded-given,
+    gcra-impl-RateLimiter-new_seeded_bounded-given,
+    gcra-impl-RateLimiter-stats-given,
+    gcra-parse_xff_from_right-given,
+    gcra-trim_ows-given,
     origin_guard-eq_ci-given,
     origin_guard-find_byte-given,
     origin_guard-impl-OriginGuard-from_origins-given,
     origin_guard-impl-OriginGuard-is_allowed_origin-given,
     origin_guard-impl-OriginGuard-new-given,
+    origin_guard-is_exact_origin_bytes-given,
     origin_guard-is_valid_header_value-given,
     origin_guard-origin_matches_host-given,
     origin_guard-parse_port-given,
@@ -24,7 +28,9 @@ from Rattle.security.crate.given use
     url_validate-find_byte-given,
     url_validate-find_path_end-given,
     url_validate-has_ascii_control-given,
+    url_validate-has_empty_domain_label-given,
     url_validate-has_nul-given,
+    url_validate-is_self_host-given,
     url_validate-is_valid_scheme_bytes-given,
     url_validate-normalize_path-given,
     url_validate-parse_ipv4_number-given,
@@ -37,6 +43,7 @@ from Rattle.security.crate.given use
     url_validate-validate_deep_link-given,
     url_validate-write_ipv6_canonical-given,
     webhook-truncate_utf8_chars-given,
+    webhook-webhook_io-push_u64_decimal-given,
     webhook-webhook_io-push_usize_decimal-given,
     webhook-webhook_io-send_http_post-given,
     webhook-webhook_io-write_json_string-given
@@ -238,6 +245,18 @@ url_validate-parse_whatwg_ipv4 = record {
   loop-k-measure = λ now. now.count - now.k;
 }
 
+abbrev pub url_validate-has_empty_domain_label {𝓁} : url_validate-has_empty_domain_label-given {𝓁, _}
+url_validate-has_empty_domain_label = record {
+  loop-i = λ now. now.i ≤ length now.host.now;
+  loop-i-measure = λ now. length now.host - now.i;
+}
+
+abbrev pub url_validate-is_self_host {𝓁} : url_validate-is_self_host-given {𝓁, _}
+url_validate-is_self_host = record {
+  loop-i = λ _. ⊤;
+  loop-i-measure = λ now. length now.self_hosts - now.i;
+}
+
 abbrev pub url_validate-parse_port {𝓁} : url_validate-parse_port-given {𝓁, _}
 url_validate-parse_port = record {
   loop-i = λ now. now.val ≤ 65535;
@@ -272,6 +291,12 @@ url_validate-validate_deep_link = record {
 }
 
 -- === origin_guard ===
+
+abbrev pub origin_guard-is_exact_origin_bytes {𝓁} : origin_guard-is_exact_origin_bytes-given {𝓁, _}
+origin_guard-is_exact_origin_bytes = record {
+  loop-i = λ now. now.i ≤ length now.rest.now;
+  loop-i-measure = λ now. length now.rest - now.i;
+}
 
 abbrev pub origin_guard-is_valid_header_value {𝓁} : origin_guard-is_valid_header_value-given {𝓁, _}
 origin_guard-is_valid_header_value = record {
@@ -328,10 +353,31 @@ origin_guard-impl-OriginGuard-is_allowed_origin = record {
 
 -- === gcra ===
 
-abbrev pub gcra-impl-RateLimiter-new_seeded {𝓁} : gcra-impl-RateLimiter-new_seeded-given {𝓁, _}
-gcra-impl-RateLimiter-new_seeded = record {
-  loop-i = λ _. ⊤;
+abbrev pub gcra-trim_ows {𝓁} : gcra-trim_ows-given {𝓁, _}
+gcra-trim_ows = record {
+  loop-start = λ now. (now.end ≡ length now.bytes.now) × (now.start ≤ now.end);
+  loop-start-measure = λ now. now.end - now.start;
+  loop-end = λ now. (now.end ≤ length now.bytes.now) × (now.start ≤ now.end);
+  loop-end-measure = λ now. now.end - now.start;
+}
+
+abbrev pub gcra-parse_xff_from_right {𝓁} : gcra-parse_xff_from_right-given {𝓁, _}
+gcra-parse_xff_from_right = record {
+  loop-hop = λ now. (now.end ≤ length now.xff.now) × (now.hop < now.args.depth);
+  loop-hop-measure = λ now. now.args.depth - now.hop;
+  loop-i = λ now. (now.i ≤ now.end) × (now.end ≤ length now.xff.now);
+  loop-i-measure = λ now. now.i;
+}
+
+abbrev pub gcra-impl-RateLimiter-new_seeded_bounded {𝓁} : gcra-impl-RateLimiter-new_seeded_bounded-given {𝓁, _}
+gcra-impl-RateLimiter-new_seeded_bounded = record {
+  loop-i = λ now. (now.i ≤ 16) × (length now.shards ≡ now.i);
   loop-i-measure = λ now. 16 - now.i;
+}
+
+abbrev pub gcra-impl-RateLimiter-stats {𝓁} : gcra-impl-RateLimiter-stats-given {𝓁, _}
+gcra-impl-RateLimiter-stats = record {
+  loop-i = λ now. now.i ≤ length now.self.now.shards;
 }
 
 -- === webhook ===
@@ -350,6 +396,14 @@ webhook-webhook_io-write_json_string = record {
 
 abbrev pub webhook-webhook_io-push_usize_decimal {𝓁} : webhook-webhook_io-push_usize_decimal-given {𝓁, _}
 webhook-webhook_io-push_usize_decimal = record {
+  loop-n = λ now. now.len ≤ 20;
+  loop-n-measure = λ now. 20 - now.len;
+  loop-len = λ now. now.len ≤ 20;
+  loop-len-measure = λ now. now.len;
+}
+
+abbrev pub webhook-webhook_io-push_u64_decimal {𝓁} : webhook-webhook_io-push_u64_decimal-given {𝓁, _}
+webhook-webhook_io-push_u64_decimal = record {
   loop-n = λ now. now.len ≤ 20;
   loop-n-measure = λ now. 20 - now.len;
   loop-len = λ now. now.len ≤ 20;

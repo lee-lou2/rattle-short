@@ -1,0 +1,13 @@
+-- Root binary capability policy for `url-shortener-rattle` (`src/main.rt`).
+-- Note: Rattle ignores a literal `"main"` entry in `Allows.antt`; `""` covers
+-- the root module while preserving zero axioms and zero FFI.
+
+mod Allows {𝓁} where
+from Prim.Native.String use String
+from RattleDescriptions.Mode {𝓁} use Allowance, unrestricted
+from std.List use List, [], ◌∷◌
+
+abbrev pub allowances : List (String × Allowance)
+allowances = [
+  ("", unrestricted),
+]

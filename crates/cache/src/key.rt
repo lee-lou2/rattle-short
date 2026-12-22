@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Pure, total key packing, shard indexing, TTL expiry, and byte-weight helpers.
 //!
 //! Uses `codec::short_key::RandomKey::pack_u32()` so both v1 4-byte (`LE[a,b,c,d]`)

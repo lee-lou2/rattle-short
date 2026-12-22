@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! 128-way cache-line-aligned (`#[repr(align(128))]`) sharded L1 TTL cache with
 //! scan-resistant 2-bit LFU-CLOCK eviction, HashDoS-safe `SeededBuildHasher` indexes,
 //! monotonic `warm_seq` stale-flight protection, and deadlock-free singleflight.
@@ -28,6 +30,7 @@ use crate::local::WorkerCache;
 use crate::wire::CachedLink;
 
 const DEFAULT_FALLBACK_SEED: u64 = 0x9e37_79b9_7f4a_7c15;
+const NANOS_PER_SEC: u64 = 1_000_000_000;
 const SPLITMIX_INC: u64 = 0x9e37_79b9_7f4a_7c15;
 const SPLITMIX_M1: u64 = 0xbf58_476d_1ce4_e5b9;
 const SPLITMIX_M2: u64 = 0x94d0_49bb_1331_11eb;
@@ -58,10 +61,21 @@ fn splitmix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
+/// Snapshot of L1 cache utilization across all 128 shards.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CacheStats {
+    pub total_bytes: u64,
+    pub entry_count: usize,
+    pub max_capacity_bytes: u64,
+}
+
 /// Result of a singleflight leader execution (returned to waiting followers).
 #[derive(Clone, Drop)]
 pub enum FlightOutcome {
-    Found(Arc<CachedLink>),
+    Found {
+        entry: Arc<CachedLink>,
+        expires_at_ns: u64,
+    },
     Missing,
     /// Leader encountered a DB error — NEVER cached in L1!
     Failed,
@@ -182,16 +196,25 @@ impl FlightClaim {
         now_ns: u64,
     ) -> OwnedLookup {
         self.completed = true;
+        let found_ttl = self.cache.inner.found_ttl_ns;
+        let missing_ttl = self.cache.inner.missing_ttl_ns;
         let (flight_outcome, caller_result, expires_at) = match outcome {
             Some(link) => {
                 let arc = Arc::new(link);
-                let exp = compute_expiry(now_ns, FOUND_TTL_NS);
-                (FlightOutcome::Found(arc.clone()), Some(arc), exp)
+                let exp = compute_expiry(now_ns, found_ttl);
+                (
+                    FlightOutcome::Found {
+                        entry: arc.clone(),
+                        expires_at_ns: exp,
+                    },
+                    Some(arc),
+                    exp,
+                )
             }
             None => (
                 FlightOutcome::Missing,
                 None,
-                compute_expiry(now_ns, MISSING_TTL_NS),
+                compute_expiry(now_ns, missing_ttl),
             ),
         };
 
@@ -206,8 +229,8 @@ impl FlightClaim {
                 }
                 None => {
                     // Stale-SELECT guard: if ANY `warm()` ran on this shard while the loader
-                    // was in flight (even if later evicted), do NOT insert a stale 15 s Missing.
-                    if shard.warm_seq == self.start_warm_seq {
+                    // was in flight (even if later evicted), do NOT insert a stale Missing.
+                    if missing_ttl > 0 && shard.warm_seq == self.start_warm_seq {
                         shard.insert_missing(self.id, expires_at, now_ns);
                     }
                 }
@@ -447,21 +470,28 @@ impl ShardState {
             self.remove_slot_at(idx);
             return PeekResult::ColdMiss;
         }
-        if self.slots[idx].freq < MAX_FREQ {
-            self.slots[idx].freq += 1;
-        }
         if !self.slots[idx].is_found {
+            // Never promote negative-cache entries in LFU-CLOCK: 404 scanners must not evict hot links.
             return PeekResult::NotFound;
         }
         if !matches_packed_key(self.slots[idx].packed_key, pack_random_key(key)) {
-            // Wrong random_key guess: ZERO Arc clone, ZERO PG query!
+            // Wrong random_key guess: ZERO Arc clone, ZERO PG query, ZERO freq promotion!
             return PeekResult::NotFound;
         }
-        match &self.slots[idx].entry {
-            Some(arc) => PeekResult::Found {
-                entry: arc.clone(),
-                expires_at_ns: self.slots[idx].expires_at_ns,
-            },
+        let entry_opt = match &self.slots[idx].entry {
+            Some(arc) => Some(arc.clone()),
+            None => None,
+        };
+        match entry_opt {
+            Some(entry) => {
+                if self.slots[idx].freq < MAX_FREQ {
+                    self.slots[idx].freq += 1;
+                }
+                PeekResult::Found {
+                    entry,
+                    expires_at_ns: self.slots[idx].expires_at_ns,
+                }
+            }
             None => PeekResult::ColdMiss,
         }
     }
@@ -479,6 +509,8 @@ struct LinkCacheInner {
     shards: Vec<Shard>,
     shard_seed: u64,
     max_capacity_bytes: u64,
+    found_ttl_ns: u64,
+    missing_ttl_ns: u64,
     clock: Arc<CoarseClock>,
     ghost has_all_shards: { length shards ≡ types.key-NUM_SHARDS },
 }
@@ -542,7 +574,53 @@ impl LinkCache {
     pub fn new(max_capacity_bytes: u64, clock: Arc<CoarseClock>) -> LinkCache {
         let seed = random_shard_seed();
         let (index_hasher, flight_hasher) = random_hasher_keys(seed);
-        LinkCache::new_with_hashers(max_capacity_bytes, seed, index_hasher, flight_hasher, clock)
+        LinkCache::new_with_hashers(
+            max_capacity_bytes,
+            FOUND_TTL_NS,
+            MISSING_TTL_NS,
+            seed,
+            index_hasher,
+            flight_hasher,
+            clock,
+        )
+    }
+
+    /// Creates a 128-shard cache with configurable Found/Missing TTLs (seconds) and its own `CoarseClock`.
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn new_with_ttls(
+        max_capacity_bytes: u64,
+        found_ttl_secs: u64,
+        missing_ttl_secs: u64,
+    ) -> LinkCache {
+        let clock = Arc::new(CoarseClock::new());
+        LinkCache::new_with_clock_and_ttls(max_capacity_bytes, found_ttl_secs, missing_ttl_secs, clock)
+    }
+
+    /// Creates a 128-shard cache with configurable Found/Missing TTLs (seconds) sharing `clock`.
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn new_with_clock_and_ttls(
+        max_capacity_bytes: u64,
+        found_ttl_secs: u64,
+        missing_ttl_secs: u64,
+        clock: Arc<CoarseClock>,
+    ) -> LinkCache {
+        let seed = random_shard_seed();
+        let (index_hasher, flight_hasher) = random_hasher_keys(seed);
+        let found_ttl_ns = found_ttl_secs.saturating_mul(NANOS_PER_SEC);
+        let missing_ttl_ns = missing_ttl_secs.saturating_mul(NANOS_PER_SEC);
+        LinkCache::new_with_hashers(
+            max_capacity_bytes,
+            found_ttl_ns,
+            missing_ttl_ns,
+            seed,
+            index_hasher,
+            flight_hasher,
+            clock,
+        )
     }
 
     /// Creates a 128-shard cache with an explicit seed (derives panic-free SipHash keys).
@@ -555,13 +633,23 @@ impl LinkCache {
         let s4 = splitmix64(s3);
         let index_hasher = SeededBuildHasher { key0: s1, key1: s2 };
         let flight_hasher = SeededBuildHasher { key0: s3, key1: s4 };
-        LinkCache::new_with_hashers(max_capacity_bytes, seed, index_hasher, flight_hasher, clock)
+        LinkCache::new_with_hashers(
+            max_capacity_bytes,
+            FOUND_TTL_NS,
+            MISSING_TTL_NS,
+            seed,
+            index_hasher,
+            flight_hasher,
+            clock,
+        )
     }
 
     #[partial]
     #[never_panics]
     fn new_with_hashers(
         max_capacity_bytes: u64,
+        found_ttl_ns: u64,
+        missing_ttl_ns: u64,
         seed: u64,
         index_hasher: SeededBuildHasher,
         flight_hasher: SeededBuildHasher,
@@ -581,6 +669,8 @@ impl LinkCache {
                 shards,
                 shard_seed: seed | 1,
                 max_capacity_bytes,
+                found_ttl_ns,
+                missing_ttl_ns,
                 clock,
             }),
         }
@@ -610,6 +700,18 @@ impl LinkCache {
         self.inner.max_capacity_bytes
     }
 
+    #[inline]
+    #[total]
+    pub fn found_ttl_ns(&self) -> u64 {
+        self.inner.found_ttl_ns
+    }
+
+    #[inline]
+    #[total]
+    pub fn missing_ttl_ns(&self) -> u64 {
+        self.inner.missing_ttl_ns
+    }
+
     /// Fast L1 probe without registering singleflight.
     #[partial]
     #[never_panics]
@@ -626,18 +728,21 @@ impl LinkCache {
     pub fn warm(&self, id: i64, link: CachedLink, now_ns: u64) {
         let shard_idx = shard_of(self.inner.shard_seed, id);
         let arc = Arc::new(link);
-        let expires_at = compute_expiry(now_ns, FOUND_TTL_NS);
+        let expires_at = compute_expiry(now_ns, self.inner.found_ttl_ns);
         let mut shard = self.inner.shards[shard_idx].lock.lock();
         shard.warm_seq = shard.warm_seq.wrapping_add(1);
         shard.insert_found(id, arc, expires_at, now_ns);
     }
 
-    /// Inserts a negative cache entry (`Missing`, 15 s TTL).
+    /// Inserts a negative cache entry (`Missing`, configured TTL; no-op if `missing_ttl_ns == 0`).
     #[partial]
     #[never_panics]
     pub fn insert_missing(&self, id: i64, now_ns: u64) {
+        if self.inner.missing_ttl_ns == 0 {
+            return;
+        }
         let shard_idx = shard_of(self.inner.shard_seed, id);
-        let expires_at = compute_expiry(now_ns, MISSING_TTL_NS);
+        let expires_at = compute_expiry(now_ns, self.inner.missing_ttl_ns);
         let mut shard = self.inner.shards[shard_idx].lock.lock();
         shard.insert_missing(id, expires_at, now_ns);
     }
@@ -700,11 +805,11 @@ impl LinkCache {
                 }
             },
             FlightBegin::Follower(flight) => match flight.wait() {
-                FlightOutcome::Found(arc) => {
+                FlightOutcome::Found { entry: arc, expires_at_ns } => {
                     if arc.matches_key(key) {
                         Ok(OwnedLookup::Hit {
                             entry: arc,
-                            expires_at_ns: compute_expiry(now_ns, FOUND_TTL_NS),
+                            expires_at_ns,
                         })
                     } else {
                         Ok(OwnedLookup::NotFound)
@@ -713,6 +818,26 @@ impl LinkCache {
                 FlightOutcome::Missing => Ok(OwnedLookup::NotFound),
                 FlightOutcome::Failed => Err(CacheLoadError::LeaderFailed),
             },
+        }
+    }
+
+    /// Snapshot of accounted bytes, entry count, and configured capacity across all 128 shards.
+    #[partial]
+    #[never_panics]
+    pub fn stats(&self) -> CacheStats {
+        let mut total_bytes: u64 = 0;
+        let mut entry_count: usize = 0;
+        let mut i = 0;
+        while i < NUM_SHARDS {
+            let shard = self.inner.shards[i].lock.lock();
+            total_bytes = total_bytes.saturating_add(shard.total_bytes);
+            entry_count = entry_count.saturating_add(shard.slots.len());
+            i += 1;
+        }
+        CacheStats {
+            total_bytes,
+            entry_count,
+            max_capacity_bytes: self.inner.max_capacity_bytes,
         }
     }
 

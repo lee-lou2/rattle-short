@@ -1,0 +1,216 @@
+// SPDX-License-Identifier: MIT
+
+//! Unit tests for `crates/common` (`Config`, `DbConfig`, `validate_origin_bytes`, `AppError`).
+
+use crate::config::{Config, ConfigError, parse_rate_bps, parse_u64_bounded, validate_origin_bytes};
+use crate::constants::{
+    DEFAULT_BODY_TIMEOUT_SECS, DEFAULT_CACHE_MAX_CAPACITY_BYTES, DEFAULT_CACHE_NEGATIVE_TTL_SECS,
+    DEFAULT_CACHE_TTL_SECS, DEFAULT_DB_ACQUIRE_TIMEOUT_MS, DEFAULT_DB_CONN_IDLE_TIMEOUT_SECS,
+    DEFAULT_DB_CONN_MAX_LIFETIME_SECS, DEFAULT_DB_CONNECT_TIMEOUT_MS, DEFAULT_DB_IO_TIMEOUT_MS,
+    DEFAULT_DB_QUEUE_MAX_LEN, DEFAULT_DB_READY_TIMEOUT_MS, DEFAULT_DB_STATEMENT_TIMEOUT_MS,
+    DEFAULT_HEADER_TIMEOUT_SECS, DEFAULT_IDLE_TIMEOUT_SECS, DEFAULT_RATE_LIMIT_MAX_ENTRIES,
+    DEFAULT_REQ_TIMEOUT_SECS, DEFAULT_SHUTDOWN_GRACE_SECS, DEFAULT_SHUTDOWN_READINESS_DELAY_MS,
+    DEFAULT_WEBHOOK_DRAIN_MS,
+};
+use crate::error::AppError;
+use crate::model::{DbConfig, PreparedMode};
+
+#[test]
+#[partial]
+fn config_dev_defaults_and_enterprise_fields()
+    panics_only_if { ⊤ }
+{
+    let cfg = Config::from_entries(&[]).unwrap();
+    assert!(!cfg.production);
+    assert_eq!(cfg.bind_ip, [0, 0, 0, 0]);
+    assert_eq!(cfg.server_port, 3000);
+    assert_eq!(cfg.cache_max_capacity_bytes, DEFAULT_CACHE_MAX_CAPACITY_BYTES);
+    assert_eq!(cfg.idle_timeout_secs, DEFAULT_IDLE_TIMEOUT_SECS);
+    assert_eq!(cfg.header_timeout_secs, DEFAULT_HEADER_TIMEOUT_SECS);
+    assert_eq!(cfg.body_timeout_secs, DEFAULT_BODY_TIMEOUT_SECS);
+    assert_eq!(cfg.req_timeout_secs, DEFAULT_REQ_TIMEOUT_SECS);
+    assert_eq!(cfg.shutdown_grace_secs, DEFAULT_SHUTDOWN_GRACE_SECS);
+    assert_eq!(cfg.shutdown_readiness_delay_ms, DEFAULT_SHUTDOWN_READINESS_DELAY_MS);
+    assert_eq!(cfg.db_queue_max_len, DEFAULT_DB_QUEUE_MAX_LEN);
+    assert_eq!(cfg.cache_ttl_secs, DEFAULT_CACHE_TTL_SECS);
+    assert_eq!(cfg.cache_negative_ttl_secs, DEFAULT_CACHE_NEGATIVE_TTL_SECS);
+    assert_eq!(cfg.rate_limit_max_entries, DEFAULT_RATE_LIMIT_MAX_ENTRIES);
+    assert_eq!(cfg.trusted_proxy_depth, 0);
+    assert!(cfg.self_hosts.is_empty());
+    assert!(cfg.metrics_enabled);
+    assert!(cfg.metrics_token.is_none());
+    assert!(cfg.expose_proofs_endpoint);
+    assert!(!cfg.log_json);
+    assert!(cfg.webhook_signing_secret.is_none());
+    assert_eq!(cfg.webhook_drain_timeout_ms, DEFAULT_WEBHOOK_DRAIN_MS);
+    assert!(!cfg.enable_hsts);
+    assert_eq!(cfg.db.connect_timeout_ms, DEFAULT_DB_CONNECT_TIMEOUT_MS);
+    assert_eq!(cfg.db.io_timeout_ms, DEFAULT_DB_IO_TIMEOUT_MS);
+    assert_eq!(cfg.db.ready_timeout_ms, DEFAULT_DB_READY_TIMEOUT_MS);
+    assert_eq!(cfg.db.acquire_timeout_ms, DEFAULT_DB_ACQUIRE_TIMEOUT_MS);
+    assert_eq!(cfg.db.statement_timeout_ms, DEFAULT_DB_STATEMENT_TIMEOUT_MS);
+    assert_eq!(cfg.db.conn_max_lifetime_secs, DEFAULT_DB_CONN_MAX_LIFETIME_SECS);
+    assert_eq!(cfg.db.conn_idle_timeout_secs, DEFAULT_DB_CONN_IDLE_TIMEOUT_SECS);
+    assert_eq!(cfg.db.prepared_mode, PreparedMode::Named);
+    assert!(!cfg.db.allow_cleartext);
+    let _ = DbConfig::with_defaults(
+        String::from("127.0.0.1"),
+        5432,
+        String::from("postgres"),
+        String::from("postgres"),
+        String::from("url_shortener_test"),
+        4,
+    );
+}
+
+#[test]
+#[partial]
+fn config_production_fail_fast_guards()
+    panics_only_if { ⊤ }
+{
+    // Unset DB creds must fail fast in production.
+    let missing_db: [(&[u8], &[u8]); 1] = [(b"RUST_ENV", b"production")];
+    assert!(Config::from_entries(&missing_db).is_err());
+
+    // ALLOW_DEFAULT_DB_CREDS=true permits defaults in prod test harnesses.
+    let allow_defaults: [(&[u8], &[u8]); 2] = [
+        (b"RUST_ENV", b"production"),
+        (b"ALLOW_DEFAULT_DB_CREDS", b"true"),
+    ];
+    let ok_prod = Config::from_entries(&allow_defaults).unwrap();
+    assert!(ok_prod.production);
+    assert!(ok_prod.log_json);
+
+    // Explicit DB creds succeed and CORS_ORIGINS=* MUST fail fast in production.
+    let cors_star: [(&[u8], &[u8]); 6] = [
+        (b"RUST_ENV", b"production"),
+        (b"DB_HOST", b"127.0.0.1"),
+        (b"DB_USER", b"postgres"),
+        (b"DB_PASSWORD", b"postgres"),
+        (b"DB_NAME", b"url_shortener_test"),
+        (b"CORS_ORIGINS", b"*"),
+    ];
+    assert_eq!(Config::from_entries(&cors_star).err(), Some(ConfigError::CorsOrigins));
+
+    // Short WEBHOOK_SIGNING_SECRET (< 32 B) MUST fail fast in production.
+    let short_secret: [(&[u8], &[u8]); 6] = [
+        (b"RUST_ENV", b"production"),
+        (b"DB_HOST", b"127.0.0.1"),
+        (b"DB_USER", b"postgres"),
+        (b"DB_PASSWORD", b"postgres"),
+        (b"DB_NAME", b"url_shortener_test"),
+        (b"WEBHOOK_SIGNING_SECRET", b"too-short-secret"),
+    ];
+    assert_eq!(
+        Config::from_entries(&short_secret).err(),
+        Some(ConfigError::WebhookSigningSecret)
+    );
+
+    // 32-byte WEBHOOK_SIGNING_SECRET succeeds in production.
+    let good_secret: [(&[u8], &[u8]); 6] = [
+        (b"RUST_ENV", b"production"),
+        (b"DB_HOST", b"127.0.0.1"),
+        (b"DB_USER", b"postgres"),
+        (b"DB_PASSWORD", b"postgres"),
+        (b"DB_NAME", b"url_shortener_test"),
+        (b"WEBHOOK_SIGNING_SECRET", b"0123456789abcdef0123456789abcdef"),
+    ];
+    let cfg_s = Config::from_entries(&good_secret).unwrap();
+    assert!(cfg_s.webhook_signing_secret.is_some());
+    assert!(ConfigError::WebhookSigningSecret.expected_hint().len() > 0);
+}
+
+#[test]
+#[partial]
+fn config_log_level_and_proxy_validation()
+    panics_only_if { ⊤ }
+{
+    // LOG_LEVEL takes priority over RUST_LOG.
+    let log_prio: [(&[u8], &[u8]); 2] = [
+        (b"LOG_LEVEL", b"info"),
+        (b"RUST_LOG", b"debug"),
+    ];
+    assert!(!Config::from_entries(&log_prio).unwrap().log_level_debug);
+
+    let rust_log_fb: [(&[u8], &[u8]); 1] = [(b"RUST_LOG", b"debug")];
+    assert!(Config::from_entries(&rust_log_fb).unwrap().log_level_debug);
+
+    // Loopback WEBHOOK_EGRESS_PROXY accepted; non-loopback rejected unless overridden; port 0 rejected.
+    let ok_proxy: [(&[u8], &[u8]); 1] = [(b"WEBHOOK_EGRESS_PROXY", b"127.0.0.1:8080")];
+    assert!(Config::from_entries(&ok_proxy).unwrap().webhook_egress_proxy.is_some());
+
+    let bad_proxy_ip: [(&[u8], &[u8]); 1] = [(b"WEBHOOK_EGRESS_PROXY", b"10.0.0.1:8080")];
+    assert_eq!(
+        Config::from_entries(&bad_proxy_ip).err(),
+        Some(ConfigError::WebhookEgressProxy)
+    );
+
+    let bad_proxy_port: [(&[u8], &[u8]); 1] = [(b"WEBHOOK_EGRESS_PROXY", b"127.0.0.1:0")];
+    assert_eq!(
+        Config::from_entries(&bad_proxy_port).err(),
+        Some(ConfigError::WebhookEgressProxy)
+    );
+
+    // CACHE_MAX_CAPACITY_BYTES allows 0 or >= 262144, rejects tiny non-zero cap.
+    let cache_zero: [(&[u8], &[u8]); 1] = [(b"CACHE_MAX_CAPACITY_BYTES", b"0")];
+    assert_eq!(Config::from_entries(&cache_zero).unwrap().cache_max_capacity_bytes, 0);
+
+    let cache_tiny: [(&[u8], &[u8]); 1] = [(b"CACHE_MAX_CAPACITY_BYTES", b"1024")];
+    assert_eq!(
+        Config::from_entries(&cache_tiny).err(),
+        Some(ConfigError::CacheMaxCapacityBytes)
+    );
+
+    // Enterprise numeric bounds.
+    let bad_idle: [(&[u8], &[u8]); 1] = [(b"IDLE_TIMEOUT_SECS", b"0")];
+    assert_eq!(Config::from_entries(&bad_idle).err(), Some(ConfigError::IdleTimeoutSecs));
+    let bad_hdr: [(&[u8], &[u8]); 1] = [(b"HEADER_TIMEOUT_SECS", b"61")];
+    assert_eq!(Config::from_entries(&bad_hdr).err(), Some(ConfigError::HeaderTimeoutSecs));
+    let bad_q: [(&[u8], &[u8]); 1] = [(b"DB_QUEUE_MAX_LEN", b"8")];
+    assert_eq!(Config::from_entries(&bad_q).err(), Some(ConfigError::DbQueueMaxLen));
+    let bad_rl_max: [(&[u8], &[u8]); 1] = [(b"RATE_LIMIT_MAX_ENTRIES", b"100")];
+    assert_eq!(
+        Config::from_entries(&bad_rl_max).err(),
+        Some(ConfigError::RateLimitMaxEntries)
+    );
+    let bad_mode: [(&[u8], &[u8]); 1] = [(b"DB_PREPARED_MODE", b"invalid")];
+    assert_eq!(Config::from_entries(&bad_mode).err(), Some(ConfigError::DbPreparedMode));
+    let unnamed_mode: [(&[u8], &[u8]); 1] = [(b"DB_PREPARED_MODE", b"unnamed")];
+    assert_eq!(
+        Config::from_entries(&unnamed_mode).unwrap().db.prepared_mode,
+        PreparedMode::Unnamed
+    );
+    assert_eq!(parse_u64_bounded(b"42", 1, 100), Some(42));
+    assert_eq!(parse_u64_bounded(b"101", 1, 100), None);
+    assert_eq!(parse_rate_bps(b"0.125"), Some(1250));
+    assert_eq!(parse_rate_bps(b"1.01"), None);
+}
+
+#[test]
+#[partial]
+fn origin_validation_and_app_error_redaction()
+    panics_only_if { ⊤ }
+{
+    assert!(validate_origin_bytes(b"https://trusted.example"));
+    assert!(validate_origin_bytes(b"https://app.example.com:8443"));
+    assert!(validate_origin_bytes(b"http://[::1]:3000"));
+    assert!(!validate_origin_bytes(b"https://trusted.example:443"));
+    assert!(!validate_origin_bytes(b"http://trusted.example:80"));
+    assert!(!validate_origin_bytes(b"https://trusted.example:0"));
+    assert!(!validate_origin_bytes(b"https://[]"));
+    assert!(!validate_origin_bytes(b"https://[not-ipv6]"));
+    assert!(!validate_origin_bytes(b"https://a..b.example"));
+    assert!(!validate_origin_bytes(b"https://.leading.example"));
+    assert!(!validate_origin_bytes(b"https://UPPER.example"));
+    assert!(!validate_origin_bytes(b"https://user@example.com"));
+
+    // 5xx variants MUST redact internal details and report is_server_error() == true.
+    assert_eq!(AppError::Database.status_code(), 500);
+    assert!(AppError::Database.is_server_error());
+    assert_eq!(AppError::Database.client_message(), "Internal server error");
+    assert_eq!(AppError::Internal("pg password leak").status_code(), 500);
+    assert_eq!(AppError::Internal("pg password leak").client_message(), "Internal server error");
+    assert_eq!(AppError::ServiceUnavailable.status_code(), 503);
+    assert!(AppError::ServiceUnavailable.is_server_error());
+    assert!(!AppError::NotFound.is_server_error());
+}

@@ -1,4 +1,4 @@
-load("@rattle//bazel:rules.bzl", "rattle_library")
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 
 rattle_library(
     name = "http_engine",
@@ -11,4 +11,9 @@ rattle_library(
         "//crates/views",
         "@rattle//library/std",
     ],
+)
+
+rattle_test(
+    name = "http_engine_test",
+    crate = ":http_engine",
 )

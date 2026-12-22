@@ -1,5 +1,7 @@
 -- Formal specifications for `crates/cache` (pure AnTT, zero axioms).
 
+pub mod Allows
+
 from Prim.Native.Nat use suc, zero
 from Rattle.cache.types use
     key-ENTRY_OVERHEAD_BYTES, key-LOCAL_REFRESH_NS, key-LOCAL_SLOTS, key-MAX_FREQ, key-NUM_SHARDS,

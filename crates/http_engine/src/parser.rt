@@ -1,12 +1,14 @@
 // Copyright 2026 url-shortener-rattle
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 
 //! Formally verified, zero-copy, zero-allocation HTTP/1.1 request parser.
 //!
 //! Security & framing invariants enforced on BOTH the `GET /{short_key}` fast
 //! path and the full parser (via the shared `scan_headers` core):
+//! - Request-target bounded to `MAX_URI_BYTES` (`8 KiB`, else `414`).
 //! - Header block bounded to `MAX_HEADER_BYTES` (`16 KiB`, else `431`).
 //! - Request body bounded to `MAX_BODY_BYTES` (`32 KiB`, else `413`).
+//! - Unknown `Expect:` values rejected with `417` (RFC 9110 §10.1.1).
 //! - Zero bare `\r`, bare `\n`, NUL, or CTL bytes (`< 0x20` except `\t`, or `0x7f`).
 //! - RFC 9110 `tchar` header names only (no whitespace before `:`).
 //! - ANY `Transfer-Encoding` header rejected with `400` (zero CL.TE / TE.CL smuggling).
@@ -16,8 +18,10 @@
 
 use core::slice::copy_chunk_at;
 
+pub const MAX_URI_BYTES: usize = 8_192;
 pub const MAX_HEADER_BYTES: usize = 16_384;
 pub const MAX_BODY_BYTES: usize = 32_768;
+pub const MAX_REQUEST_ID_BYTES: usize = 64;
 
 /// Little-endian 4/8-byte constants verified against x86-64 byte order.
 const WORD_GET_SP: u32 = 0x2054_4547;         // "GET "
@@ -62,6 +66,9 @@ static HDR_CONNECTION: &[u8] = b"connection";
 static HDR_ORIGIN: &[u8] = b"origin";
 static HDR_SEC_FETCH_SITE: &[u8] = b"sec-fetch-site";
 static HDR_X_FORWARDED_PROTO: &[u8] = b"x-forwarded-proto";
+static HDR_X_FORWARDED_FOR: &[u8] = b"x-forwarded-for";
+static HDR_X_REQUEST_ID: &[u8] = b"x-request-id";
+static HDR_AUTHORIZATION: &[u8] = b"authorization";
 static HDR_CF_CONNECTING_IP: &[u8] = b"cf-connecting-ip";
 static HDR_CONTENT_TYPE: &[u8] = b"content-type";
 static HDR_USER_AGENT: &[u8] = b"user-agent";
@@ -125,6 +132,9 @@ pub struct ParsedRequest {
     pub has_xfp: bool,
     pub dup_xfp: bool,
     pub xfp: Span,
+    pub has_xff: bool,
+    pub dup_xff: bool,
+    pub xff: Span,
     pub has_cf_ip: bool,
     pub dup_cf_ip: bool,
     pub cf_ip: Span,
@@ -133,6 +143,10 @@ pub struct ParsedRequest {
     pub content_type: Span,
     pub has_ua: bool,
     pub user_agent: Span,
+    pub has_req_id: bool,
+    pub req_id: Span,
+    pub has_auth: bool,
+    pub auth: Span,
     pub expect_100: bool,
 }
 
@@ -142,12 +156,10 @@ pub enum ParseOutcome {
     /// Complete request (headers + full body) available at `buf[..req.total_len]`.
     Complete(ParsedRequest),
     /// Complete headers received, but body (`req.total_len > buf.len()`) is still arriving.
-    /// Allows running `OriginGuard` (`403`), `RateLimiter` (`429`), `413` body-size check,
-    /// and `Expect: 100-continue` before allocating a large body buffer!
     HeadersReady(ParsedRequest),
     /// More header bytes needed before `\r\n\r\n` completes.
     Incomplete,
-    /// Malformed, smuggling, or oversized request -> HTTP error status (`400`, `413`, `431`).
+    /// Malformed, smuggling, or oversized request -> HTTP error status (`400`, `413`, `414`, `417`, `431`).
     Error(u16),
 }
 
@@ -166,7 +178,7 @@ pub enum FastGetOutcome {
     Miss,
     /// Valid prefix, waiting for remaining bytes of the headers.
     Incomplete,
-    /// Malformed/smuggling/oversized headers (`400` or `431`).
+    /// Malformed/smuggling/oversized headers (`400`, `414`, `417`, or `431`).
     Error(u16),
 }
 
@@ -188,6 +200,9 @@ struct ScannedHeaders {
     has_xfp: bool,
     dup_xfp: bool,
     xfp: Span,
+    has_xff: bool,
+    dup_xff: bool,
+    xff: Span,
     has_cf_ip: bool,
     dup_cf_ip: bool,
     cf_ip: Span,
@@ -196,6 +211,10 @@ struct ScannedHeaders {
     content_type: Span,
     has_ua: bool,
     user_agent: Span,
+    has_req_id: bool,
+    req_id: Span,
+    has_auth: bool,
+    auth: Span,
     expect_100: bool,
 }
 
@@ -214,6 +233,37 @@ fn is_ows(b: u8) -> bool {
 #[total]
 fn is_hdr_value_ctl(b: u8) -> bool {
     (b < 0x20 && b != b'\t') || b == 0x7f
+}
+
+#[total]
+fn is_request_id_byte_fn(b: u8) -> bool
+    ensures { result ≡ specs.is_request_id_byte b }
+{
+    (b >= b'A' && b <= b'Z')
+        || (b >= b'a' && b <= b'z')
+        || (b >= b'0' && b <= b'9')
+        || b == b'.'
+        || b == b'_'
+        || b == b'-'
+}
+
+/// Validates an inbound `X-Request-Id` header: length `1..=64`, ASCII `[A-Za-z0-9._-]`.
+#[total]
+pub fn is_valid_request_id(val: &[u8]) -> bool
+    ensures { result ≡ specs.is_valid_request_id val.now }
+{
+    let n = val.len();
+    if n == 0 || n > MAX_REQUEST_ID_BYTES {
+        return false;
+    }
+    let mut i = 0;
+    while i < n {
+        if !is_request_id_byte_fn(val[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 #[total]
@@ -311,7 +361,7 @@ fn has_conn_token(val: &[u8], token: &[u8]) -> bool {
 }
 
 /// Shared, strictly validated header scanner invoked by BOTH `try_parse_fast_get`
-/// and `parse_request` so smuggling/Host/CRLF guarantees are identical.
+/// and `parse_request` so smuggling/Host/CRLF/Expect guarantees are identical.
 #[total]
 fn scan_headers(
     buf: &[u8],
@@ -338,6 +388,9 @@ fn scan_headers(
     let mut has_xfp = false;
     let mut dup_xfp = false;
     let mut xfp = Span::empty();
+    let mut has_xff = false;
+    let mut dup_xff = false;
+    let mut xff = Span::empty();
     let mut has_cf_ip = false;
     let mut dup_cf_ip = false;
     let mut cf_ip = Span::empty();
@@ -346,6 +399,10 @@ fn scan_headers(
     let mut content_type = Span::empty();
     let mut has_ua = false;
     let mut user_agent = Span::empty();
+    let mut has_req_id = false;
+    let mut req_id = Span::empty();
+    let mut has_auth = false;
+    let mut auth = Span::empty();
     let mut expect_100 = false;
 
     while pos < limit {
@@ -381,6 +438,9 @@ fn scan_headers(
                 has_xfp,
                 dup_xfp,
                 xfp,
+                has_xff,
+                dup_xff,
+                xff,
                 has_cf_ip,
                 dup_cf_ip,
                 cf_ip,
@@ -389,6 +449,10 @@ fn scan_headers(
                 content_type,
                 has_ua,
                 user_agent,
+                has_req_id,
+                req_id,
+                has_auth,
+                auth,
                 expect_100,
             });
         }
@@ -403,7 +467,6 @@ fn scan_headers(
         while colon < limit && buf[colon] != b':' {
             let b = buf[colon];
             if TCHAR_LUT[b as usize] == 0 {
-                // Invalid tchar (includes space before ':', '\r', '\n', CTL).
                 return HeaderScanResult::Error(400);
             }
             colon += 1;
@@ -416,7 +479,6 @@ fn scan_headers(
             };
         }
         if colon == name_start {
-            // Empty header name.
             return HeaderScanResult::Error(400);
         }
 
@@ -430,14 +492,7 @@ fn scan_headers(
             }
             line_end += 1;
         }
-        if line_end >= limit {
-            return if buf.len() > MAX_HEADER_BYTES {
-                HeaderScanResult::Error(431)
-            } else {
-                HeaderScanResult::Incomplete
-            };
-        }
-        if line_end + 1 >= limit {
+        if line_end >= limit || line_end + 1 >= limit {
             return if buf.len() > MAX_HEADER_BYTES {
                 HeaderScanResult::Error(431)
             } else {
@@ -445,7 +500,6 @@ fn scan_headers(
             };
         }
         if buf[line_end + 1] != b'\n' {
-            // Bare CR inside header value.
             return HeaderScanResult::Error(400);
         }
 
@@ -454,7 +508,6 @@ fn scan_headers(
         let val_span = trim_ows_span(buf, val_raw_start, line_end);
         let first_lc = name[0].to_ascii_lowercase();
 
-        // Dispatch by first lowercased byte + length to keep header scan branch-light.
         if first_lc == b'h' && nlen == 4 && name.eq_ignore_ascii_case(HDR_HOST) {
             if has_host {
                 dup_host = true;
@@ -464,7 +517,6 @@ fn scan_headers(
             }
         } else if first_lc == b'c' && nlen == 14 && name.eq_ignore_ascii_case(HDR_CONTENT_LENGTH) {
             if has_cl {
-                // Duplicate Content-Length -> unconditional 400 (blocks CL.CL smuggling).
                 return HeaderScanResult::Error(400);
             }
             has_cl = true;
@@ -479,7 +531,6 @@ fn scan_headers(
                 Err(code) => return HeaderScanResult::Error(code),
             }
         } else if first_lc == b't' && nlen == 17 && name.eq_ignore_ascii_case(HDR_TRANSFER_ENCODING) {
-            // Reject ANY Transfer-Encoding header to eliminate CL.TE / TE.CL smuggling.
             return HeaderScanResult::Error(400);
         } else if first_lc == b'c' && nlen == 10 && name.eq_ignore_ascii_case(HDR_CONNECTION) {
             let val = val_span.slice(buf);
@@ -514,6 +565,24 @@ fn scan_headers(
                 has_xfp = true;
                 xfp = val_span;
             }
+        } else if first_lc == b'x' && nlen == 15 && name.eq_ignore_ascii_case(HDR_X_FORWARDED_FOR) {
+            if has_xff {
+                dup_xff = true;
+            } else {
+                has_xff = true;
+                xff = val_span;
+            }
+        } else if first_lc == b'x' && nlen == 12 && name.eq_ignore_ascii_case(HDR_X_REQUEST_ID) {
+            let val = val_span.slice(buf);
+            if !has_req_id && is_valid_request_id(val) {
+                has_req_id = true;
+                req_id = val_span;
+            }
+        } else if first_lc == b'a' && nlen == 13 && name.eq_ignore_ascii_case(HDR_AUTHORIZATION) {
+            if !has_auth {
+                has_auth = true;
+                auth = val_span;
+            }
         } else if first_lc == b'c' && nlen == 16 && name.eq_ignore_ascii_case(HDR_CF_CONNECTING_IP) {
             if has_cf_ip {
                 dup_cf_ip = true;
@@ -532,6 +601,9 @@ fn scan_headers(
             let val = val_span.slice(buf);
             if val.eq_ignore_ascii_case(TOK_100_CONTINUE) {
                 expect_100 = true;
+            } else {
+                // RFC 9110 §10.1.1: unknown expectation MUST fail with 417.
+                return HeaderScanResult::Error(417);
             }
         }
 
@@ -545,8 +617,9 @@ fn scan_headers(
     }
 }
 
-/// Exact case-sensitive match for `"health"` and `"ready"` (both are valid
-/// Base62 syntax, so the fast path MUST bail out on them before key decoding).
+/// Exact case-sensitive match for reserved single-segment routes (`"health"`,
+/// `"ready"`, `"metrics"`) — all are valid Base62 syntax, so the fast path MUST
+/// bail out on them before key decoding.
 #[total]
 fn is_reserved_route_key(key: &[u8]) -> bool {
     let n = key.len();
@@ -563,16 +636,20 @@ fn is_reserved_route_key(key: &[u8]) -> bool {
             && key[2] == b'a'
             && key[3] == b'd'
             && key[4] == b'y'
+    } else if n == 7 {
+        key[0] == b'm'
+            && key[1] == b'e'
+            && key[2] == b't'
+            && key[3] == b'r'
+            && key[4] == b'i'
+            && key[5] == b'c'
+            && key[6] == b's'
     } else {
         false
     }
 }
 
 /// Ultra-fast zero-copy path for `GET /{3..=15} HTTP/1.1\r\n...`.
-///
-/// Performs NO Base62 decoding (caller passes `&buf[key_start..key_start+key_len]`
-/// directly to `codec::parse_short_key` so bytes are never double-scanned!).
-/// Shares `scan_headers` with `parse_request` for identical smuggling/Host/CRLF safety.
 #[total]
 pub fn try_parse_fast_get(buf: &[u8]) -> FastGetOutcome {
     if buf.len() < 19 {
@@ -583,7 +660,6 @@ pub fn try_parse_fast_get(buf: &[u8]) -> FastGetOutcome {
         return FastGetOutcome::Miss;
     }
 
-    // Scan single-segment key up to ' ' or '?'; bail out if len > 15 or second '/'.
     let key_limit = if buf.len() < 21 { buf.len() } else { 21 }; // 5 + 16
     let mut i = 5;
     let mut key_end = 0;
@@ -619,10 +695,12 @@ pub fn try_parse_fast_get(buf: &[u8]) -> FastGetOutcome {
         return FastGetOutcome::Miss;
     }
 
-    // Skip optional query string up to ' ' if present.
+    // Skip optional query string up to ' ', enforcing MAX_URI_BYTES -> 414.
     let mut sp = key_end;
     if saw_q {
-        let q_limit = if buf.len() <= MAX_HEADER_BYTES { buf.len() } else { MAX_HEADER_BYTES };
+        let max_sp = 4 + MAX_URI_BYTES; // target starts at index 4
+        let uri_cap = if max_sp < MAX_HEADER_BYTES { max_sp } else { MAX_HEADER_BYTES };
+        let q_limit = if buf.len() <= uri_cap { buf.len() } else { uri_cap };
         let mut qi = key_end + 1;
         let mut found_sp = false;
         while qi < q_limit {
@@ -638,8 +716,8 @@ pub fn try_parse_fast_get(buf: &[u8]) -> FastGetOutcome {
             qi += 1;
         }
         if !found_sp {
-            return if buf.len() > MAX_HEADER_BYTES {
-                FastGetOutcome::Error(431)
+            return if buf.len() > uri_cap {
+                FastGetOutcome::Error(414)
             } else {
                 FastGetOutcome::Incomplete
             };
@@ -648,7 +726,7 @@ pub fn try_parse_fast_get(buf: &[u8]) -> FastGetOutcome {
 
     // Require "HTTP/1.1\r\n" (10 bytes after ' ') with explicit bounds guard.
     if sp + 11 > MAX_HEADER_BYTES {
-        return FastGetOutcome::Error(431);
+        return FastGetOutcome::Error(414);
     }
     if buf.len() < sp + 11 {
         return FastGetOutcome::Incomplete;
@@ -736,7 +814,7 @@ pub fn parse_request(buf: &[u8]) -> ParseOutcome {
         Err(code) => return ParseOutcome::Error(code),
     };
 
-    // 2. Origin-form request target starting with '/', stripping '?query'.
+    // 2. Origin-form request target starting with '/', stripping '?query', bounded to MAX_URI_BYTES (414).
     let target_start = sp1 + 1;
     if target_start >= limit {
         return if buf.len() > MAX_HEADER_BYTES {
@@ -748,9 +826,13 @@ pub fn parse_request(buf: &[u8]) -> ParseOutcome {
     if buf[target_start] != b'/' {
         return ParseOutcome::Error(400);
     }
+    let max_uri_end = match target_start.checked_add(MAX_URI_BYTES) {
+        Some(v) => if v <= limit { v } else { limit },
+        None => limit,
+    };
     let mut sp2 = target_start;
     let mut path_end = 0;
-    while sp2 < limit && buf[sp2] != b' ' {
+    while sp2 < max_uri_end && buf[sp2] != b' ' {
         let b = buf[sp2];
         if b < 0x20 || b == 0x7f {
             return ParseOutcome::Error(400);
@@ -760,9 +842,12 @@ pub fn parse_request(buf: &[u8]) -> ParseOutcome {
         }
         sp2 += 1;
     }
-    if sp2 >= limit {
+    if sp2 >= max_uri_end {
+        if sp2 - target_start >= MAX_URI_BYTES {
+            return ParseOutcome::Error(414);
+        }
         return if buf.len() > MAX_HEADER_BYTES {
-            ParseOutcome::Error(431)
+            ParseOutcome::Error(414)
         } else {
             ParseOutcome::Incomplete
         };
@@ -791,7 +876,7 @@ pub fn parse_request(buf: &[u8]) -> ParseOutcome {
         return ParseOutcome::Error(400);
     }
 
-    // 4. Headers (exact same smuggling/Host/CRLF scanner as fast path).
+    // 4. Headers (exact same smuggling/Host/CRLF/Expect scanner as fast path).
     let disallow_nonzero_cl = method == Method::Get || method == Method::Head;
     let h = match scan_headers(buf, sp2 + 11, http_minor, disallow_nonzero_cl) {
         HeaderScanResult::Done(scanned) => scanned,
@@ -824,6 +909,9 @@ pub fn parse_request(buf: &[u8]) -> ParseOutcome {
         has_xfp: h.has_xfp,
         dup_xfp: h.dup_xfp,
         xfp: h.xfp,
+        has_xff: h.has_xff,
+        dup_xff: h.dup_xff,
+        xff: h.xff,
         has_cf_ip: h.has_cf_ip,
         dup_cf_ip: h.dup_cf_ip,
         cf_ip: h.cf_ip,
@@ -832,6 +920,10 @@ pub fn parse_request(buf: &[u8]) -> ParseOutcome {
         content_type: h.content_type,
         has_ua: h.has_ua,
         user_agent: h.user_agent,
+        has_req_id: h.has_req_id,
+        req_id: h.req_id,
+        has_auth: h.has_auth,
+        auth: h.auth,
         expect_100: h.expect_100,
     };
 

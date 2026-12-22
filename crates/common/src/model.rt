@@ -1,6 +1,12 @@
+// SPDX-License-Identifier: MIT
+
 //! Canonical shared domain types across `common`, `security`, `views`, `pg_wire`, `cache`, and `http_engine`.
-//!
-//! Matches `.collab/INTERFACE_CONTRACT.md` §3.1 verbatim.
+
+use crate::constants::{
+    DEFAULT_DB_ACQUIRE_TIMEOUT_MS, DEFAULT_DB_CONN_IDLE_TIMEOUT_SECS,
+    DEFAULT_DB_CONN_MAX_LIFETIME_SECS, DEFAULT_DB_CONNECT_TIMEOUT_MS, DEFAULT_DB_IO_TIMEOUT_MS,
+    DEFAULT_DB_READY_TIMEOUT_MS, DEFAULT_DB_STATEMENT_TIMEOUT_MS,
+};
 
 #[derive(Clone, Debug, Drop, PartialEq, Eq)]
 pub struct LinkFields {
@@ -41,6 +47,12 @@ pub struct LinkIdentity {
     pub random_key: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreparedMode {
+    Unnamed,
+    Named,
+}
+
 #[derive(Clone, Debug, Drop, PartialEq, Eq)]
 pub struct DbConfig {
     pub host: String,
@@ -49,4 +61,43 @@ pub struct DbConfig {
     pub password: String,
     pub database: String,
     pub max_connections: u32,
+    pub connect_timeout_ms: u64,
+    pub io_timeout_ms: u64,
+    pub ready_timeout_ms: u64,
+    pub acquire_timeout_ms: u64,
+    pub statement_timeout_ms: u64,
+    pub conn_max_lifetime_secs: u64,
+    pub conn_idle_timeout_secs: u64,
+    pub prepared_mode: PreparedMode,
+    pub allow_cleartext: bool,
+}
+
+impl DbConfig {
+    /// Constructs a `DbConfig` populated with enterprise default timeouts and `PreparedMode::Named`.
+    pub fn with_defaults(
+        host: String,
+        port: u16,
+        user: String,
+        password: String,
+        database: String,
+        max_connections: u32,
+    ) -> DbConfig {
+        DbConfig {
+            host,
+            port,
+            user,
+            password,
+            database,
+            max_connections,
+            connect_timeout_ms: DEFAULT_DB_CONNECT_TIMEOUT_MS,
+            io_timeout_ms: DEFAULT_DB_IO_TIMEOUT_MS,
+            ready_timeout_ms: DEFAULT_DB_READY_TIMEOUT_MS,
+            acquire_timeout_ms: DEFAULT_DB_ACQUIRE_TIMEOUT_MS,
+            statement_timeout_ms: DEFAULT_DB_STATEMENT_TIMEOUT_MS,
+            conn_max_lifetime_secs: DEFAULT_DB_CONN_MAX_LIFETIME_SECS,
+            conn_idle_timeout_secs: DEFAULT_DB_CONN_IDLE_TIMEOUT_SECS,
+            prepared_mode: PreparedMode::Named,
+            allow_cleartext: false,
+        }
+    }
 }

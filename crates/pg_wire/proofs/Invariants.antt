@@ -14,6 +14,7 @@ from Rattle.pg_wire.crate.given use
     conn-impl-PgConn-next_frame-given,
     conn-impl-PgConn-read_optional_row-given,
     conn-impl-PgConn-startup_and_auth-given,
+    conn-push_decimal_u64-given,
     protocol-append_result_formats-given,
     protocol-contains_nul-given,
     protocol-encode_parse-given,
@@ -171,4 +172,9 @@ conn-impl-PgConn-exec_static_simple_query = record {
   loop-tag = λ now.
     (now.self.old.read_pos ≤ now.self.old.read_len)
     × (now.self.old.read_len ≤ length now.self.old.read_buf);
+}
+
+abbrev pub conn-push_decimal_u64 {𝓁} : conn-push_decimal_u64-given {𝓁, _}
+conn-push_decimal_u64 = record {
+  loop-n = λ now. now.pos ≤ 20;
 }

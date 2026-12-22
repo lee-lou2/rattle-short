@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Scalar limits, HTTP status codes, and `.rodata` static header/content-type slices.
 //!
 //! Scalar integers use `pub const`; byte arrays/slices use `pub static` so Rattle emits
@@ -8,9 +10,10 @@
 pub const DEFAULT_SERVER_PORT: u16 = 3000;
 pub const DEFAULT_DB_PORT: u16 = 5432;
 pub const DEFAULT_DB_MAX_CONNECTIONS: u32 = 10;
-pub const MAX_DB_CONNECTIONS: u32 = 65_535;
+pub const MAX_DB_CONNECTIONS: u32 = 64;
 
 pub const DEFAULT_CACHE_MAX_CAPACITY_BYTES: u64 = 33_554_432; // 32 MiB
+pub const MIN_CACHE_CAPACITY_BYTES: u64 = 262_144; // 256 KiB = 128 shards * 2048 B
 pub const DEFAULT_RATE_LIMIT_PER_SECOND: u32 = 10;
 pub const MAX_RATE_LIMIT_PER_SECOND: u32 = 1_000_000_000;
 pub const DEFAULT_RATE_LIMIT_BURST_SIZE: u32 = 20;
@@ -22,6 +25,26 @@ pub const MAX_CONNS_PER_WORKER_LIMIT: u32 = 65_536;
 
 pub const DEFAULT_SENTRY_TRACES_BPS: u16 = 1000; // 0.1 = 1000 / 10000 basis points
 pub const MAX_SENTRY_TRACES_BPS: u16 = 10_000;
+
+pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 60;
+pub const DEFAULT_HEADER_TIMEOUT_SECS: u64 = 5;
+pub const DEFAULT_BODY_TIMEOUT_SECS: u64 = 15;
+pub const DEFAULT_REQ_TIMEOUT_SECS: u64 = 30;
+pub const DEFAULT_SHUTDOWN_GRACE_SECS: u64 = 15;
+pub const DEFAULT_SHUTDOWN_READINESS_DELAY_MS: u64 = 0;
+pub const DEFAULT_WEBHOOK_DRAIN_MS: u64 = 5_000;
+pub const DEFAULT_DB_CONNECT_TIMEOUT_MS: u64 = 3_000;
+pub const DEFAULT_DB_IO_TIMEOUT_MS: u64 = 3_000;
+pub const DEFAULT_DB_READY_TIMEOUT_MS: u64 = 2_000;
+pub const DEFAULT_DB_ACQUIRE_TIMEOUT_MS: u64 = 3_000;
+pub const DEFAULT_DB_STATEMENT_TIMEOUT_MS: u64 = 2_500;
+pub const DEFAULT_DB_CONN_MAX_LIFETIME_SECS: u64 = 1_800;
+pub const DEFAULT_DB_CONN_IDLE_TIMEOUT_SECS: u64 = 300;
+pub const DEFAULT_DB_QUEUE_MAX_LEN: usize = 1024;
+pub const DEFAULT_CACHE_TTL_SECS: u64 = 60;
+pub const DEFAULT_CACHE_NEGATIVE_TTL_SECS: u64 = 15;
+pub const DEFAULT_RATE_LIMIT_MAX_ENTRIES: usize = 262_144;
+pub const MAX_URI_BYTES: usize = 8_192;
 
 pub const MAX_BODY_BYTES: usize = 32_768; // 32 KiB
 pub const REQUEST_TIMEOUT_SECS: u64 = 15;
@@ -44,11 +67,15 @@ pub const HTTP_NOT_FOUND: u16 = 404;
 pub const HTTP_METHOD_NOT_ALLOWED: u16 = 405;
 pub const HTTP_REQUEST_TIMEOUT: u16 = 408;
 pub const HTTP_PAYLOAD_TOO_LARGE: u16 = 413;
+pub const HTTP_URI_TOO_LONG: u16 = 414;
 pub const HTTP_UNSUPPORTED_MEDIA_TYPE: u16 = 415;
+pub const HTTP_EXPECTATION_FAILED: u16 = 417;
 pub const HTTP_UNPROCESSABLE_ENTITY: u16 = 422;
 pub const HTTP_TOO_MANY_REQUESTS: u16 = 429;
+pub const HTTP_REQUEST_HEADER_FIELDS_TOO_LARGE: u16 = 431;
 pub const HTTP_INTERNAL_SERVER_ERROR: u16 = 500;
 pub const HTTP_SERVICE_UNAVAILABLE: u16 = 503;
+pub const HTTP_GATEWAY_TIMEOUT: u16 = 504;
 
 // --- Static `.rodata` slices (single copy, zero allocation) ---
 

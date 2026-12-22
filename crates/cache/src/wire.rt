@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Pre-serialized HTTP/1.1 wire-response entries (`302 Found` and `200 OK` HTML).
 //!
 //! Stores `wire: Vec<u8>` and `webhook_url: Option<String>` directly inside
@@ -16,12 +18,12 @@ use crate::key::{entry_weight, matches_packed_key, pack_random_key};
 
 static DIRECT_PREFIX: &str = "HTTP/1.1 302 Found\r\nLocation: ";
 static DIRECT_SUFFIX: &str =
-    "\r\nCache-Control: private, no-cache\r\nX-Content-Type-Options: nosniff\r\nContent-Length: 0\r\n\r\n";
+    "\r\nCache-Control: private, no-cache\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nX-Frame-Options: DENY\r\nPermissions-Policy: camera=(), microphone=(), geolocation=()\r\nContent-Length: 0\r\n\r\n";
 
 static HTML_PREFIX: &str =
     "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Security-Policy: ";
 static HTML_MID: &str =
-    "\r\nCache-Control: private, no-cache\r\nX-Content-Type-Options: nosniff\r\nContent-Length: ";
+    "\r\nCache-Control: private, no-cache\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nX-Frame-Options: DENY\r\nPermissions-Policy: camera=(), microphone=(), geolocation=()\r\nContent-Length: ";
 static CORS_PREFIX: &str = "\r\nAccess-Control-Allow-Origin: ";
 static CRLF_CRLF: &str = "\r\n\r\n";
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Pure-Rattle FIPS 180-4 SHA-256 and v2 9-field link deduplication hash.
 //!
 //! All arithmetic uses `u32::wrapping_add`, `u32::rotate_right`, constant shifts,

@@ -1,7 +1,7 @@
-# Reference Kubernetes / k3s Deployment with Traefik v3.7 Failover
+# Reference Kubernetes / k3s Deployment with Traefik v3.7 Failover (v0.2.0 Enterprise-Hardened)
 #
 # Architecture:
-#   Ingress / Tunnel -> Traefik v3.7 (:8000 / web)
+#   Ingress / Tunnel -> Traefik v3.7 (:8443 / websecure)
 #     -> IngressRoute/url-shortener (Host(`short.example.com`))
 #       -> TraefikService/url-shortener-failover (errors: 502,503,504; maxRequestBodyBytes: 65536)
 #          ├── PRIMARY:  Service/url-shortener-rattle -> Deployment/url-shortener-rattle
@@ -12,8 +12,8 @@
 #
 # Note on Traefik v3.7:
 #   - Requires `--providers.kubernetescrd.allowEmptyServices=true`.
-#   - Replace `<registry>`, `<amd64-node>`, `<fallback-node>`, and `short.example.com`
-#     with your own cluster values before applying.
+#   - Replace `<registry>`, `short.example.com`, and TLS secret names with your cluster values.
+#   - For managed TLS PostgreSQL & HTTPS webhook egress sidecars, see `deploy/enterprise/`.
 
 apiVersion: v1
 kind: Service
@@ -24,8 +24,8 @@ spec:
   selector:
     app: url-shortener-postgres
   ports:
-  - port: 5432
-    targetPort: 5432
+    - port: 5432
+      targetPort: 5432
 ---
 apiVersion: apps/v1
 kind: StatefulSet
@@ -43,54 +43,58 @@ spec:
       labels:
         app: url-shortener-postgres
     spec:
+      automountServiceAccountToken: false
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
       containers:
-      - name: postgres
-        image: postgres:16-alpine
-        env:
-        - name: PGDATA
-          value: /var/lib/postgresql/data/pgdata
-        - name: POSTGRES_USER
-          valueFrom:
-            secretKeyRef:
-              name: url-shortener-secret
-              key: DB_USER
-        - name: POSTGRES_DB
-          valueFrom:
-            secretKeyRef:
-              name: url-shortener-secret
-              key: DB_NAME
-        - name: POSTGRES_PASSWORD
-          valueFrom:
-            secretKeyRef:
-              name: url-shortener-secret
-              key: DB_PASSWORD
-        ports:
-        - containerPort: 5432
-        readinessProbe:
-          exec:
-            command:
-            - pg_isready
-          initialDelaySeconds: 5
-          periodSeconds: 5
+        - name: postgres
+          image: postgres:16-alpine
+          env:
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+            - name: POSTGRES_USER
+              valueFrom:
+                secretKeyRef:
+                  name: url-shortener-secret
+                  key: DB_USER
+            - name: POSTGRES_DB
+              valueFrom:
+                secretKeyRef:
+                  name: url-shortener-secret
+                  key: DB_NAME
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: url-shortener-secret
+                  key: DB_PASSWORD
+          ports:
+            - containerPort: 5432
+          readinessProbe:
+            exec:
+              command:
+                - pg_isready
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          volumeMounts:
+            - name: pgdata
+              mountPath: /var/lib/postgresql/data
+  volumeClaimTemplates:
+    - metadata:
+        name: pgdata
+      spec:
+        accessModes:
+          - ReadWriteOnce
         resources:
           requests:
-            cpu: 50m
-            memory: 128Mi
-          limits:
-            cpu: 500m
-            memory: 512Mi
-        volumeMounts:
-        - name: pgdata
-          mountPath: /var/lib/postgresql/data
-  volumeClaimTemplates:
-  - metadata:
-      name: pgdata
-    spec:
-      accessModes:
-      - ReadWriteOnce
-      resources:
-        requests:
-          storage: 5Gi
+            storage: 5Gi
 ---
 # PRIMARY: 100% static x86-64-v3 Linux Rattle binary (FROM scratch).
 apiVersion: apps/v1
@@ -99,7 +103,7 @@ metadata:
   name: url-shortener-rattle
   namespace: url-shortener
 spec:
-  replicas: 1
+  replicas: 2
   selector:
     matchLabels:
       app: url-shortener-rattle
@@ -113,6 +117,7 @@ spec:
       labels:
         app: url-shortener-rattle
     spec:
+      automountServiceAccountToken: false
       nodeSelector:
         kubernetes.io/arch: amd64
       securityContext:
@@ -121,67 +126,126 @@ spec:
         runAsGroup: 65532
         seccompProfile:
           type: RuntimeDefault
-      terminationGracePeriodSeconds: 15
+      # Budget: preStop.sleep (5s) + SHUTDOWN_GRACE_SECS (15s) + DB I/O (3s) + webhook drain (5s) + margin = 45s.
+      terminationGracePeriodSeconds: 45
       containers:
-      - name: url-shortener-rattle
-        image: ghcr.io/lee-lou2/rattle-short:v0.1.0
-        imagePullPolicy: IfNotPresent
-        ports:
-        - name: http
-          containerPort: 3000
-        env:
-        - name: RUST_ENV
-          value: production
-        - name: LOG_LEVEL
-          value: info
-        - name: SERVER_PORT
-          value: "3000"
-        - name: WORKER_THREADS
-          value: "4"
-        - name: MAX_CONNS_PER_WORKER
-          value: "1024"
-        - name: DB_HOST
-          value: url-shortener-postgres
-        - name: DB_PORT
-          value: "5432"
-        - name: DB_MAX_CONNECTIONS
-          value: "16"
-        - name: CACHE_MAX_CAPACITY_BYTES
-          value: "33554432"
-        - name: RUN_MIGRATIONS
-          value: "false"
-        envFrom:
-        - secretRef:
-            name: url-shortener-secret
-        securityContext:
-          allowPrivilegeEscalation: false
-          readOnlyRootFilesystem: true
-          capabilities:
-            drop:
-            - ALL
-        livenessProbe:
-          httpGet:
-            path: /health
-            port: 3000
-          initialDelaySeconds: 2
-          periodSeconds: 10
-          timeoutSeconds: 1
-          failureThreshold: 3
-        readinessProbe:
-          httpGet:
-            path: /ready
-            port: 3000
-          initialDelaySeconds: 2
-          periodSeconds: 5
-          timeoutSeconds: 1
-          failureThreshold: 2
-        resources:
-          requests:
-            cpu: 100m
-            memory: 32Mi
-          limits:
-            cpu: "4"
-            memory: 256Mi
+        - name: url-shortener-rattle
+          # Pin immutable @sha256:... digest in production.
+          image: ghcr.io/lee-lou2/rattle-short:0.2.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 3000
+          env:
+            - name: RUST_ENV
+              value: production
+            - name: LOG_LEVEL
+              value: info
+            - name: LOG_FORMAT
+              value: json
+            - name: METRICS_ENABLED
+              value: "true"
+            - name: SERVER_PORT
+              value: "3000"
+            - name: WORKER_THREADS
+              value: "4"
+            - name: MAX_CONNS_PER_WORKER
+              value: "1024"
+            - name: DB_HOST
+              value: url-shortener-postgres
+            - name: DB_PORT
+              value: "5432"
+            - name: DB_MAX_CONNECTIONS
+              value: "16"
+            - name: DB_STATEMENT_TIMEOUT_MS
+              value: "2500"
+            - name: SHUTDOWN_GRACE_SECS
+              value: "15"
+            - name: SHUTDOWN_READINESS_DELAY_MS
+              value: "5000"
+            - name: CACHE_MAX_CAPACITY_BYTES
+              value: "33554432"
+            - name: RUN_MIGRATIONS
+              value: "false"
+          envFrom:
+            - secretRef:
+                name: url-shortener-secret
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          lifecycle:
+            # Kubernetes v1.30+ native sleep — no shell or `sleep` binary exists in `FROM scratch`.
+            preStop:
+              sleep:
+                seconds: 5
+          startupProbe:
+            httpGet:
+              path: /health
+              port: 3000
+            periodSeconds: 1
+            timeoutSeconds: 1
+            failureThreshold: 15
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 3000
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: 3000
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 2
+          resources:
+            requests:
+              cpu: 100m
+              memory: 32Mi
+            limits:
+              cpu: "4"
+              memory: 256Mi
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: url-shortener-rattle
+  namespace: url-shortener
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: url-shortener-rattle
+  minReplicas: 2
+  maxReplicas: 6
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 60
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: 75
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: url-shortener-rattle
+  namespace: url-shortener
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: url-shortener-rattle
 ---
 apiVersion: v1
 kind: Service
@@ -192,9 +256,9 @@ spec:
   selector:
     app: url-shortener-rattle
   ports:
-  - name: http
-    port: 80
-    targetPort: 3000
+    - name: http
+      port: 80
+      targetPort: 3000
 ---
 # OPTIONAL STANDBY FALLBACK: ARM64 or secondary Rust replica for zero-downtime failover
 # when running Rattle on an ephemeral x86-64 worker node.
@@ -213,48 +277,74 @@ spec:
       labels:
         app: url-shortener-fallback
     spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      terminationGracePeriodSeconds: 45
       containers:
-      - name: url-shortener
-        image: ghcr.io/lee-lou2/url-shortener:latest
-        imagePullPolicy: IfNotPresent
-        ports:
-        - name: http
-          containerPort: 3000
-        env:
-        - name: RUST_ENV
-          value: production
-        - name: RUST_LOG
-          value: info
-        - name: SERVER_PORT
-          value: "3000"
-        - name: DB_HOST
-          value: url-shortener-postgres
-        - name: DB_PORT
-          value: "5432"
-        - name: RUN_MIGRATIONS
-          value: "true"
-        envFrom:
-        - secretRef:
-            name: url-shortener-secret
-        livenessProbe:
-          httpGet:
-            path: /health
-            port: 3000
-          initialDelaySeconds: 5
-          periodSeconds: 10
-        readinessProbe:
-          httpGet:
-            path: /ready
-            port: 3000
-          initialDelaySeconds: 5
-          periodSeconds: 5
-        resources:
-          requests:
-            cpu: 50m
-            memory: 64Mi
-          limits:
-            cpu: 1000m
-            memory: 512Mi
+        - name: url-shortener
+          # Pin immutable @sha256:... digest in production (avoid mutable :latest).
+          image: ghcr.io/lee-lou2/url-shortener:v0.1.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 3000
+          env:
+            - name: RUST_ENV
+              value: production
+            - name: RUST_LOG
+              value: info
+            - name: SERVER_PORT
+              value: "3000"
+            - name: DB_HOST
+              value: url-shortener-postgres
+            - name: DB_PORT
+              value: "5432"
+            - name: RUN_MIGRATIONS
+              value: "true"
+          envFrom:
+            - secretRef:
+                name: url-shortener-secret
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 5
+          startupProbe:
+            httpGet:
+              path: /health
+              port: 3000
+            periodSeconds: 1
+            timeoutSeconds: 1
+            failureThreshold: 15
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 3000
+            periodSeconds: 10
+            timeoutSeconds: 2
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: 3000
+            periodSeconds: 5
+            timeoutSeconds: 3
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 1000m
+              memory: 512Mi
 ---
 apiVersion: v1
 kind: Service
@@ -265,9 +355,9 @@ spec:
   selector:
     app: url-shortener-fallback
   ports:
-  - name: http
-    port: 80
-    targetPort: 3000
+    - name: http
+      port: 80
+      targetPort: 3000
 ---
 apiVersion: traefik.io/v1alpha1
 kind: ServersTransport
@@ -296,9 +386,9 @@ spec:
       port: 80
     errors:
       status:
-      - "502"
-      - "503"
-      - "504"
+        - "502"
+        - "503"
+        - "504"
       maxRequestBodyBytes: 65536
 ---
 apiVersion: traefik.io/v1alpha1
@@ -308,11 +398,13 @@ metadata:
   namespace: url-shortener
 spec:
   entryPoints:
-  - web
+    - websecure
+  tls:
+    secretName: url-shortener-tls
   routes:
-  - kind: Rule
-    match: Host(`short.example.com`)
-    priority: 100
-    services:
-    - kind: TraefikService
-      name: url-shortener-failover
+    - kind: Rule
+      match: Host(`short.example.com`)
+      priority: 100
+      services:
+        - kind: TraefikService
+          name: url-shortener-failover

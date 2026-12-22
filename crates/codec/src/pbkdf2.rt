@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Pure-Rattle RFC 8018 PBKDF2-HMAC-SHA-256 (32-byte derived key for SCRAM-SHA-256).
 //!
 //! Caches the post-block-0 `ipad` and `opad` SHA-256 states inside `HmacSha256` outside

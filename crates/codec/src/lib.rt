@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Formally verified, zero-allocation codec and cryptography crate for `url-shortener-rattle`.
 //!
 //! All 7 pure modules (`short_key`, `hex`, `base64`, `sha256`, `hmac`, `pbkdf2`, `md5`)

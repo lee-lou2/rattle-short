@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Pure-Rattle RFC 1321 MD5 and PostgreSQL MD5 password authentication helper.
 //!
 //! Used strictly for legacy PostgreSQL wire `AuthenticationMD5Password` compatibility.

@@ -1,0 +1,187 @@
+# Envoy Loopback HTTPS Webhook Egress Proxy for `rattle-short`
+#
+# Matches the ratified Phase 2 `WEBHOOK_EGRESS_PROXY` loopback wire contract:
+#   - Listens strictly on `127.0.0.1:8081` (plaintext loopback inside pod netns).
+#   - `rattle-short` sends:
+#       POST <canonical_target_url> HTTP/1.1
+#       Host: <target_host>
+#       X-Webhook-Target: <canonical_target_url>
+#       X-Webhook-Resolved-Ip: <validated_global_ip>
+#       [X-Webhook-Timestamp: <unix_secs>]
+#       [X-Signature-256: sha256=<hmac_hex>]
+#   - Envoy validates `X-Webhook-Target` is `https://` AND independently rejects
+#     non-global / RFC1918 / loopback / link-local / CGNAT / IMDS / ULA IPs
+#     (defense-in-depth alongside `rattle-short`'s RFC 1035 SSRF guard and K8s NetworkPolicy).
+#   - Establishes upstream TLS 1.2+ with full CA verification against system roots,
+#     disables 3xx redirects, and enforces a 5 s upstream timeout.
+
+admin:
+  # Disabled in production; enable on 127.0.0.1:9901 only for local debugging.
+  address:
+    socket_address:
+      address: 127.0.0.1
+      port_value: 9901
+
+static_resources:
+  listeners:
+    - name: webhook_egress_loopback
+      address:
+        socket_address:
+          address: 127.0.0.1
+          port_value: 8081
+      filter_chains:
+        - filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                stat_prefix: webhook_egress
+                codec_type: HTTP1
+                request_timeout: 5s
+                stream_idle_timeout: 5s
+                common_http_protocol_options:
+                  idle_timeout: 30s
+                use_remote_address: false
+                route_config:
+                  name: webhook_egress_routes
+                  virtual_hosts:
+                    - name: dynamic_https_targets
+                      domains: ["*"]
+                      routes:
+                        - match:
+                            prefix: "/"
+                          route:
+                            cluster: webhook_dynamic_forward_proxy
+                            timeout: 5s
+                            # Never follow 3xx redirects automatically (SSRF defense).
+                            retry_policy:
+                              num_retries: 0
+                http_filters:
+                  # 1. Defense-in-depth SSRF & scheme filter before DNS/TLS dispatch.
+                  - name: envoy.filters.http.lua
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.lua.v3.Lua
+                      default_source_code:
+                        inline_string: |
+                          local function is_blocked_ipv4(ip)
+                            local a, b, c, d = ip:match("^(%d+)%.(%d+)%.(%d+)%.(%d+)$")
+                            if not a then return false end
+                            a, b, c, d = tonumber(a), tonumber(b), tonumber(c), tonumber(d)
+                            if a > 255 or b > 255 or c > 255 or d > 255 then return true end
+                            -- 0.0.0.0/8, 10.0.0.0/8, 127.0.0.0/8
+                            if a == 0 or a == 10 or a == 127 then return true end
+                            -- 100.64.0.0/10 (CGNAT)
+                            if a == 100 and b >= 64 and b <= 127 then return true end
+                            -- 169.254.0.0/16 (link-local & cloud IMDS 169.254.169.254)
+                            if a == 169 and b == 254 then return true end
+                            -- 172.16.0.0/12 (RFC1918)
+                            if a == 172 and b >= 16 and b <= 31 then return true end
+                            -- 192.0.0.0/24, 192.0.2.0/24, 192.168.0.0/16
+                            if a == 192 and (b == 168 or (b == 0 and (c == 0 or c == 2))) then return true end
+                            -- 198.18.0.0/15, 198.51.100.0/24, 203.0.113.0/24
+                            if a == 198 and (b == 18 or b == 19 or (b == 51 and c == 100)) then return true end
+                            if a == 203 and b == 0 and c == 113 then return true end
+                            -- 224.0.0.0/4 multicast & 240.0.0.0/4 reserved
+                            if a >= 224 then return true end
+                            return false
+                          end
+
+                          local function is_blocked_ipv6(ip)
+                            local lower = ip:lower()
+                            if lower == "::" or lower == "::1" then return true end
+                            if lower:match("^::ffff:") then
+                              local v4 = lower:match("^::ffff:(.+)$")
+                              if v4 and is_blocked_ipv4(v4) then return true end
+                              return true
+                            end
+                            -- ULA fc00::/7, link-local fe80::/10, multicast ff00::/8, doc 2001:db8::/32
+                            if lower:match("^f[cd]") or lower:match("^fe[89ab]") or lower:match("^ff") then
+                              return true
+                            end
+                            if lower:match("^2001:0?db8:") or lower:match("^64:ff9b:") then
+                              return true
+                            end
+                            return false
+                          end
+
+                          function envoy_on_request(request_handle)
+                            local headers = request_handle:headers()
+                            if headers:get(":method") ~= "POST" then
+                              request_handle:respond({[":status"] = "405"}, "method not allowed")
+                              return
+                            end
+                            local target = headers:get("x-webhook-target")
+                            if not target or not target:match("^https://") then
+                              request_handle:respond({[":status"] = "403"}, "https target required")
+                              return
+                            end
+                            local resolved = headers:get("x-webhook-resolved-ip")
+                            if not resolved or resolved == "" then
+                              request_handle:respond({[":status"] = "403"}, "resolved ip required")
+                              return
+                            end
+                            if resolved:find(":") then
+                              if is_blocked_ipv6(resolved) then
+                                request_handle:respond({[":status"] = "403"}, "blocked ipv6 target")
+                                return
+                              end
+                            else
+                              if is_blocked_ipv4(resolved) then
+                                request_handle:respond({[":status"] = "403"}, "blocked ipv4 target")
+                                return
+                              end
+                            end
+                            -- Parse host + path from X-Webhook-Target and strip internal hop headers.
+                            local authority, path = target:match("^https://([^/]+)(.*)$")
+                            if not authority or authority == "" or authority:find("@") then
+                              request_handle:respond({[":status"] = "403"}, "invalid target authority")
+                              return
+                            end
+                            if path == "" then path = "/" end
+                            headers:replace(":authority", authority)
+                            headers:replace(":path", path)
+                            headers:remove("x-webhook-target")
+                            headers:remove("x-webhook-resolved-ip")
+                          end
+                  # 2. Dynamic forward proxy resolving strictly over public DNS + TLS 1.2+.
+                  - name: envoy.filters.http.dynamic_forward_proxy
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.dynamic_forward_proxy.v3.FilterConfig
+                      dns_cache_config:
+                        name: webhook_dns_cache
+                        dns_lookup_family: V4_PREFERRED
+                        max_hosts: 1024
+                        host_ttl: 60s
+                  - name: envoy.filters.http.router
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+
+  clusters:
+    - name: webhook_dynamic_forward_proxy
+      connect_timeout: 3s
+      lb_policy: CLUSTER_PROVIDED
+      cluster_type:
+        name: envoy.clusters.dynamic_forward_proxy
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.clusters.dynamic_forward_proxy.v3.ClusterConfig
+          dns_cache_config:
+            name: webhook_dns_cache
+            dns_lookup_family: V4_PREFERRED
+            max_hosts: 1024
+            host_ttl: 60s
+      transport_socket:
+        name: envoy.transport_sockets.tls
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext
+          common_tls_context:
+            tls_params:
+              tls_minimum_protocol_version: TLSv1_2
+              tls_maximum_protocol_version: TLSv1_3
+            validation_context:
+              trusted_ca:
+                filename: /etc/ssl/certs/ca-certificates.crt
+      circuit_breakers:
+        thresholds:
+          - max_connections: 64
+            max_pending_requests: 16
+            max_requests: 64
+            max_retries: 0

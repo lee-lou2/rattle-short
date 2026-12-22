@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Zero-allocation strict RFC 4648 standard Base64 encoder and decoder.
 
 /// `.rodata` standard Base64 encoding alphabet (`A-Za-z0-9+/`, pad `'='`).

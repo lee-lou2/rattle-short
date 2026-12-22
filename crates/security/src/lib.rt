@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Verified security primitives for `url-shortener-rattle`.
 //!
 //! Pure, total, zero-FFI modules:
@@ -21,16 +23,18 @@ pub mod webhook;
 mod tests;
 
 pub use gcra::{
-    GcraDecision, RateKey, RateLimiter, extract_client_key, gcra_step, limit_key,
+    GcraDecision, RateKey, RateLimiter, RateLimiterStats, extract_client_key,
+    extract_client_key_with_xff, gcra_step, limit_key,
 };
-pub use origin_guard::{OriginGuard, is_trusted_peer};
+pub use origin_guard::{OriginGuard, is_exact_origin_bytes, is_trusted_peer};
 pub use ssrf::{
     all_global_addrs, is_allowed_domain, is_global_ip, is_global_ipv4, is_global_ipv6,
     is_global_v4_octets,
 };
 pub use url_validate::{
-    MAX_OG_DESC_CHARS, MAX_OG_TITLE_CHARS, MAX_URL_BYTES, as_dedupe_fields, validate_deep_link,
-    validate_link_fields, validate_text, validate_web_url, validate_webhook_url,
+    MAX_OG_DESC_CHARS, MAX_OG_TITLE_CHARS, MAX_URL_BYTES, as_dedupe_fields, is_self_host,
+    validate_deep_link, validate_link_fields, validate_link_fields_with_self_hosts, validate_text,
+    validate_web_url, validate_webhook_url,
 };
 pub use webhook::{
     WEBHOOK_DRAIN_MS, WEBHOOK_MAX_IN_FLIGHT, WEBHOOK_MAX_UA_CHARS, WEBHOOK_TIMEOUT_MS,

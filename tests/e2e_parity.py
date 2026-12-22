@@ -442,7 +442,6 @@ class ServerProcess:
                 # Legacy env vars MUST be safely ignored (Invariant #3)
                 "REDIS_HOST": "nonexistent-legacy-redis",
                 "JWT_SECRET": "legacy-ignored-secret",
-                "CACHE_TTL_SECS": "9999",
             }
         )
         if cors_origins is not None:
@@ -697,6 +696,7 @@ def test_health_and_ready_report_database_status(ctx: TestCtx) -> dict[str, Any]
         mp = ctx.get("/.well-known/rattle-proofs.json")
         assert mp.status == 200, f"expected 200 for /.well-known/rattle-proofs.json, got {mp.status}"
         ctx.assert_nosniff(mp, "GET /.well-known/rattle-proofs.json")
+        assert ".collab/" not in mp.text(), f"proofs manifest leaked .collab/: {mp.text()}"
         mj = mp.json()
         for k in ("service", "version", "target", "compiler", "verdict", "theorems", "tcb_not_verified"):
             assert k in mj, f"proofs manifest missing key {k!r}: {mj}"
@@ -1216,6 +1216,8 @@ def test_malformed_paths_and_405(ctx: TestCtx) -> dict[str, Any]:
         r = ctx.req(method, path)
         assert r.status == 405, f"{method} {path} expected 405, got {r.status}: {r.text()}"
         ctx.assert_nosniff(r)
+        if ctx.expect_rattle_extras:
+            assert r.header("allow") is not None, f"{method} {path} missing Allow header: {r.headers}"
         assert r.json() == {"error": "Method not allowed"}, f"{method} {path} body mismatch: {r.text()}"
     return {"malformed_paths": len(malformed)}
 

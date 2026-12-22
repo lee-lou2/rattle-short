@@ -1,3 +1,6 @@
+// Copyright 2026 url-shortener-rattle
+// SPDX-License-Identifier: MIT
+
 //! Unit tests for pure PG v3 wire framing, binary BE bijections, MD5, SCRAM-SHA-256
 //! (including RFC 7677 test vectors), `DataRow` decoding, and C-string framing safety.
 
@@ -11,11 +14,12 @@ use crate::auth::{
     parse_scram_server_final, parse_scram_server_first,
 };
 use crate::protocol::{
-    BE_DATA_ROW, BE_READY, FrameSplit, MAX_FRAME_LEN, MAX_FRAME_PAYLOAD, append_cstring,
-    decode_frame_header, decode_i32_be, decode_i64_be, decode_row_bool, decode_row_id_key,
-    decode_row_opt_u32, decode_row_two_bools, decode_u16_be, decode_u32_be, encode_bind_exec_sync_i64,
-    encode_frame_header, encode_i32_be, encode_i64_be, encode_startup, encode_u16_be,
-    encode_u32_be, parse_data_row_spans, parse_error_response, try_split_frame,
+    BE_DATA_ROW, BE_NOTIFICATION, BE_READY, FrameSplit, MAX_FRAME_LEN, MAX_FRAME_PAYLOAD,
+    append_cstring, decode_frame_header, decode_i32_be, decode_i64_be, decode_row_bool,
+    decode_row_id_key, decode_row_opt_u32, decode_row_two_bools, decode_u16_be, decode_u32_be,
+    encode_bind_exec_sync_i64, encode_frame_header, encode_i32_be, encode_i64_be, encode_startup,
+    encode_startup_with_options, encode_u16_be, encode_u32_be, parse_data_row_spans,
+    parse_error_response, try_split_frame,
 };
 
 #[test]
@@ -106,6 +110,18 @@ fn cstring_rejects_embedded_nul()
     assert!(startup.is_empty());
     assert!(encode_startup(&mut startup, b"postgres", b"postgres", b"rattle-short"));
     assert!(startup.len() > 8);
+
+    let mut startup_opts = Vec::new();
+    assert!(!encode_startup_with_options(&mut startup_opts, b"postgres", b"db", b"app", b"bad\0opt"));
+    assert!(startup_opts.is_empty());
+    assert!(encode_startup_with_options(
+        &mut startup_opts,
+        b"postgres",
+        b"db",
+        b"app",
+        b"-c statement_timeout=2500",
+    ));
+    assert!(startup_opts.len() > startup.len());
 }
 
 #[test]
@@ -154,19 +170,20 @@ fn scram_parsers_and_rfc7677_vector()
     };
     assert!(parsed.iterations == 4096);
 
-    // Rejects equal-length nonce, wrong prefix, mandatory m=, dup r=, i=0, i>1_000_000, trailing comma.
+    // Rejects equal-length nonce, wrong prefix, mandatory m=, dup r=, i=0, i>100_000, trailing comma.
     assert!(parse_scram_server_first(b"r=rOprNGfwEbeRWgbNEkqO,s=AAAA,i=4096", cnonce).is_none());
     assert!(parse_scram_server_first(b"r=WRONGPREFIX1234567890X,s=AAAA,i=4096", cnonce).is_none());
     assert!(parse_scram_server_first(b"m=ext,r=rOprNGfwEbeRWgbNEkqOabc,s=AAAA,i=4096", cnonce).is_none());
     assert!(parse_scram_server_first(b"r=rOprNGfwEbeRWgbNEkqO1,r=rOprNGfwEbeRWgbNEkqO2,s=AAAA,i=4096", cnonce).is_none());
     assert!(parse_scram_server_first(b"r=rOprNGfwEbeRWgbNEkqO1,s=AAAA,i=0", cnonce).is_none());
-    assert!(parse_scram_server_first(b"r=rOprNGfwEbeRWgbNEkqO1,s=AAAA,i=1000001", cnonce).is_none());
+    assert!(parse_scram_server_first(b"r=rOprNGfwEbeRWgbNEkqO1,s=AAAA,i=100001", cnonce).is_none());
     assert!(parse_scram_server_first(b"r=rOprNGfwEbeRWgbNEkqO1,s=AAAA,i=4096,", cnonce).is_none());
     assert!(parse_scram_server_first(b"r=rOprNGfwEbeRWgbNEkqO1,s=,i=4096", cnonce).is_none());
 
-    // Rejects server-final e=, m=, duplicate v=, empty v=.
+    // Rejects server-final e=, m=, non-ALPHA attr, duplicate v=, empty v=.
     assert!(parse_scram_server_final(b"e=invalid-proof").is_none());
     assert!(parse_scram_server_final(b"m=foo,v=AAAA").is_none());
+    assert!(parse_scram_server_final(b"1=foo,v=AAAA").is_none());
     assert!(parse_scram_server_final(b"v=AAAA,v=BBBB").is_none());
     assert!(parse_scram_server_final(b"v=").is_none());
 
@@ -266,10 +283,31 @@ fn data_row_bounds_and_decoders()
     two_bool.push(b'f');
     assert!(decode_row_two_bools(two_bool.as_slice()) == Some((true, false)));
 
-    // ErrorResponse parses SQLSTATE 26000.
+    // ErrorResponse SQLSTATE classifiers.
     let err_info = parse_error_response(b"C26000\0Mprepared statement does not exist\0\0");
     assert!(err_info.is_invalid_statement());
     assert!(!err_info.is_fatal_connection());
+    assert!(!err_info.invalidates_connection());
+
+    let dup_stmt = parse_error_response(b"C42P05\0Mprepared statement already exists\0\0");
+    assert!(dup_stmt.is_duplicate_statement());
+    assert!(dup_stmt.invalidates_connection());
+
+    let ro_tx = parse_error_response(b"C25006\0Mread-only transaction\0\0");
+    assert!(ro_tx.is_read_only_transaction());
+    assert!(ro_tx.invalidates_connection());
+
+    let plan_chg = parse_error_response(b"C0A000\0Mcached plan must not change result type\0\0");
+    assert!(plan_chg.is_cached_plan_change());
+    assert!(plan_chg.invalidates_connection());
+
+    assert!(parse_error_response(b"C40001\0Mserialization failure\0\0").is_serialization_or_deadlock());
+    assert!(parse_error_response(b"C40P01\0Mdeadlock detected\0\0").is_serialization_or_deadlock());
+    assert!(parse_error_response(b"C23505\0Mduplicate key\0\0").is_unique_violation());
+    assert!(parse_error_response(b"C57014\0Mcanceling statement\0\0").is_query_canceled());
+    assert!(parse_error_response(b"C53300\0Mtoo many clients\0\0").is_too_many_connections());
+    assert!(parse_error_response(b"C57P01\0Madmin shutdown\0\0").is_fatal_connection());
+    assert!(BE_NOTIFICATION == b'A');
 
     // Warm pipelined Bind+Execute+Sync for s_find_id produces 3 valid back-to-back frames.
     let mut wire = Vec::new();
@@ -281,5 +319,12 @@ fn data_row_bounds_and_decoders()
     });
     assert!(wire.len() >= 5);
     assert!(wire[wire.len() - 5] == b'S');
+    // Unnamed statement encoding works identically for PgBouncer transaction pooling.
+    let mut wire_unnamed = Vec::new();
+    assert!(encode_bind_exec_sync_i64(&mut wire_unnamed, b"", 42, &fmts));
+    assert!(match try_split_frame(wire_unnamed.as_slice()) {
+        FrameSplit::Complete { tag: b'B', .. } => true,
+        _ => false,
+    });
     let _ = BE_DATA_ROW;
 }

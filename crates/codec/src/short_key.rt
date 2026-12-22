@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Zero-allocation Base62 short-key codec (`0-9A-Za-z`).
 //!
 //! - **v1 (`5..=15` bytes):** `prefix(2) + base62(id) + suffix(2)` (`1 <= id <= i64::MAX`)

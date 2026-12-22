@@ -1,0 +1,150 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  hygiene-and-proof-audit:
+    name: Static Proof Audit & Hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run static anti-cheat & proof audit
+        run: python3 tests/audit_proofs.py --root . --max-unsafe 30
+
+      - name: Reject stale .collab/ references outside .collab/
+        run: |
+          if grep -rn '\.collab' --exclude-dir=.git --exclude-dir=.collab --exclude-dir='bazel-*' \
+            src crates docs deploy README.md README.ko.md SECURITY.md CONTRIBUTING.md Dockerfile; then
+            echo "ERROR: Found stale .collab/ reference in tracked public files!"
+            exit 1
+          fi
+          echo "OK: Zero .collab/ leaks in public files."
+
+      - name: Verify MIT SPDX headers in .rt files
+        run: |
+          if grep -rn 'SPDX-License-Identifier: Apache-2.0' src crates; then
+            echo "ERROR: Found conflicting Apache-2.0 SPDX header (repo license is MIT; keep Apache-2.0 attribution in NOTICE only)."
+            exit 1
+          fi
+          echo "OK: Zero conflicting Apache-2.0 SPDX headers."
+
+      - name: Check local Markdown links
+        run: |
+          python3 - <<'PY'
+          import os, re, sys
+          docs = [
+              "README.md",
+              "README.ko.md",
+              "SECURITY.md",
+              "CONTRIBUTING.md",
+              "docs/VERIFICATION_AUDIT.md",
+              "docs/PRODUCTION_GUIDE.md",
+              "deploy/k3s/ROLLOUT.md",
+          ]
+          broken = []
+          for fn in docs:
+              if not os.path.exists(fn):
+                  continue
+              base = os.path.dirname(fn) or "."
+              txt = open(fn, encoding="utf-8").read()
+              for target in re.findall(r"\[[^\]]*\]\(([^)#]+)", txt):
+                  if target.startswith(("http://", "https://", "mailto:")):
+                      continue
+                  resolved = os.path.normpath(os.path.join(base, target))
+                  if not os.path.exists(resolved):
+                      broken.append(f"{fn}: {target} -> {resolved}")
+          if broken:
+              print("BROKEN LINKS:\n" + "\n".join(broken))
+              sys.exit(1)
+          print(f"OK: All local links verified across {len(docs)} markdown files.")
+          PY
+
+  validate-manifests:
+    name: Validate Docker Compose & Kubernetes Manifests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate Docker Compose syntax
+        run: |
+          docker compose -f deploy/enterprise/docker-compose.yaml config --quiet
+          echo "OK: deploy/enterprise/docker-compose.yaml is valid."
+
+      - name: Install kubeconform
+        run: |
+          KUBECONFORM_VERSION="v0.6.7"
+          curl -fsSL "https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VERSION}/kubeconform-linux-amd64.tar.gz" \
+            | tar -xz -C /usr/local/bin kubeconform
+          kubeconform -v
+
+      - name: Validate Kubernetes manifests with kubeconform
+        run: |
+          kubeconform -strict -ignore-missing-schemas -summary \
+            deploy/enterprise/k8s/*.yaml \
+            deploy/k3s/url-shortener.yaml \
+            deploy/k3s/canary-ingressroute.yaml
+
+  bazel-verify-and-scan:
+    name: Bazel AnTT Build, Test & Scratch Image Scan
+    # Requires Rattle toolchain on an x86-64-v3 Linux runner (set RATTLE_REPO_URL / self-hosted runner).
+    runs-on: ${{ vars.RATTLE_RUNNER || 'self-hosted' }}
+    if: github.event_name == 'push' || vars.ENABLE_RATTLE_CI == 'true'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check out sibling Rattle toolchain
+        if: env.RATTLE_REPO != ''
+        env:
+          RATTLE_REPO: ${{ vars.RATTLE_REPO }}
+        run: |
+          git clone --depth 1 "${RATTLE_REPO}" ../rattle
+
+      - name: Verify AnTT proofs and build O3 static ELF
+        run: |
+          bazel build //crates/... //:url_shortener
+          if [ -e bazel-bin/url_shortener.axioms ]; then
+            echo "ERROR: url_shortener.axioms must NOT exist (zero axioms required)!"
+            exit 1
+          fi
+          bazel test //crates/...
+
+      - name: Verify static ELF and build FROM scratch container
+        run: |
+          mkdir -p dist
+          cp bazel-bin/url_shortener dist/url-shortener-rattle
+          chmod 0555 dist/url-shortener-rattle
+          if readelf -d dist/url-shortener-rattle | grep -q NEEDED; then
+            echo "ERROR: Binary is dynamically linked!"
+            exit 1
+          fi
+          sha256sum dist/url-shortener-rattle
+          docker build --platform linux/amd64 \
+            --build-arg VERSION="$(git describe --tags --always)" \
+            --build-arg REVISION="$(git rev-parse --short HEAD)" \
+            --build-arg CREATED="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            -t rattle-short:ci .
+          docker run --rm rattle-short:ci --verify-summary
+
+      - name: Scan FROM scratch image with Trivy
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: rattle-short:ci
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          severity: HIGH,CRITICAL

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Compile-time embedded `views/` HTML assets, startup SHA-256 CSP policy builder,
 //! view-invariant auditor, and pre-baked HTTP/1.1 `GET /` wire response.
 //!
@@ -182,19 +184,19 @@ impl PagePolicies {
         )?;
         let redirect_csp_bytes = build_csp(
             REDIRECT_HTML,
-            b" base-uri 'none'; frame-ancestors 'none'",
+            b" base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
         )?;
 
         let index_wire_body = index.into_bytes();
         let body = index_wire_body.as_slice();
         let mut index_wire_head_prefix: Vec<u8> =
-            Vec::with_capacity(index_csp_bytes.len().saturating_add(256));
+            Vec::with_capacity(index_csp_bytes.len().saturating_add(384));
         index_wire_head_prefix.extend_from_slice(
             b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Security-Policy: ",
         );
         index_wire_head_prefix.extend_from_slice(index_csp_bytes.as_slice());
         index_wire_head_prefix.extend_from_slice(
-            b"\r\nCache-Control: no-cache\r\nX-Content-Type-Options: nosniff\r\nContent-Length: ",
+            b"\r\nCache-Control: no-cache\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nX-Frame-Options: DENY\r\nPermissions-Policy: camera=(), microphone=(), geolocation=()\r\nContent-Length: ",
         );
         push_usize_decimal(&mut index_wire_head_prefix, body.len());
         index_wire_head_prefix.extend_from_slice(b"\r\n");

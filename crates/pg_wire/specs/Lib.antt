@@ -86,7 +86,7 @@ parse_u32_acc acc (b ∷ rest) =
       None
 
 abbrev pub MAX_SCRAM_ITERS : ℕ
-MAX_SCRAM_ITERS = 1000000
+MAX_SCRAM_ITERS = 100000
 
 abbrev pub ValidScramIters : ℕ → Type 0
 ValidScramIters n = (1 ≤ n) × (n ≤ MAX_SCRAM_ITERS)

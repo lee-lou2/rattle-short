@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Exact Askama-compatible HTML escaping (`&`, `<`, `>`, `"`, `'`) with AnTT safety proof.
 //!
 //! Output contains zero unescaped `<`, `>`, `"`, `'`, every `&` begins one of

@@ -1,29 +1,44 @@
+// SPDX-License-Identifier: MIT
+
 //! SSRF-safe, bounded 64-slot async click webhook dispatcher in pure Rattle (zero FFI axioms).
 //!
 //! Security guarantees:
 //! - Re-validates every URL via `url_validate::parse_web_url_parts` (shared parser, zero differential).
 //! - Rejects userinfo, `localhost`, `*.localhost`, single-label domains, and non-global IP literals.
 //! - Resolves domains directly via `std::net::dns::Resolver::of_system()` (bypasses `/etc/hosts`!)
-//!   and checks `ssrf::all_global_addrs` (fail-closed: if ANY resolved IP is non-global, reject).
-//! - Connects directly to the validated pinned `SocketAddr` via `TcpStream::connect_timeout`
+//!   and checks `ssrf::all_global_addrs` (fail-closed: if ANY resolved IP is non-global, reject
+//!   and increment `blocked_ssrf`).
+//! - Direct HTTP connects directly to the validated pinned `SocketAddr` via `TcpStream::connect_timeout`
 //!   (defeats DNS rebinding!).
-//! - Single 5 s deadline across DNS + connect + write + read; `Connection: close`; zero redirects.
+//! - **HTTPS Policy (0 FFI axioms):**
+//!   - When `WEBHOOK_EGRESS_PROXY` is configured, validates SSRF + `all_global_addrs` FIRST, then
+//!     forwards `POST <canonical_https_url> HTTP/1.1` over plaintext loopback TCP to the TLS sidecar
+//!     with `X-Webhook-Target` and `X-Webhook-Resolved-Ip` headers (increments `proxied` on 2xx).
+//!   - When `WEBHOOK_EGRESS_PROXY` is unset, declines `https://` cleanly (increments `tls_unsupported`)
+//!     with ZERO plaintext downgrade to port 80.
+//! - Optional `WEBHOOK_SIGNING_SECRET` emits `X-Webhook-Timestamp` and
+//!   `X-Signature-256: sha256=<hex(HMAC-SHA-256(secret, "<ts>." || body))>` using proved
+//!   `codec::hmac::hmac_sha256_2` and `codec::hex::hex_encode_32`.
+//! - Single 5 s deadline across connect + write + read; `Connection: close`; zero redirects.
 //! - Bounded to 64 concurrent in-flight slots; non-blocking admission on `GET /{short_key}`.
-//! - Graceful shutdown `drain()` closes admission and waits up to 5 s for in-flight workers.
-//! - **HTTPS Policy (Option A, 0 FFI axioms):** `validate_webhook_url` accepts `https://` for
-//!   100% API/dedupe/DB parity, while dispatch explicitly declines `https://` (increments
-//!   `tls_unsupported`) with ZERO plaintext downgrade to port 80.
+//! - Graceful shutdown `drain()` closes admission and waits up to `drain_timeout_ms` for workers.
 
 use std::io::{Read, Write};
 use std::net::dns::Resolver;
 use std::net::{IpAddr, SocketAddr, TcpStream};
+use std::os::linux;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use codec::hex::hex_encode_32;
+use codec::hmac::hmac_sha256_2;
+
 use crate::ssrf::{all_global_addrs, is_allowed_domain, is_global_ipv4, is_global_ipv6};
-use crate::url_validate::{ParsedHost, parse_web_url_parts};
+use crate::url_validate::{
+    ParsedHost, parse_web_url_parts, write_ipv4_canonical, write_ipv6_canonical,
+};
 
 pub const WEBHOOK_MAX_IN_FLIGHT: usize = 64;
 pub const WEBHOOK_TIMEOUT_MS: u64 = 5000;
@@ -31,6 +46,16 @@ pub const WEBHOOK_DRAIN_MS: u64 = 5000;
 pub const WEBHOOK_MAX_UA_CHARS: usize = 512;
 const WORKER_STACK_BYTES: usize = 256 * 1024;
 const MAX_RESP_PEEK_BYTES: usize = 1024;
+const CLOCK_REALTIME: u32 = 0;
+
+/// Outcome returned by `webhook_io::send_http_post` for accurate SSRF & proxy metrics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeliveryResult {
+    Sent,
+    SentProxied,
+    Failed,
+    BlockedSsrf,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WebhookStats {
@@ -39,6 +64,7 @@ pub struct WebhookStats {
     pub dropped_full: u64,
     pub blocked_ssrf: u64,
     pub tls_unsupported: u64,
+    pub proxied: u64,
 }
 
 #[derive(Drop)]
@@ -46,11 +72,14 @@ struct Inner {
     active: AtomicUsize,
     shutting_down: AtomicBool,
     egress_proxy: Option<SocketAddr>,
+    signing_secret: Option<Arc<Vec<u8>>>,
+    drain_timeout_ms: u64,
     sent: AtomicU64,
     failed: AtomicU64,
     dropped_full: AtomicU64,
     blocked_ssrf: AtomicU64,
     tls_unsupported: AtomicU64,
+    proxied: AtomicU64,
 }
 
 struct ActiveGuard {
@@ -70,19 +99,36 @@ pub struct WebhookDispatcher {
 }
 
 impl WebhookDispatcher {
-    pub fn new(egress_proxy: Option<SocketAddr>) -> WebhookDispatcher {
+    /// Creates an enterprise dispatcher with optional loopback TLS egress proxy,
+    /// optional HMAC-SHA-256 signing secret, and configurable shutdown drain timeout (ms).
+    pub fn new_enterprise(
+        egress_proxy: Option<SocketAddr>,
+        signing_secret: Option<Vec<u8>>,
+        drain_timeout_ms: u64,
+    ) -> WebhookDispatcher {
+        let secret_arc = match signing_secret {
+            Some(s) if !s.is_empty() => Some(Arc::new(s)),
+            _ => None,
+        };
         WebhookDispatcher {
             inner: Arc::new(Inner {
                 active: AtomicUsize::new(0),
                 shutting_down: AtomicBool::new(false),
                 egress_proxy,
+                signing_secret: secret_arc,
+                drain_timeout_ms,
                 sent: AtomicU64::new(0),
                 failed: AtomicU64::new(0),
                 dropped_full: AtomicU64::new(0),
                 blocked_ssrf: AtomicU64::new(0),
                 tls_unsupported: AtomicU64::new(0),
+                proxied: AtomicU64::new(0),
             }),
         }
+    }
+
+    pub fn new(egress_proxy: Option<SocketAddr>) -> WebhookDispatcher {
+        WebhookDispatcher::new_enterprise(egress_proxy, None, WEBHOOK_DRAIN_MS)
     }
 
     /// Snapshot of delivery and policy counters.
@@ -93,6 +139,7 @@ impl WebhookDispatcher {
             dropped_full: self.inner.dropped_full.load(Ordering::Acquire),
             blocked_ssrf: self.inner.blocked_ssrf.load(Ordering::Acquire),
             tls_unsupported: self.inner.tls_unsupported.load(Ordering::Acquire),
+            proxied: self.inner.proxied.load(Ordering::Acquire),
         }
     }
 
@@ -101,7 +148,7 @@ impl WebhookDispatcher {
         self.inner.egress_proxy
     }
 
-    /// Non-blocking fire-and-forget dispatch (`&str` signature per `INTERFACE_CONTRACT.md` §3.3).
+    /// Non-blocking fire-and-forget dispatch (`&str` signature).
     #[partial]
     #[never_panics]
     #[unconfined]
@@ -110,8 +157,8 @@ impl WebhookDispatcher {
     }
 
     /// Non-blocking fire-and-forget dispatch (called ONLY on `GET /{short_key}`, never `HEAD`).
-    /// Drops immediately when shutting down, when validation fails, on `https://` (no TLS without FFI),
-    /// or when all 64 concurrent slots are occupied.
+    /// Drops immediately when shutting down, when validation fails, on `https://` without
+    /// `egress_proxy`, or when all 64 concurrent slots are occupied.
     #[partial]
     #[never_panics]
     #[unconfined]
@@ -140,9 +187,8 @@ impl WebhookDispatcher {
             self.inner.blocked_ssrf.fetch_add(1, Ordering::AcqRel);
             return;
         }
-        if parsed.is_https {
+        if parsed.is_https && self.inner.egress_proxy.is_none() {
             // Option A (0 FFI axioms): never downgrade HTTPS to plaintext port 80.
-            // Option B (`egress_proxy`) hook is reserved pending sidecar wire-protocol ratification.
             self.inner.tls_unsupported.fetch_add(1, Ordering::AcqRel);
             return;
         }
@@ -150,6 +196,11 @@ impl WebhookDispatcher {
         // Lock-free atomic slot reservation capped at 64 concurrent in-flight workers.
         if !self.try_acquire_slot() {
             self.inner.dropped_full.fetch_add(1, Ordering::AcqRel);
+            return;
+        }
+        // Re-check shutdown after slot increment so `drain()` cannot race past an in-flight admission.
+        if self.inner.shutting_down.load(Ordering::Acquire) {
+            self.inner.active.fetch_sub(1, Ordering::AcqRel);
             return;
         }
 
@@ -171,11 +222,30 @@ impl WebhookDispatcher {
             .stack_size(WORKER_STACK_BYTES)
             .spawn(move || {
                 let _guard = ActiveGuard { inner: inner.clone() };
-                let ok = webhook_io::send_http_post(&parsed, key_str.as_str(), ua_str.as_str());
-                if ok {
-                    inner.sent.fetch_add(1, Ordering::AcqRel);
-                } else {
-                    inner.failed.fetch_add(1, Ordering::AcqRel);
+                let secret_ref: Option<&[u8]> = match &inner.signing_secret {
+                    Some(s) => Some(s.as_slice()),
+                    None => None,
+                };
+                match webhook_io::send_http_post(
+                    &parsed,
+                    key_str.as_str(),
+                    ua_str.as_str(),
+                    inner.egress_proxy,
+                    secret_ref,
+                ) {
+                    DeliveryResult::Sent => {
+                        inner.sent.fetch_add(1, Ordering::AcqRel);
+                    }
+                    DeliveryResult::SentProxied => {
+                        inner.sent.fetch_add(1, Ordering::AcqRel);
+                        inner.proxied.fetch_add(1, Ordering::AcqRel);
+                    }
+                    DeliveryResult::BlockedSsrf => {
+                        inner.blocked_ssrf.fetch_add(1, Ordering::AcqRel);
+                    }
+                    DeliveryResult::Failed => {
+                        inner.failed.fetch_add(1, Ordering::AcqRel);
+                    }
                 }
             });
         if spawn_res.is_err() {
@@ -202,16 +272,19 @@ impl WebhookDispatcher {
         false
     }
 
-    /// Closes admission and drains in-flight webhook workers for up to 5 s.
+    /// Closes admission and drains in-flight webhook workers for up to `drain_timeout_ms`.
     #[partial]
     #[never_panics]
     #[unconfined]
     pub fn drain(&self) {
         self.inner.shutting_down.store(true, Ordering::Release);
+        if self.inner.drain_timeout_ms == 0 {
+            return;
+        }
         let Ok(start) = Instant::try_now() else {
             return;
         };
-        let budget = Duration::from_millis(WEBHOOK_DRAIN_MS);
+        let budget = Duration::from_millis(self.inner.drain_timeout_ms);
         while self.inner.active.load(Ordering::Acquire) > 0 {
             let Ok(now) = Instant::try_now() else {
                 break;
@@ -244,7 +317,7 @@ pub fn truncate_utf8_chars(s: &str, max_chars: usize) -> &str {
     s
 }
 
-/// Narrow syscall-isolated I/O submodule (matches `library/std/specs/Allows.antt:450-461`).
+/// Narrow syscall-isolated I/O submodule (matches `specs/Allows.antt`).
 mod webhook_io {
     use super::*;
 
@@ -294,9 +367,34 @@ mod webhook_io {
         }
     }
 
+    fn push_u64_decimal(out: &mut Vec<u8>, mut n: u64) {
+        let mut tmp = [0u8; 20];
+        let mut len = 0;
+        if n == 0 {
+            out.push(b'0');
+            return;
+        }
+        while n > 0 && len < 20 {
+            tmp[len] = b'0' + (n % 10) as u8;
+            n /= 10;
+            len += 1;
+        }
+        while len > 0 {
+            len -= 1;
+            out.push(tmp[len]);
+        }
+    }
+
+    fn format_ip_addr(out: &mut Vec<u8>, ip: IpAddr) {
+        match ip {
+            IpAddr::V4(v4) => write_ipv4_canonical(out, v4),
+            IpAddr::V6(v6) => write_ipv6_canonical(out, v6),
+        }
+    }
+
+    /// Strict HTTP/1.x 2xx status check requiring delimiter (`' '`, `'\r'`, or `'\n'`) at index 12.
     fn is_http_2xx(resp: &[u8]) -> bool {
-        // Expect "HTTP/1.x 2XX"
-        if resp.len() < 12 {
+        if resp.len() < 13 {
             return false;
         }
         let starts_http = resp[0] == b'H'
@@ -311,7 +409,23 @@ mod webhook_io {
         if !starts_http {
             return false;
         }
-        resp[9] == b'2' && resp[10].is_ascii_digit() && resp[11].is_ascii_digit()
+        let delim = resp[12];
+        let delim_ok = delim == b' ' || delim == b'\r' || delim == b'\n';
+        resp[9] == b'2' && resp[10].is_ascii_digit() && resp[11].is_ascii_digit() && delim_ok
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn read_unix_secs() -> u64 {
+        let mut ts = [0u8; 16];
+        let rc = linux::clock_gettime(CLOCK_REALTIME, &mut ts);
+        if rc != 0 {
+            return 0;
+        }
+        let [a, b, c, d, e, f, g, h, _, _, _, _, _, _, _, _] = ts;
+        let secs = i64::from_le_bytes([a, b, c, d, e, f, g, h]);
+        if secs < 0 { 0 } else { secs.cast_unsigned() }
     }
 
     #[partial]
@@ -326,49 +440,65 @@ mod webhook_io {
     #[partial]
     #[never_panics]
     #[unconfined]
-    pub(super) fn send_http_post(parsed: &crate::url_validate::ParsedWebUrl, short_key: &str, ua: &str) -> bool {
+    pub(super) fn send_http_post(
+        parsed: &crate::url_validate::ParsedWebUrl,
+        short_key: &str,
+        ua: &str,
+        egress_proxy: Option<SocketAddr>,
+        signing_secret: Option<&[u8]>,
+    ) -> DeliveryResult {
         let Ok(start) = Instant::try_now() else {
-            return false;
+            return DeliveryResult::Failed;
         };
         let Some(deadline) = start.checked_add(Duration::from_millis(WEBHOOK_TIMEOUT_MS)) else {
-            return false;
+            return DeliveryResult::Failed;
         };
 
         // Resolve via pure-Rattle RFC 1035 stub resolver (bypasses /etc/hosts hijacks!)
-        // and verify EVERY returned address is global (fail-closed!).
+        // and verify EVERY returned address is global (fail-closed) BEFORE connecting
+        // directly OR via the loopback TLS egress proxy.
         let target_ip: IpAddr = match &parsed.host {
             ParsedHost::V4(v4) => {
                 if !is_global_ipv4(*v4) {
-                    return false;
+                    return DeliveryResult::BlockedSsrf;
                 }
                 IpAddr::V4(*v4)
             }
             ParsedHost::V6(v6) => {
                 if !is_global_ipv6(*v6) {
-                    return false;
+                    return DeliveryResult::BlockedSsrf;
                 }
                 IpAddr::V6(*v6)
             }
             ParsedHost::Domain(domain) => {
                 let Ok(resolver) = Resolver::of_system() else {
-                    return false;
+                    return DeliveryResult::Failed;
                 };
                 let Ok(addrs) = resolver.look_up(domain.as_str()) else {
-                    return false;
+                    return DeliveryResult::Failed;
                 };
                 if !all_global_addrs(addrs.as_slice()) {
-                    return false;
+                    return DeliveryResult::BlockedSsrf;
                 }
                 addrs[0]
             }
         };
 
-        let Some(timeout) = remaining(deadline) else {
-            return false;
+        let use_proxy = parsed.is_https;
+        let connect_addr = if use_proxy {
+            let Some(proxy) = egress_proxy else {
+                return DeliveryResult::Failed;
+            };
+            proxy
+        } else {
+            SocketAddr::new(target_ip, parsed.port)
         };
-        let addr = SocketAddr::new(target_ip, parsed.port);
-        let Ok(mut stream) = TcpStream::connect_timeout(&addr, timeout) else {
-            return false;
+
+        let Some(timeout) = remaining(deadline) else {
+            return DeliveryResult::Failed;
+        };
+        let Ok(mut stream) = TcpStream::connect_timeout(&connect_addr, timeout) else {
+            return DeliveryResult::Failed;
         };
 
         let mut body: Vec<u8> =
@@ -381,47 +511,78 @@ mod webhook_io {
 
         let mut req: Vec<u8> = Vec::with_capacity(
             parsed
-                .path_and_query
+                .normalized
                 .len()
+                .saturating_mul(2)
                 .saturating_add(parsed.host_header.len())
                 .saturating_add(body.len())
-                .saturating_add(128),
+                .saturating_add(320),
         );
         req.extend_from_slice(b"POST ");
-        req.extend_from_slice(parsed.path_and_query.as_bytes());
+        if use_proxy {
+            req.extend_from_slice(parsed.normalized.as_bytes());
+        } else {
+            req.extend_from_slice(parsed.path_and_query.as_bytes());
+        }
         req.extend_from_slice(b" HTTP/1.1\r\nHost: ");
         req.extend_from_slice(parsed.host_header.as_bytes());
+        if use_proxy {
+            req.extend_from_slice(b"\r\nX-Webhook-Target: ");
+            req.extend_from_slice(parsed.normalized.as_bytes());
+            req.extend_from_slice(b"\r\nX-Webhook-Resolved-Ip: ");
+            format_ip_addr(&mut req, target_ip);
+        }
+        if let Some(secret) = signing_secret {
+            let ts = read_unix_secs();
+            let mut ts_dot: Vec<u8> = Vec::with_capacity(24);
+            push_u64_decimal(&mut ts_dot, ts);
+            ts_dot.push(b'.');
+            let sig = hmac_sha256_2(secret, ts_dot.as_slice(), body.as_slice());
+            let sig_hex = hex_encode_32(&sig);
+            req.extend_from_slice(b"\r\nX-Webhook-Timestamp: ");
+            push_u64_decimal(&mut req, ts);
+            req.extend_from_slice(b"\r\nX-Signature-256: sha256=");
+            req.extend_from_slice(&sig_hex);
+        }
         req.extend_from_slice(b"\r\nContent-Type: application/json\r\nContent-Length: ");
         push_usize_decimal(&mut req, body.len());
         req.extend_from_slice(b"\r\nConnection: close\r\n\r\n");
         req.extend_from_slice(body.as_slice());
 
         let Some(wt) = remaining(deadline) else {
-            return false;
+            return DeliveryResult::Failed;
         };
         if stream.set_write_timeout(Some(wt)).is_err() {
-            return false;
+            return DeliveryResult::Failed;
         }
         if stream.write_all(req.as_slice()).is_err() {
-            return false;
+            return DeliveryResult::Failed;
         }
 
         // Read status line only; never follow 3xx redirects; close immediately via Drop.
         let mut resp = [0u8; MAX_RESP_PEEK_BYTES];
         let mut filled = 0usize;
-        while filled < 12 {
+        while filled < 13 {
             let Some(rt) = remaining(deadline) else {
-                return false;
+                return DeliveryResult::Failed;
             };
             if stream.set_read_timeout(Some(rt)).is_err() {
-                return false;
+                return DeliveryResult::Failed;
             }
             match stream.read(resp.split_at_mut(filled).1) {
-                Ok(0) => return false,
+                Ok(0) => return DeliveryResult::Failed,
                 Ok(n) => filled = filled.saturating_add(n),
-                Err(_) => return false,
+                Err(_) => return DeliveryResult::Failed,
             }
         }
-        is_http_2xx(resp.split_at(filled).0)
+        if is_http_2xx(resp.split_at(filled).0) {
+            if use_proxy {
+                DeliveryResult::SentProxied
+            } else {
+                DeliveryResult::Sent
+            }
+        } else {
+            DeliveryResult::Failed
+        }
     }
 }

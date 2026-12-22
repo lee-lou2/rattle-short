@@ -1,0 +1,3 @@
+-- Root specifications header exporting `Allows.antt`.
+
+pub mod Allows

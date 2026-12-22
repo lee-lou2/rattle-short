@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Shared configuration, error types, domain models, wire/service constants, and static asset helpers.
 //!
 //! Pure, total (except `SocketAddr::from_str` in `Config`), zero-FFI crate.
@@ -11,7 +13,10 @@ pub mod constants;
 pub mod error;
 pub mod model;
 
+#[cfg(test)]
+mod tests;
+
 pub use assets::StaticAsset;
 pub use config::{Config, ConfigError};
 pub use error::{AppError, AppResult};
-pub use model::{DbConfig, LinkFields, LinkIdentity, LinkRecord, ValidatedLinkFields};
+pub use model::{DbConfig, LinkFields, LinkIdentity, LinkRecord, PreparedMode, ValidatedLinkFields};
